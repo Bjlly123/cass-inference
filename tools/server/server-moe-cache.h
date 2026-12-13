@@ -1,0 +1,111 @@
+#pragma once
+
+// access control and request validation of the run-time MoE expert cache endpoint (GET/POST /moe-cache)
+// kept free of the server state so that it can be tested without a model
+
+#include "server-common.h"
+
+#include <cstdint>
+#include <map>
+#include <string>
+
+// compares without an early exit on the first mismatch, the length difference is folded in
+inline bool server_moe_cache_token_equal(const std::string & want, const std::string & given) {
+    size_t diff = want.size() ^ given.size();
+    const size_t n = want.size() > given.size() ? want.size() : given.size();
+    for (size_t i = 0; i < n; i++) {
+        const unsigned char a = i < want.size()  ? (unsigned char) want[i]  : 0;
+        const unsigned char b = i < given.size() ? (unsigned char) given[i] : 0;
+        diff |= (size_t) (a ^ b);
+    }
+    return diff == 0;
+}
+
+// value of the X-Moe-Cache-Token header (the name is matched without regard to case), empty if absent
+inline std::string server_moe_cache_header_token(const std::map<std::string, std::string> & headers) {
+    static const char name[] = "x-moe-cache-token";
+    for (const auto & [key, value] : headers) {
+        if (key.size() != sizeof(name) - 1) {
+            continue;
+        }
+        bool same = true;
+        for (size_t i = 0; i < key.size(); i++) {
+            char c = key[i];
+            if (c >= 'A' && c <= 'Z') {
+                c = (char) (c - 'A' + 'a');
+            }
+            if (c != name[i]) {
+                same = false;
+                break;
+            }
+        }
+        if (same) {
+            return value;
+        }
+    }
+    return "";
+}
+
+// MiB to bytes without wrapping around (the size_t of a 32-bit build holds less than 4096 MiB), false if it does not fit
+inline bool server_moe_cache_mib_to_bytes(int64_t mib, size_t & bytes) {
+    if (mib < 0 || (uint64_t) mib > (uint64_t) (SIZE_MAX / (1024*1024))) {
+        return false;
+    }
+    bytes = (size_t) mib * 1024 * 1024;
+    return true;
+}
+
+struct server_moe_cache_request {
+    bool       ok = false;
+    error_type type = ERROR_TYPE_INVALID_REQUEST; // set when !ok
+    std::string message;                          // set when !ok
+    int64_t    mib = 0;                           // the requested size, set when ok
+};
+
+// checks a POST /moe-cache request, in this order:
+//   - the endpoint must be enabled (--endpoint-moe-cache)
+//   - the control token must be set in the environment of the server (env_token, fail closed) and equal the header
+//   - the body must be {"mib": N} with N an integer >= 0
+//   - N must not exceed the ceiling (ceiling_mib), the token is not a grant to grow the cache past it
+inline server_moe_cache_request server_moe_cache_check_post(
+        bool endpoint_enabled,
+        const std::string & env_token,
+        const std::map<std::string, std::string> & headers,
+        const std::string & body,
+        int64_t ceiling_mib) {
+    server_moe_cache_request out;
+    auto fail = [&out](error_type type, const char * message) {
+        out.ok      = false;
+        out.type    = type;
+        out.message = message;
+        return out;
+    };
+
+    if (!endpoint_enabled) {
+        return fail(ERROR_TYPE_NOT_SUPPORTED, "This server does not support the MoE cache endpoint. Start it with `--endpoint-moe-cache`");
+    }
+    if (env_token.empty()) {
+        return fail(ERROR_TYPE_PERMISSION, "resize disabled: no control token (LLAMA_MOE_CACHE_TOKEN is not set)");
+    }
+    if (!server_moe_cache_token_equal(env_token, server_moe_cache_header_token(headers))) {
+        return fail(ERROR_TYPE_PERMISSION, "resize refused: control token missing or wrong");
+    }
+
+    json parsed;
+    try {
+        parsed = json::parse(body);
+    } catch (const std::exception &) {
+        return fail(ERROR_TYPE_INVALID_REQUEST, "Request body must be a JSON object {\"mib\": N}");
+    }
+    if (!parsed.is_object() || !parsed.contains("mib") || !parsed.at("mib").is_number_integer() || parsed.at("mib").get<int64_t>() < 0) {
+        return fail(ERROR_TYPE_INVALID_REQUEST, "\"mib\" must be a whole number of MiB, 0 removes the cache");
+    }
+    const int64_t mib = parsed.at("mib").get<int64_t>();
+    if (mib > ceiling_mib) {
+        return fail(ERROR_TYPE_PERMISSION, "resize refused: above the ceiling (--moe-cache-max-mib, default the launch --moe-cache-mib)");
+    }
+
+    out.ok  = true;
+    out.mib = mib;
+    return out;
+}

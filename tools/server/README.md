@@ -80,6 +80,7 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `-cmoe, --cpu-moe` | keep all Mixture of Experts (MoE) weights in the CPU<br/>(env: LLAMA_ARG_CPU_MOE) |
 | `-ncmoe, --n-cpu-moe N` | keep the Mixture of Experts (MoE) weights of the first N layers in the CPU<br/>(env: LLAMA_ARG_N_CPU_MOE) |
 | `--moe-cache-mib N` | GPU cache size in MiB for the MoE experts kept in the CPU. with multiple GPUs, it is split among them like the layers (--tensor-split) (default: 0, disabled)<br/>(env: LLAMA_ARG_MOE_CACHE_MIB) |
+| `--moe-cache-max-mib N` | largest size in MiB that POST /moe-cache may set the MoE cache to, see --endpoint-moe-cache (default: 0, the value of --moe-cache-mib)<br/>(env: LLAMA_ARG_MOE_CACHE_MAX_MIB) |
 | `--moe-cache-cpu-share F` | share of the MoE cache misses that the CPU computes from the host experts instead of uploading them to the GPU once the cache is full, from 0 to 1 (default: 0.00)<br/>(env: LLAMA_ARG_MOE_CACHE_CPU_SHARE) |
 | `-ncffn, --n-cpu-ffn N` | keep the dense FFN weights of the first N layers in the CPU<br/>(dense models; for MoE expert weights use --n-cpu-moe)<br/>(env: LLAMA_ARG_N_CPU_FFN) |
 | `-ngl, --gpu-layers, --n-gpu-layers N` | max. number of layers to store in VRAM, either an exact number, 'auto', or 'all' (default: auto)<br/>(env: LLAMA_ARG_N_GPU_LAYERS) |
@@ -227,6 +228,7 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `--cache-prompt, --no-cache-prompt` | whether to enable prompt caching (default: enabled)<br/>(env: LLAMA_ARG_CACHE_PROMPT) |
 | `--cache-reuse N` | min chunk size to attempt reusing from the cache via KV shifting, requires prompt caching to be enabled (default: 0)<br/>[(card)](https://ggml.ai/f0.png)<br/>(env: LLAMA_ARG_CACHE_REUSE) |
 | `--metrics` | enable prometheus compatible metrics endpoint (default: disabled)<br/>(env: LLAMA_ARG_ENDPOINT_METRICS) |
+| `--endpoint-moe-cache` | enable GET /moe-cache and POST /moe-cache to report and resize the MoE expert cache at run time (not with --sleep-idle-seconds); the POST needs the environment variable LLAMA_MOE_CACHE_TOKEN and a matching X-Moe-Cache-Token header (default: disabled)<br/>(env: LLAMA_ARG_ENDPOINT_MOE_CACHE) |
 | `--props` | enable changing global properties via POST /props (default: disabled)<br/>(env: LLAMA_ARG_ENDPOINT_PROPS) |
 | `--slots, --no-slots` | expose slots monitoring endpoint (default: enabled)<br/>(env: LLAMA_ARG_ENDPOINT_SLOTS) |
 | `--slot-save-path PATH` | path to save slot kv cache (default: disabled)<br/>(env: LLAMA_ARG_SLOT_SAVE_PATH) |
@@ -1363,6 +1365,61 @@ To know the `id` of the adapter, use GET `/lora-adapters`
   {"id": 0, "scale": 0.2},
   {"id": 1, "scale": 0.8}
 ]
+```
+
+### GET `/moe-cache`: Get the state of the MoE expert cache
+
+Enabled with `--endpoint-moe-cache` (otherwise `501`). The request needs no control token, but it is covered by `--api-key` if one is set. The server answers from a snapshot taken after model load and after every resize. GET queues no decode task; reading and refreshing the snapshot share a mutex, so a GET can briefly wait for a refresh. The snapshot shows the state as of then: `compute_bytes` can be out of date, since the compute buffers can change during inference.
+
+```json
+{"loaded": true, "moe_cache": {"capable": true, "usable": true, "requested_bytes": 8589934592, "cache_bytes": 8589934592, "cache_mib": 8192, "resizes": 0, "failed": 0, "last_us": 0, "devices": [{"backend": "CUDA0", "cache_bytes": 8589934592, "compute_bytes": 1073741824}]}}
+```
+
+`capable` indicates whether the context supports resizing (it was created with `--moe-cache-mib N`). A model without experts in host memory has no expert-cache buffers to allocate; rebuilding the scheduler can still allocate compute buffers. `usable` is false if a resize failed so badly that the context has no scheduler; it cannot generate until a resize succeeds. The `devices` rows list the buffers by buffer type and can add up to less than `cache_bytes` (staging and host buffers of other types are only in the total).
+
+### POST `/moe-cache`: Resize the MoE expert cache
+
+Enabled with `--endpoint-moe-cache` (otherwise `501`). The option cannot be combined with `--sleep-idle-seconds`: the server refuses to start with both, since idle sleep destroys the context and loads it again with the launch parameters.
+
+Rebuilds the cache at a new size while the server runs. The resize is a server task on the main loop between two decodes, so active generations continue; the model and the KV cache are kept and the new cache starts empty. The response returns after the resize is applied. Resizes are serialized by the task queue: concurrent requests run one after the other, and each response reports its own state before and after.
+
+The request needs a control token, which is separate from `--api-key`: set the environment variable `LLAMA_MOE_CACHE_TOKEN` (non-empty) when starting the server and send the same value in the `X-Moe-Cache-Token` header. If the endpoint is enabled and the variable is not set, the POST answers `403`. The token is a reusable credential in a request header: use the endpoint on a loopback address, or behind TLS, never in clear text over a network. If `--api-key` is set, its middleware can answer `401` before the endpoint answers `501` or `403`.
+
+The size cannot exceed the ceiling, `--moe-cache-max-mib N` (default: the `--moe-cache-mib` value at launch). A larger value answers `403` and nothing is allocated. The ceiling bounds the requested cache only; the compute buffers, staging buffers and host buffers have their own allocations.
+
+Freeing the old cache reads the state of the device back into host memory, so on a host that is short of memory a resize can fail, and the process can terminate (this is how the cache behaves in upstream llama.cpp).
+
+**Router mode.** `/moe-cache` is not available through the router (`501`); send it to the llama-server instance that serves the model.
+
+**Request format**
+
+```json
+{"mib": 4096}
+```
+
+`mib` is an integer number of MiB, 0 removes the cache. A body without it, or with a negative or non-integer value, answers `400`.
+
+**Response format**
+
+```json
+{
+  "status": 1,
+  "slots_processing": 0,
+  "before": {"capable": true, "requested_bytes": 8589934592, "cache_bytes": 8589934592},
+  "after":  {"capable": true, "requested_bytes": 4294967296, "cache_bytes": 4294967296}
+}
+```
+
+`status` is 1 when resized and 0 when the size was already set. If the resize fails the previous size is restored when possible, otherwise the server continues without a cache (and, if even that fails, `usable` is false), and the response is a `500` error that holds the state of the cache. A nonempty `LLAMA_MOE_CACHE_TRACE` blocks cache rebuilds (`status` -1), since rebuilding the cache would truncate the trace file. On a usable context that supports resizing and has no active optimizer, requesting the current target still returns `0`.
+
+```sh
+LLAMA_MOE_CACHE_TOKEN="$(openssl rand -hex 32)"
+export LLAMA_MOE_CACHE_TOKEN
+llama-server -m model.gguf --cpu-moe --moe-cache-mib 8192 --endpoint-moe-cache &
+# after the server logs that it is listening:
+curl -H "X-Moe-Cache-Token: $LLAMA_MOE_CACHE_TOKEN" \
+  -H "Content-Type: application/json" -d '{"mib": 4096}' \
+  http://127.0.0.1:8080/moe-cache
 ```
 
 ## OpenAI-compatible API Endpoints

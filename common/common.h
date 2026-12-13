@@ -622,6 +622,7 @@ struct common_params {
     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
 
+    size_t moe_cache_max_size  = 0;     // server: largest size POST /moe-cache may set, in bytes, 0 = the size of moe_cache_size
     size_t moe_cache_size      = 0;     // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
     float  moe_cache_cpu_share = 0.0f;  // share of the MoE cache misses computed on the CPU instead of uploaded
 
@@ -715,6 +716,7 @@ struct common_params {
     bool endpoint_slots   = true;
     bool endpoint_props   = false; // only control POST requests, not GET
     bool endpoint_metrics = false;
+    bool endpoint_moe_cache = false; // GET/POST /moe-cache, the POST also needs the control token, see tools/server
 
     // enable built-in tools
     std::vector<std::string> server_tools;

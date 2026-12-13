@@ -6,6 +6,7 @@
 #include "server-common.h"
 #include "server-decision.h"
 #include "server-http.h"
+#include "server-moe-cache.h"
 #include "server-task.h"
 #include "server-queue.h"
 #include "server-realtime.h"
@@ -27,6 +28,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdlib>
 #include <cinttypes>
 #include <deque>
 #include <exception>
@@ -1106,6 +1108,22 @@ public:
         metrics.reset_bucket();
     }
 
+    // the state of the MoE cache for GET /moe-cache: the HTTP threads read it without posting a task, so a report does not compete with the generation
+    // refreshed after the model is loaded, after every resize and when the context is destroyed; it shows the state as of then
+    // (the compute buffers can have changed since). If it cannot be built the previous snapshot stays. No other lock is taken while it is held.
+    std::mutex  mutex_moe_info;
+    std::string moe_info_json = "{\"loaded\":false}";
+
+    void moe_info_refresh() noexcept {
+        try {
+            std::string s = ctx_tgt != nullptr ? std::string("{\"loaded\":true,\"moe_cache\":") + llama_moe_cache_info(ctx_tgt) + "}"
+                                               : std::string("{\"loaded\":false}");
+            std::lock_guard<std::mutex> lock(mutex_moe_info);
+            moe_info_json = std::move(s);
+        } catch (...) {
+        }
+    }
+
 private:
     // note: accessing these fields outside of this class is not thread-safe
     // use server_context methods instead
@@ -1186,6 +1204,8 @@ private:
 
         mtmd_free(mctx);
         mctx = nullptr;
+
+        moe_info_refresh();
     }
 
     void handle_sleeping_state(bool new_state) {
@@ -1671,6 +1691,8 @@ private:
 
         // propagate new defaults back to caller
         params = params_base;
+
+        moe_info_refresh();
 
         if (!is_resume) {
             return init();
@@ -3414,6 +3436,39 @@ private:
                     params_base.lora_adapters = new_loras;
                     auto res = std::make_unique<server_task_result_apply_lora>();
                     res->id = task.id;
+                    queue_results.send(std::move(res));
+                } break;
+            case SERVER_TASK_TYPE_MOE_CACHE:
+                {
+                    // runs on the main loop between two decodes (a decode in flight declines the task above), the slots and their KV cache stay
+                    // resizes are serialized by the task queue: each one runs to completion and reports its own before and after
+                    if (ctx_tgt == nullptr) {
+                        send_error(task, "model not loaded", ERROR_TYPE_UNAVAILABLE);
+                        break;
+                    }
+                    int n_processing_slots = 0;
+                    for (server_slot & slot : slots) {
+                        if (slot.is_processing()) {
+                            n_processing_slots++;
+                        }
+                    }
+                    json before = json::parse_no_throw(llama_moe_cache_info(ctx_tgt));
+                    size_t bytes = 0;
+                    if (!server_moe_cache_mib_to_bytes(task.moe_cache_mib, bytes)) {
+                        send_error(task, "\"mib\" is too large for this build", ERROR_TYPE_INVALID_REQUEST);
+                        break;
+                    }
+                    SRV_INF("MoE cache resize to %lld MiB requested (%d slots processing)\n", (long long) task.moe_cache_mib, n_processing_slots);
+                    const int32_t status = llama_moe_cache_resize(ctx_tgt, bytes);
+                    moe_info_refresh();
+                    auto res = std::make_unique<server_task_result_moe_cache>();
+                    res->id   = task.id;
+                    res->data = {
+                        { "status",           status }, // 1 resized, 0 same size, -1 failed
+                        { "slots_processing", n_processing_slots },
+                        { "before",           before },
+                        { "after",            json::parse_no_throw(llama_moe_cache_info(ctx_tgt)) },
+                    };
                     queue_results.send(std::move(res));
                 } break;
         }
@@ -6692,6 +6747,71 @@ void server_routes::init_routes() {
 
         GGML_ASSERT(dynamic_cast<server_task_result_apply_lora*>(result.get()) != nullptr);
         res->ok(result->to_json());
+        return res;
+    };
+
+    // GET /moe-cache reports the MoE expert cache, POST /moe-cache {"mib": N} rebuilds it at N MiB (0 = none) between decodes
+    // both need --endpoint-moe-cache, which cannot be combined with idle sleep (see server_run); the POST also needs the control token and
+    // stays below the ceiling, see server-moe-cache.h
+    // the resize frees or takes device memory that the operator has set aside for this process, so it is not covered by --api-key alone
+
+    // GET answers from the snapshot that the server keeps, no task is posted: polling does not delay the generation
+    this->get_moe_cache = [this](const server_http_req &) {
+        // never wakes a sleeping server: a report or a refused request must not load the model
+        auto res = create_response(true);
+        if (!params.endpoint_moe_cache) {
+            res->error(format_error_response("This server does not support the MoE cache endpoint. Start it with `--endpoint-moe-cache`", ERROR_TYPE_NOT_SUPPORTED));
+            return res;
+        }
+        std::string snapshot;
+        {
+            std::lock_guard<std::mutex> lock(ctx_server.mutex_moe_info);
+            snapshot = ctx_server.moe_info_json;
+        }
+        res->status = 200;
+        res->data   = std::move(snapshot);
+        return res;
+    };
+
+    // the control token is read once at startup, an empty or missing one disables the POST (fail closed)
+    // the ceiling is --moe-cache-max-mib, or the size of --moe-cache-mib at launch if that is not set
+    // concurrent POSTs are serialized by the task queue
+    const std::string moe_cache_token = []() { const char * v = std::getenv("LLAMA_MOE_CACHE_TOKEN"); return std::string(v ? v : ""); }();
+    const size_t moe_cache_ceiling = params.moe_cache_max_size > 0 ? params.moe_cache_max_size : params.moe_cache_size;
+    this->post_moe_cache = [this, moe_cache_token, moe_cache_ceiling](const server_http_req & req) {
+        // never wakes a sleeping server: the endpoint cannot be combined with idle sleep, and a refused request must not load the model
+        auto res = create_response(true);
+        const auto check = server_moe_cache_check_post(params.endpoint_moe_cache, moe_cache_token, req.headers, req.body, (int64_t) (moe_cache_ceiling/(1024*1024)));
+        if (!check.ok) {
+            res->error(format_error_response(check.message, check.type));
+            return res;
+        }
+        auto & rd = res->rd;
+        {
+            server_task task(SERVER_TASK_TYPE_MOE_CACHE);
+            task.id = rd.get_new_id();
+            task.moe_cache_mib = check.mib;
+            rd.post_task(std::move(task)); // normal priority: resizes run in arrival order and never overtake one another
+        }
+        auto result = rd.next(req.should_stop);
+        if (!result) {
+            GGML_ASSERT(req.should_stop());
+            return res;
+        }
+        if (result->is_error()) {
+            res->error(result->to_json());
+            return res;
+        }
+        GGML_ASSERT(dynamic_cast<server_task_result_moe_cache*>(result.get()) != nullptr);
+        json data = result->to_json();
+        if (data.value("status", 0) < 0) {
+            // the context was left with the previous cache or without one, the state is in the response
+            json err = format_error_response("MoE cache resize failed, see \"after\" for the state of the cache", ERROR_TYPE_SERVER);
+            err["moe_cache"] = data;
+            res->error(err);
+            return res;
+        }
+        res->ok(data);
         return res;
     };
 }

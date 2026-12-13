@@ -18,6 +18,7 @@
 #include <climits>
 #include <cmath>
 #include <cstdarg>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <list>
@@ -2767,9 +2768,25 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             if (value < 0) {
                 throw std::invalid_argument("invalid value");
             }
+            if ((uint64_t) value > SIZE_MAX/(1024*1024)) {
+                throw std::invalid_argument("value too large");
+            }
             params.moe_cache_size = (size_t) value*1024*1024;
         }
     ).set_env("LLAMA_ARG_MOE_CACHE_MIB"));
+    add_opt(common_arg(
+        {"--moe-cache-max-mib"}, "N",
+        "largest size in MiB that POST /moe-cache may set the MoE cache to, see --endpoint-moe-cache (default: 0, the value of --moe-cache-mib)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            if ((uint64_t) value > SIZE_MAX/(1024*1024)) {
+                throw std::invalid_argument("value too large");
+            }
+            params.moe_cache_max_size = (size_t) value*1024*1024;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MOE_CACHE_MAX_MIB"));
     add_opt(common_arg(
         {"--moe-cache-cpu-share"}, "F",
         string_format("share of the MoE cache misses that the CPU computes from the host experts instead of uploading them to the GPU once the cache is full, from 0 to 1 (default: %.2f)", (double) params.moe_cache_cpu_share),
@@ -3663,6 +3680,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.endpoint_metrics = true;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_ENDPOINT_METRICS"));
+    add_opt(common_arg(
+        {"--endpoint-moe-cache"},
+        string_format("enable GET /moe-cache and POST /moe-cache to report and resize the MoE expert cache at run time (not with --sleep-idle-seconds); the POST needs the environment variable LLAMA_MOE_CACHE_TOKEN and a matching X-Moe-Cache-Token header (default: %s)", params.endpoint_moe_cache ? "enabled" : "disabled"),
+        [](common_params & params) {
+            params.endpoint_moe_cache = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_ENDPOINT_MOE_CACHE"));
     add_opt(common_arg(
         {"--props"},
         string_format("enable changing global properties via POST /props (default: %s)", params.endpoint_props ? "enabled" : "disabled"),

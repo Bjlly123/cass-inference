@@ -31,6 +31,7 @@ enum server_task_type {
     SERVER_TASK_TYPE_SLOT_ERASE,
     SERVER_TASK_TYPE_GET_LORA,
     SERVER_TASK_TYPE_SET_LORA,
+    SERVER_TASK_TYPE_MOE_CACHE, // resize the MoE expert cache (POST /moe-cache)
     SERVER_TASK_TYPE_TTS,
 };
 
@@ -246,6 +247,9 @@ struct server_task {
         std::vector<int32_t> attn_scope;
     };
     decision decision;
+
+    // used by SERVER_TASK_TYPE_MOE_CACHE
+    int64_t moe_cache_mib = 0; // new size of the cache in MiB (0 = remove it)
 
     // used by SERVER_TASK_TYPE_SET_LORA
     std::map<int, float> set_lora; // mapping adapter ID -> scale
@@ -691,6 +695,11 @@ struct server_task_result_get_lora : server_task_result {
 
 struct server_task_result_apply_lora : server_task_result {
     virtual json to_json() override;
+};
+
+struct server_task_result_moe_cache : server_task_result {
+    json data;
+    virtual json to_json() override { return data; }
 };
 
 // used exclusively by router mode

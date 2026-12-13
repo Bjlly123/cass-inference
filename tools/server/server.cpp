@@ -238,6 +238,9 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
     // LoRA adapters hotswap
     ctx_http.get ("/lora-adapters",            ex_wrapper(routes.get_lora_adapters));
     ctx_http.post("/lora-adapters",            ex_wrapper(routes.post_lora_adapters));
+    // MoE expert cache: report and resize at run time (--endpoint-moe-cache)
+    ctx_http.get ("/moe-cache",                ex_wrapper(routes.get_moe_cache));
+    ctx_http.post("/moe-cache",                ex_wrapper(routes.post_moe_cache));
     // Save & load slots
     ctx_http.get ("/slots",                    ex_wrapper(routes.get_slots));
     ctx_http.post("/slots/:id_slot",           ex_wrapper(routes.post_slots));
@@ -559,6 +562,16 @@ static int server_run_measure(common_params & params, server_role & role, common
 // router
 //
 
+// /moe-cache in router mode, see server_run_router
+static server_http_res_ptr server_moe_cache_not_in_router(const server_http_req &) {
+    auto res = std::make_unique<server_http_res>();
+    res->status = 501;
+    res->data   = safe_json_to_str({{ "error", format_error_response(
+            "/moe-cache is not available through the router: send the request to the llama-server instance that serves the model",
+            ERROR_TYPE_NOT_SUPPORTED) }});
+    return res;
+}
+
 static int server_run_router(common_params & params, int argc, char ** argv, const server_run_opts & opts) {
     SRV_INF("%s", "starting server in router mode. models will be automatically loaded on-demand\n");
 
@@ -612,6 +625,10 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
     routes.post_responses_tok_oai      = models_routes->proxy_post;
     routes.get_lora_adapters           = models_routes->proxy_get;
     routes.post_lora_adapters          = models_routes->proxy_post;
+    // the cache of a model is resized on the instance that serves it, not through the router: a proxied request could load an
+    // unloaded model before the instance refused it
+    routes.get_moe_cache               = server_moe_cache_not_in_router;
+    routes.post_moe_cache              = server_moe_cache_not_in_router;
     routes.get_slots                   = models_routes->proxy_get;
     routes.post_slots                  = models_routes->proxy_post;
 
@@ -942,6 +959,12 @@ static int server_run_instance(common_params & params, server_role & role, commo
 //
 
 static int server_run(common_params & params, int argc, char ** argv, server_role & role, const server_run_opts & opts) {
+    // a resize changes the context that idle sleep destroys and creates again
+    if (params.endpoint_moe_cache && params.sleep_idle_seconds >= 0) {
+        SRV_ERR("%s", "--endpoint-moe-cache cannot be combined with --sleep-idle-seconds\n");
+        return 1;
+    }
+
     common_models_handler models_handler;
 
     // -hf may name a preset repo, which makes this a router: settle that before deciding the role

@@ -3,6 +3,7 @@
 #include "../tools/server/server-chat.h"
 #include "../tools/server/server-common.h"
 #include "../tools/server/server-decision.h"
+#include "../tools/server/server-moe-cache.h"
 #include "../tools/server/server-queue.h"
 #include "../tools/server/server-schema.h"
 #include "../tools/server/server-slot-sched.h"
@@ -11,6 +12,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <regex>
 #include <string>
 #include <thread>
@@ -1159,6 +1161,87 @@ static void test_pcm_f32_to_s16(testing & t) {
     t.assert_true ("empty",          pcm_f32_to_s16(nullptr, 0).empty());
 }
 
+//
+// POST /moe-cache access control and validation
+//
+
+static void test_moe_cache_post(testing & t) {
+    const std::map<std::string, std::string> good  = {{ "X-Moe-Cache-Token", "s3cret" }};
+    const std::map<std::string, std::string> lower = {{ "x-moe-cache-token", "s3cret" }};
+    const std::map<std::string, std::string> wrong = {{ "X-Moe-Cache-Token", "s3creT" }};
+    const std::map<std::string, std::string> shorter = {{ "X-Moe-Cache-Token", "s3cre" }};
+    const std::map<std::string, std::string> longer = {{ "X-Moe-Cache-Token", "s3cret!" }};
+    const std::map<std::string, std::string> none;
+    const std::string body = "{\"mib\": 2048}";
+
+    // the ceiling is 4096 MiB in these checks
+    auto check = [&](bool enabled, const std::string & token, const std::map<std::string, std::string> & headers, const std::string & b, int64_t ceiling = 4096) {
+        return server_moe_cache_check_post(enabled, token, headers, b, ceiling);
+    };
+
+    {
+        const auto r = check(true, "s3cret", good, body);
+        t.assert_true("valid request is accepted", r.ok);
+        t.assert_equal("requested size", (int64_t) 2048, r.mib);
+    }
+    t.assert_true("header name is matched without regard to case", check(true, "s3cret", lower, body).ok);
+    t.assert_true("0 removes the cache", check(true, "s3cret", good, "{\"mib\":0}").ok);
+    t.assert_true("exactly the ceiling is accepted", check(true, "s3cret", good, "{\"mib\":4096}").ok);
+
+    {
+        const auto r = check(false, "s3cret", good, body);
+        t.assert_true("disabled endpoint refuses", !r.ok);
+        t.assert_true("disabled endpoint is not supported", r.type == ERROR_TYPE_NOT_SUPPORTED);
+    }
+    {
+        // fail closed: the endpoint is enabled but no token was set at startup, even an empty header does not match
+        const auto r = check(true, "", none, body);
+        t.assert_true("no token configured refuses", !r.ok && r.type == ERROR_TYPE_PERMISSION);
+        const auto r2 = check(true, "", std::map<std::string, std::string>{{ "X-Moe-Cache-Token", "" }}, body);
+        t.assert_true("no token configured refuses an empty header", !r2.ok && r2.type == ERROR_TYPE_PERMISSION);
+    }
+    for (const auto & headers : { none, wrong, shorter, longer }) {
+        const auto r = check(true, "s3cret", headers, body);
+        t.assert_true("missing or wrong token refuses", !r.ok && r.type == ERROR_TYPE_PERMISSION);
+    }
+    t.assert_true("token compare", server_moe_cache_token_equal("abc", "abc") && !server_moe_cache_token_equal("abc", "abd") &&
+                                   !server_moe_cache_token_equal("abc", "ab") && !server_moe_cache_token_equal("ab", "abc") &&
+                                   !server_moe_cache_token_equal("abc", ""));
+
+    // the token is checked before the body: a bad body without a token is a permission error
+    t.assert_true("permission before validation", check(true, "s3cret", none, "not json").type == ERROR_TYPE_PERMISSION);
+
+    for (const char * bad : { "not json", "[]", "{}", "{\"mib\": -1}", "{\"mib\": 1.5}", "{\"mib\": \"1024\"}", "{\"mib\": null}", "{\"size\": 1}", "" }) {
+        const auto r = check(true, "s3cret", good, bad);
+        t.assert_true(std::string("invalid body refused: ") + bad, !r.ok && r.type == ERROR_TYPE_INVALID_REQUEST);
+    }
+
+    {
+        const auto r = check(true, "s3cret", good, "{\"mib\": 4097}");
+        t.assert_true("above the ceiling refuses", !r.ok && r.type == ERROR_TYPE_PERMISSION);
+        // a ceiling of 0 (the server was started without a cache) lets nothing but 0 through
+        t.assert_true("ceiling 0 refuses any size", !check(true, "s3cret", good, "{\"mib\": 1}", 0).ok);
+        t.assert_true("ceiling 0 allows removal", check(true, "s3cret", good, "{\"mib\": 0}", 0).ok);
+        t.assert_true("huge value refuses", !check(true, "s3cret", good, "{\"mib\": 9223372036854775807}").ok);
+        t.assert_true("huge unsigned value refuses", !check(true, "s3cret", good, "{\"mib\": 18446744073709551615}").ok);
+    }
+
+    // the conversion to bytes does not wrap around
+    {
+        size_t bytes = 7;
+        t.assert_true("0 MiB", server_moe_cache_mib_to_bytes(0, bytes) && bytes == 0);
+        t.assert_true("1024 MiB", server_moe_cache_mib_to_bytes(1024, bytes) && bytes == (size_t) 1024*1024*1024);
+        t.assert_true("negative refuses", !server_moe_cache_mib_to_bytes(-1, bytes));
+        t.assert_true("int64 max refuses", !server_moe_cache_mib_to_bytes(INT64_MAX, bytes));
+        const uint64_t largest = (uint64_t) (SIZE_MAX / (1024*1024));
+        t.assert_true("largest that fits", server_moe_cache_mib_to_bytes((int64_t) std::min<uint64_t>(largest, INT64_MAX), bytes) &&
+                                           bytes == (size_t) std::min<uint64_t>(largest, INT64_MAX) * 1024 * 1024);
+        if (largest < (uint64_t) INT64_MAX) {
+            t.assert_true("one more refuses", !server_moe_cache_mib_to_bytes((int64_t) (largest + 1), bytes));
+        }
+    }
+}
+
 int main(int argc, char ** argv) {
     testing t;
 
@@ -1172,6 +1255,7 @@ int main(int argc, char ** argv) {
     }
 
     t.test("server_tokens", test_server_tokens);
+    t.test("moe_cache_post", test_moe_cache_post);
     t.test("utf8",          test_utf8);
     t.test("sse",           test_sse);
     t.test("json_helpers",  test_json_helpers);
