@@ -1,0 +1,16 @@
+# Changelog (Cassiopeia Inference Engine)
+
+CIE versions are listed below. Each is a pinned upstream llama.cpp commit plus the patches in [CIE-PATCHES.md](CIE-PATCHES.md). Upstream's own changes are in its git history.
+
+## v0.1.0-alpha.1 (2026-12-13)
+
+First public preview.
+
+- Base: upstream llama.cpp `a48159cd9903ccaaa585f393ec086a0a921d89b5` (2026-12-12).
+- Added (experimental, opt-in): `llama_moe_cache_resize(ctx, bytes)`, which resizes the MoE expert cache of a live context to a target in bytes (including 0) while the model and KV cache stay loaded, and `llama_moe_cache_info(ctx)`, which reports its state. The HTTP endpoint takes whole MiB.
+- Added (experimental, opt-in): server `GET/POST /moe-cache` behind `--endpoint-moe-cache` (not combinable with idle sleep). POST needs a control token (`LLAMA_MOE_CACHE_TOKEN`, `X-Moe-Cache-Token`) and is capped by a ceiling on the target size (`--moe-cache-max-mib`, default: launch size). The HTTP results (501, 403, 400, 503, 401, 200, 500) are listed in `docs/cie/moe-cache-resize.md`.
+- Added (experimental, opt-in): `GGML_CUDA_GRAPH_REINSTANTIATE` (enabled when set), which replaces GPU graph update with destroy + instantiate. This is an availability mitigation for an access violation observed in the HIP runtime on ROCm 6.4 / Windows.
+- Added: `scripts/build-hip-windows.ps1`, the CIE documentation, and a resize demo script.
+- Tested on one platform only (Windows, HIP/ROCm 6.4, RX 6800 XT); the CPU (MSVC) build and two test programs also pass. Other backends were not tested.
+- Known limitations of the resize path (not fixed in this release) are listed in `docs/cie/moe-cache-resize.md`.
+- Not included: automatic cache sizing, the CPU staging bank and other unqualified research features.

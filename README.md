@@ -1,103 +1,262 @@
-# llama.cpp
+# Cassiopeia Inference Engine (CIE)
 
-![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
+**Adaptive inference on consumer hardware.**
 
-<div align="center">
+CIE is a small, openly licensed distribution of [llama.cpp](https://github.com/ggml-org/llama.cpp). It applies a few reviewable patches to a pinned upstream commit and is aimed at running large mixture-of-experts (MoE) models on consumer AMD GPUs. It is **not** a new engine written from scratch: almost everything in this repository is upstream llama.cpp and ggml, by the ggml authors and llama.cpp contributors.
 
-<b>LLM inference in C/C++</b>
+> **Status: `v0.1.0-alpha.1`, experimental.** The features below are opt-in and off by default. Only one platform has been hardware-tested (see [Tested hardware](#tested-hardware)). Do not expose the management endpoint to untrusted networks or users. Live resizing is recommended on a standalone `llama-server` instance, not on a router-managed child (see [Known limitations](#known-limitations)).
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://opensource.org/licenses/MIT)
-[![Release](https://img.shields.io/github/v/release/ggml-org/llama.cpp?color=brightgreen)](https://github.com/ggml-org/llama.cpp/releases?q=tag:v1)
-[![Nightly](https://img.shields.io/github/v/release/ggml-org/llama.cpp?label=nightly&filter=b*&color=orange)](https://github.com/ggml-org/llama.cpp/releases?q=b)
-[![Server](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/server.yml?label=Server)](https://github.com/ggml-org/llama.cpp/actions/workflows/server.yml)
-[![Docker](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/docker.yml?label=Docker)](https://github.com/ggml-org/llama.cpp/actions/workflows/docker.yml)
-[![Winget](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/winget.yml?label=Winget)](https://github.com/ggml-org/llama.cpp/actions/workflows/winget.yml)
+CIE is not affiliated with or endorsed by ggml-org, the llama.cpp project or AMD.
 
-[v1.0.0](https://huggingface.co/blog/ggml-org/llama-cpp-v1) / [ggml](https://github.com/ggml-org/ggml) / [ops](https://github.com/ggml-org/llama.cpp/blob/master/docs/ops.md) / [maintainer PRs](https://github.com/ggml-org/llama.cpp/pulls?q=is%3Apr%20is%3Aopen%20draft%3AFalse%20(author%3Asanmai%20OR%20author%3Argerganov%20OR%20author%3AKitaitiMakoto%20OR%20author%3Adanbev%20OR%20author%3Aaldehir%20OR%20author%3Amax-krasnyansky%20OR%20author%3ACISC%20OR%20author%3Aggerganov%20OR%20author%3Aam17an%20OR%20author%3Ajhen0409%20OR%20author%3Abartowski1182%20OR%20author%3Anikwen%20OR%20author%3Ahipudding%20OR%20author%3Aravi9%20OR%20author%3AServeurpersoCom%20OR%20author%3Athelittlefireman%20OR%20author%3Apwilkin%20OR%20author%3Areeselevine%20OR%20author%3Angxson%20OR%20author%3Ajeffbolznv%20OR%20author%3Amarty1885%20OR%20author%3A0cc4m%20OR%20author%3ATitaniumtown%20OR%20author%3Aangt%20OR%20author%3AIMbackK%20OR%20author%3Aarthw%20OR%20author%3AJohannesGaessler%20OR%20author%3AORippler%20OR%20author%3Aruixiang63%20OR%20author%3Axctan%20OR%20author%3AmasterFoad%20OR%20author%3Aallozaur%20OR%20author%3AAndreas-Krebbel%20OR%20author%3Ayomaytk%20OR%20author%3Aaendk%20OR%20author%3Awine99%20OR%20author%3Agaugarg-nv%20OR%20author%3Ataronaeo%20OR%20author%3Aforforever73%20OR%20author%3Achaxu01%20OR%20author%3Alhez%20OR%20author%3AAlekseiNikiforovIBM%20OR%20author%3Anetrunnereve%20OR%20author%3Afairydreaming%20OR%20author%3Aynankani%20OR%20author%3Aanujj)%20sort%3Aupdated-desc) / [dev stats](https://github.com/ggml-org/llama.cpp-dev) / [lib llama API](https://github.com/ggml-org/llama.cpp/issues/9289) / [llama-server REST API](https://github.com/ggml-org/llama.cpp/issues/9291)
+## What CIE adds
 
-</div>
+| Feature | What it does | Default | Status |
+|---|---|---|---|
+| **Elastic MoE expert cache** (`llama_moe_cache_resize`, `GET/POST /moe-cache`) | Resizes upstream's GPU expert cache (`--moe-cache-mib`) to a requested size in whole MiB, including intermediate sizes and 0, on a live server process. The model and every slot's KV cache stay loaded. Requests that are generating continue across the change: the resize runs between two decode steps, and generation is paused while the cache is rebuilt. | off (`--endpoint-moe-cache`) | experimental; hardware-tested on one AMD HIP platform |
+| **HIP graph re-instantiation** (`GGML_CUDA_GRAPH_REINSTANTIATE`, enabled by being set) | Replaces the GPU graph *update* call with destroy + instantiate. This is an availability mitigation for an access violation we observed in the HIP runtime on ROCm 6.4 / Windows during a chunked-prefill sequence. Development debugging pointed at `hipGraphExecUpdate`; those records are not part of this release. | off | experimental mitigation, not a root-cause fix |
 
-## Description
+Everything else (the MoE expert cache itself, direct-I/O expert streaming, CPU expert execution `--moe-cache-cpu-share`, native multi-token prediction, quantization, the backends) comes from upstream llama.cpp. See [CIE-PATCHES.md](CIE-PATCHES.md) for the patch list against upstream.
 
-The main goal of `llama.cpp` is to enable LLM (and MLLM) inference with minimal setup and state-of-the-art performance on a wide range of hardware - locally and in the cloud.
+### Why an elastic expert cache?
 
-The `llama.cpp` project is built on top of the [ggml](https://github.com/ggml-org/ggml) library.
+On a single consumer GPU, a MoE model's expert cache is often the largest movable allocation. In the pinned upstream build, the cache size is fixed when the context is created, so giving that memory to another program (a second model, a game, a vision model) means unloading the model and losing every conversation's KV cache. With CIE, an operator or a resource controller can shrink the cache, let another workload use the memory, and then grow it again, all without restarting the process.
 
-## Quick start
+Related upstream work: the expert cache itself (PR [#29887](https://github.com/ggml-org/llama.cpp/pull/29887)) and its in-graph lookup (PR [#33963](https://github.com/ggml-org/llama.cpp/pull/33963)) are merged upstream and are in the pinned base. Llama.cpp issue [#34172](https://github.com/ggml-org/llama.cpp/issues/34172) and the open PR [#34224](https://github.com/ggml-org/llama.cpp/pull/34224) by another contributor propose releasing and restoring the cache at runtime. CIE uses the same flag name (`--endpoint-moe-cache`) and route (`/moe-cache`), but the APIs differ: #34224 proposes `{"action": "release"|"restore"}`, while CIE takes `{"mib": N}`. CIE's additions to this interface are arbitrary target sizes, a control token, a growth ceiling and the HIP qualification. If upstream merges an equivalent, CIE intends to rebase onto it and keep only what upstream lacks.
 
-A few options to get `llama.cpp` installed on your machine:
+## Tested hardware
 
-```bash
-# curl
-curl -LsSf https://llama.app/install.sh | sh
+| Platform | Backend | Build | Elastic cache | HIP graph mitigation |
+|---|---|---|---|---|
+| Windows 10 x86-64, AMD Radeon RX 6800 XT (RDNA2, gfx1030), Ryzen 9 5900XT, 64 GB | HIP (AMD HIP SDK / ROCm 6.4) | locally compiled | hardware-tested (see [Verification](#verification)) | hardware-tested on one reproduction |
+| Windows 10, CPU only (MSVC) | CPU | locally compiled | only the two test programs listed under Verification were run; no live resize | not applicable |
+| Linux, Vulkan, CUDA, Metal, other GPUs | upstream backends | not built or tested by CIE | not tested | not tested |
 
-# powershell
-irm https://llama.app/install.ps1 | iex
+Backends other than the two above were not tested. CIE changes shared library and server code and the CUDA/HIP backend source, so do not assume another build behaves exactly like upstream.
+
+## Build
+
+Requirements on Windows (HIP): Visual Studio 2022 Build Tools (C++), CMake 3.21+, Ninja, and the [AMD HIP SDK for Windows](https://www.amd.com/en/developer/resources/rocm-hub/hip-sdk.html). Version 6.4 is the tested one.
+
+```powershell
+git clone https://github.com/bjlly123/cass-inference
+cd cass-inference
+.\scripts\build-hip-windows.ps1 -GpuTargets gfx1030
+# binaries: build-hip\bin\llama-server.exe, llama-cli.exe, llama-bench.exe
 ```
 
-- Visit https://llama.app and follow the instructions
-- Run with Docker - see our [Docker documentation](docs/docker.md)
-- Download pre-built binaries from the [releases page](https://github.com/ggml-org/llama.cpp/releases)
-- Build from source by cloning this repository - check out [our build guide](docs/build.md)
+Instead of cloning, you can download `cass-inference-v0.1.0-alpha.1-src.tar.gz` from the [Releases page](https://github.com/bjlly123/cass-inference/releases), check it against `SHA256SUMS.txt`, extract it with `tar -xzf cass-inference-v0.1.0-alpha.1-src.tar.gz` and run the build script from the extracted `cass-inference-v0.1.0-alpha.1` folder.
 
-Once installed:
+If PowerShell's execution policy blocks the script, run it as `powershell -ExecutionPolicy Bypass -File .\scripts\build-hip-windows.ps1 -GpuTargets gfx1030`; that changes the policy for that one process only. The script changes only its own process environment. By default the CPU code is portable (`GGML_NATIVE=OFF`); `-Native` tunes it for the build machine. The script sets `LLAMA_OPENSSL=OFF`, so a build made with it has no TLS (see [SECURITY.md](SECURITY.md)). It builds `llama-server`, `llama-cli`, `llama-bench` and `test-moe-resize`, and writes `TOOLCHAIN.txt` and `CONFIGURE-COMMAND.txt` into the build directory (the second file joins arguments without quoting, so it is a record, not a command to paste when paths contain spaces).
+
+Web UI: by default the build script disables upstream's prebuilt web UI download (upstream fetches it, unpinned, from Hugging Face). Pass `-PrebuiltUi` to let CMake use the upstream prebuilt asset when available. The qualified binaries were built with upstream's default, and the live qualification ran with `--no-webui`.
+
+Other platforms were not tested; see [docs/build.md](docs/build.md) for upstream's build instructions. For example, a CPU-only build:
 
 ```sh
-# Download and run a model directly from Hugging Face
-llama cli -hf ggml-org/Qwen3.5-0.8B-GGUF
-
-# Launch OpenAI-compatible API server
-llama serve -hf ggml-org/Qwen3.5-0.8B-GGUF
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
 ```
 
-<table align="center">
-    <tr>
-        <td align="center" width=50%>
-            <img width="1310" height="888" alt="VLM session with `llama cli`" src="https://github.com/user-attachments/assets/88726b48-1713-48aa-a525-95a02e78afc4" />
-            <i>VLM session with <b>llama cli</b></i>
-        </td>
-        <td align="center">
-            <img width="1392" height="958" alt="Llama Chat, the built-in chat app, against `llama serve` running Qwen 3.6" src="https://github.com/user-attachments/assets/b402f972-2e32-4def-8771-8d849f08cf2e" />
-            <i>Llama Chat, the built-in chat app, against <b>llama serve</b></i>
-        </td>
-    </tr>
-<table>
+## Run
 
-## Documentation
+**Windows HIP builds, before running any of the programs:** they load libraries from the AMD HIP SDK (`hipblas.dll` and others) that the build does not copy and that may not be on `PATH`. Without them Windows reports a missing DLL (exit code `0xC0000135`) and nothing starts. Add the SDK's `bin` folder in the session you run from (adjust the version or location to match your install):
 
-#### Tools
+```powershell
+$env:PATH = "C:\Program Files\AMD\ROCm\6.4\bin;$env:PATH"
+```
 
-- [cli](tools/cli/README.md)
-- [completion](tools/completion/README.md)
-- [server](tools/server/README.md)
-- [Text-to-speech (TTS) models](docs/multimodal/tts.md)
-- [GBNF grammars](grammars/README.md)
+CIE uses upstream's executables and flags, plus the flags described below. A MoE model with its experts kept in host memory (`--cpu-moe`) and a GPU expert cache:
 
-#### Development
+```sh
+llama-server -m model.gguf -ngl 99 --cpu-moe --moe-cache-mib 7168 -c 16384 --host 127.0.0.1 --port 8080
+```
 
-- [How to build](docs/build.md)
-- [Running on Docker](docs/docker.md)
-- [Build on Android](docs/android.md)
-- [Multi-GPU usage](docs/multi-gpu.md)
-- [Performance troubleshooting](docs/development/token_generation_performance_tips.md)
-- [GGML tips & tricks](https://github.com/ggml-org/llama.cpp/wiki/GGML-Tips-&-Tricks)
-- [XCFramework](docs/xcframework.md)
-- [Completions](docs/completions.md)
-- [Models](docs/models.md)
-- [Release process](docs/release.md)
+The expert cache only serves experts that live in host memory. If every expert fits on the GPU, there is nothing to cache: a resize then allocates no cache, although rebuilding the scheduler can still allocate compute buffers.
 
-## Contributing
+Models are not distributed with CIE. Download GGUF files from their publishers, and follow each model's license.
 
-- Contributors can open PRs
-- Collaborators will be invited based on contributions
-- Maintainers can push to branches in the `llama.cpp` repo and merge PRs into the `master` branch
-- Any help with managing issues, PRs and projects is very appreciated!
-- Read the [CONTRIBUTING.md](CONTRIBUTING.md) for more information
+**Tested model:** Qwen4-35B-A3B in Unsloth's `UD-Q4_K_XL` quantization, two files of 24.7 GB and 11.5 GB in the `UD-Q4_K_XL` folder of [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (read the license there). The tested machine had 64 GB of RAM and a 16 GB GPU. With the Hugging Face command-line tool (needs Python; if `hf` is not found after installing, add Python's `Scripts` folder to `PATH`):
 
-## Acknowledgements
+```powershell
+pip install -U huggingface_hub
+hf download unsloth/Qwen4-35B-A3B-GGUF --include "UD-Q4_K_XL/*" --local-dir models
+```
 
-- [yhirose/cpp-httplib](https://github.com/yhirose/cpp-httplib) - Single-header HTTP server, used by `llama-server` - MIT license
-- [google/wuffs](https://github.com/google/wuffs) - Single-file image format decoder, used by multimodal subsystem - Apache 2.0 or MIT license
-- [nlohmann/json](https://github.com/nlohmann/json) - Single-header JSON library, used by various tools/examples - MIT License
-- [mackron/miniaudio](https://github.com/mackron/miniaudio) - Single-header audio format decoder, used by multimodal subsystem - Public domain
-- [sheredom/subprocess.h](https://github.com/sheredom/subprocess.h) - Single-header process launching solution for C and C++ - Public domain
+Pass the first file (`models/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf`; forward slashes work in PowerShell and in `sh`) wherever this page says `model.gguf`; the second file is found automatically. Other MoE models may work, but CIE has not tested them.
+
+## Resize the expert cache at runtime
+
+The endpoint is registered but off by default: until it is enabled, both routes answer 501. Enable it with `--endpoint-moe-cache` (or `LLAMA_ARG_ENDPOINT_MOE_CACHE`), set a control token and (optionally) a ceiling:
+
+```sh
+export LLAMA_MOE_CACHE_TOKEN="$(openssl rand -hex 32)"   # PowerShell: $env:LLAMA_MOE_CACHE_TOKEN = ...
+llama-server -m model.gguf -ngl 99 --cpu-moe --moe-cache-mib 7168 \
+  --endpoint-moe-cache --moe-cache-max-mib 7168 --host 127.0.0.1 --port 8080 &
+```
+
+```sh
+# after the server reports it is listening, read the state (cache size per device, resize count, last duration)
+curl -s http://127.0.0.1:8080/moe-cache
+
+# shrink to 2 GiB; generation in progress continues
+curl -s -X POST http://127.0.0.1:8080/moe-cache \
+  -H "X-Moe-Cache-Token: $LLAMA_MOE_CACHE_TOKEN" -H "Content-Type: application/json" -d '{"mib": 2048}'
+
+# grow back (refused above --moe-cache-max-mib)
+curl -s -X POST http://127.0.0.1:8080/moe-cache \
+  -H "X-Moe-Cache-Token: $LLAMA_MOE_CACHE_TOKEN" -H "Content-Type: application/json" -d '{"mib": 7168}'
+```
+
+The same steps in Windows PowerShell 5.1, from the repository directory after the build above (in Windows PowerShell, `curl` is an alias for `Invoke-WebRequest`, so these use `Invoke-RestMethod`):
+
+```powershell
+# the AMD HIP SDK libraries the server loads at startup (see Run above)
+$env:PATH = "C:\Program Files\AMD\ROCm\6.4\bin;$env:PATH"
+
+# a random 32-byte control token for this session
+$b = New-Object byte[] 32; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b)
+$env:LLAMA_MOE_CACHE_TOKEN = -join ($b | ForEach-Object { $_.ToString('x2') })
+
+# start the server in its own window; it inherits the token from this session
+# (Start-Process joins the arguments: quote a model path that contains spaces, e.g. '"C:\models\my model.gguf"')
+$srv = Start-Process .\build-hip\bin\llama-server.exe -PassThru -ArgumentList @(
+  '-m', 'model.gguf', '-ngl', '99', '--cpu-moe', '--moe-cache-mib', '7168',
+  '--endpoint-moe-cache', '--moe-cache-max-mib', '7168', '--host', '127.0.0.1', '--port', '8080')
+
+# when the server window says it is listening: read the state, shrink, grow back
+$h = @{ 'X-Moe-Cache-Token' = $env:LLAMA_MOE_CACHE_TOKEN }
+(Invoke-RestMethod -UseBasicParsing -MaximumRedirection 0 http://127.0.0.1:8080/moe-cache).moe_cache
+Invoke-RestMethod -UseBasicParsing -MaximumRedirection 0 http://127.0.0.1:8080/moe-cache -Method Post -Headers $h -ContentType 'application/json' -Body '{"mib": 2048}'
+Invoke-RestMethod -UseBasicParsing -MaximumRedirection 0 http://127.0.0.1:8080/moe-cache -Method Post -Headers $h -ContentType 'application/json' -Body '{"mib": 7168}'
+
+# or run the demo, which shrinks during a generation and grows back
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\cie-moe-cache-demo.ps1 -Server http://127.0.0.1:8080 -ServerPid $srv.Id
+```
+
+Rules:
+- The server must be started with a MoE cache (`--moe-cache-mib N`). A context created without one cannot be resized.
+- `mib` is a whole number of MiB. `mib: 0` removes the cache. Experts are then used from host memory (with `--cpu-moe`, computed on the CPU), which keeps working but is usually slower.
+- **Ceiling.** `--moe-cache-max-mib` (0 or omitted: the launch `--moe-cache-mib`) caps the size that a POST may request. It does not limit the launch size or the library API.
+- **Reading the numbers.** `GET /moe-cache` returns `{"loaded": true, "moe_cache": {...}}`. A POST returns `{"status": 1|0, "slots_processing": n, "before": {...}, "after": {...}}` (1 resized, 0 same size). `requested_bytes` is the configured target currently installed on the context; after a failed resize it can show the previous target or zero. `cache_bytes` and `cache_mib` are what is allocated: whole expert slots, so they differ from the request, and the total also includes small host and staging buffers (about 64 MiB in the 2048 MiB example below, which reports 2110 MiB). The `devices` rows give the cache and the scheduler compute buffers per backend; the cache rows can add up to less than the total. GET shows the state as of the last load or resize, so its compute figures can be out of date. It never wakes or loads a model.
+- **HTTP results.** 501: the endpoint is disabled, or the server is a router. 403: no token configured at startup, missing or wrong token, or a size above the ceiling (the token is checked before the JSON body is parsed). 400: malformed JSON, not an object, missing or non-integer or negative `mib`, or a size this build cannot represent. 503: the model is still loading, no model is loaded, or the result was lost while the server shut its queue down (the resize may then already have been applied; check with GET). 401: your `--api-key` (it applies to GET and POST). 500: the resize failed or was refused by the library (not capable, rebuild with a nonempty `LLAMA_MOE_CACHE_TRACE`, optimizer active); the body is `{"error": {..., "moe_cache": {"status": -1, ...}}}` and shows the resulting state. Nothing is changed or allocated for 501, 403, 400 and 401, nor for a 503 while loading or with no model. The full table is in [docs/cie/moe-cache-resize.md](docs/cie/moe-cache-resize.md).
+- The new cache starts empty, so the first tokens after a resize are slower while it refills.
+- If allocating the new size fails, CIE tries to restore the previous size and, if that also fails, to run without a cache. The library returns `-1` on failure, and the HTTP error includes the resulting `after` snapshot when available: check `requested_bytes`, `cache_bytes` and `usable` to see the resulting state. Restoration is best effort. If even the cache-less state cannot be set up, the context reports `"usable": false` and refuses to decode until a later resize succeeds.
+- Several POSTs are queued and applied one after another, in the order they reach the queue.
+- `--endpoint-moe-cache` cannot be combined with idle sleep (`--sleep-idle-seconds` of 0 or more; `-1`, the default, is fine). In router mode the endpoint answers 501, so call the model's own instance.
+- Library users can call `llama_moe_cache_resize(ctx, bytes)` and `llama_moe_cache_info(ctx)` (see `include/llama.h`). They must call it between decodes, never concurrently with `llama_decode`. The string from `llama_moe_cache_info` is valid until the next call on the same context.
+- If you set `--api-key`, add your usual `Authorization: Bearer ...` header to the `curl` commands as well; the cache token is an additional requirement for POST.
+
+Details: [docs/cie/moe-cache-resize.md](docs/cie/moe-cache-resize.md).
+
+## Use the HIP graph mitigation
+
+Set the variable before starting the server. Its presence enables it, whatever the value.
+
+```powershell
+$env:GGML_CUDA_GRAPH_REINSTANTIATE = '1'    # sh: export GGML_CUDA_GRAPH_REINSTANTIATE=1
+```
+
+## Stop the server and turn the features off
+
+- **Stop:** press Ctrl+C in the server's window (or terminal).
+- **Cache endpoint:** start without `--endpoint-moe-cache`, with `LLAMA_ARG_ENDPOINT_MOE_CACHE` unset. Both routes then answer 501. With the endpoint on but no `LLAMA_MOE_CACHE_TOKEN`, every POST is refused.
+- **HIP mitigation:** unset the variable (`Remove-Item Env:GGML_CUDA_GRAPH_REINSTANTIATE`, or `unset GGML_CUDA_GRAPH_REINSTANTIATE`). Setting it to `0` does not turn it off.
+
+With the endpoint off and the variable unset, CIE's additions do not change inference.
+
+## Troubleshooting
+
+| Symptom | What to check |
+|---|---|
+| PowerShell says running scripts is disabled | Use the `-ExecutionPolicy Bypass` form shown under [Build](#build). |
+| The build stops with `MISSING_ROCM`, `MISSING_VS` or `MISSING_TOOL` | Install the named requirement, or pass `-RocmPath` to point at the HIP SDK. |
+| The build stops with `BUILD_FAIL` | Read `build-hip\configure.log` or `build-hip\build.log`. |
+| `'vswhere.exe' is not recognized` during the build | Printed by Visual Studio's environment script. The build continues; check that it ends with `BUILD_OK`. |
+| A missing-DLL dialog (for example `hipblas.dll`), or the program exits at once with no output | Add the HIP SDK `bin` folder to `PATH`, see [Run](#run). |
+| Which GPU is used? | `.\build-hip\bin\llama-server.exe --list-devices`, then select one with `-dev` (for example `-dev ROCm0`). |
+| `/moe-cache` answers 501 | The server was started without `--endpoint-moe-cache`, or it is a router. |
+| POST answers 403 | No token was set when the server started, the header is missing or different, or the size is above the ceiling. The error message says which. |
+| POST answers 500 | The server was started without `--moe-cache-mib`, `LLAMA_MOE_CACHE_TRACE` is set, or the allocation failed. Read `after` in the response. |
+| A resize succeeds but GPU memory does not move | The cache only holds experts that live in host memory. Check that the server was started with `--cpu-moe` and that the model is MoE. |
+| The server refuses to start with the endpoint | Remove `--sleep-idle-seconds`; the two cannot be combined. |
+| The demo says the generation finished before the resize | Raise `-NPredict`. |
+| The server runs out of GPU memory while loading | Lower `--moe-cache-mib`, or set a smaller context with `-c`. |
+| A crash in graph code on HIP | Try `GGML_CUDA_GRAPH_REINSTANTIATE`; the conservative fallback is `GGML_CUDA_DISABLE_GRAPHS=1`. |
+| `GET /` returns 404 | Expected: the build script leaves the web UI out. Use the HTTP API, or build with `-PrebuiltUi`. |
+
+## Verification
+
+Measured on the release candidate source before its final documentation corrections (the compiled code is the same as in `v0.1.0-alpha.1`; since then only documentation text and comment lines in `include/llama.h` changed), built with `scripts/build-hip-windows.ps1 -Native` (an earlier revision of the script that kept upstream's prebuilt web UI default; see Web UI above). Each run used one server process, and every figure below is a single sample (n = 1 per step), so speeds are indicative only.
+
+**Setup:**
+- Hardware and software: Windows 10, RX 6800 XT (gfx1030, the GPU without a display attached), AMD HIP SDK 6.4, driver 32.0.21045.29003, Ryzen 9 5900XT.
+- Model: Qwen4-35B-A3B UD-Q4_K_XL (two GGUF files).
+- Flags: `-dev ROCm1 -ngl 99 --cpu-moe --moe-cache-mib 7168 -fa on -c 8192 -b 4096 -ub 4096 -t 6 -np 2 --no-webui --endpoint-moe-cache --moe-cache-max-mib 7168`, plus `LLAMA_MOE_CACHE_DIRECT_IO=1` (upstream's direct-I/O expert reader).
+- Decoding: greedy (temperature 0), 128 tokens per sample.
+- Memory figure: the Windows per-process "GPU Process Memory\Dedicated Usage" counter of the server process. "Shared" below is the matching shared-usage counter.
+
+| Step | Result |
+|---|---|
+| Server ready (7168 MiB requested; the cache reports 7229 MiB in total) | process GPU memory 11933 MiB |
+| Warmed decode before any resize (sample A) | 22.8 tokens/s; process GPU memory 13083 MiB |
+| Shrink to 2048 MiB (cache reports 2110 MiB) | 334 ms in the engine (349 ms HTTP round trip); process GPU memory **13083 → 7944 MiB (−5.0 GiB)**; the shared counter was 749 MiB at both samples |
+| Decode at 2 GiB (sample B) | 9.0 tokens/s, same server process; the server log and code show the KV allocation is kept |
+| Grow back to 7168 MiB | 519 ms in the engine (534 ms round trip); process GPU memory back to 13017 MiB right after |
+| Decode after growing back (sample C) | 22.8 tokens/s; output digest equal to sample A |
+| Shrink while a 384-token generation was running | applied between two decode steps in 294 ms (`slots_processing: 1`); the generation finished, and its text matched the unresized reference run |
+| Intermediate sizes 4096 → 1024 → 0 → 3072 → 7168 MiB | each applied in 163–589 ms in the engine (177–604 ms round trip); process GPU memory 10040 / 6954 / 5930 / 9013 / 13330 MiB |
+| Refusals | 7 refused requests: 403 for a missing or wrong token and for a size above the ceiling, 400 for a negative number, a string, an empty object and a non-JSON body. The sampled GPU memory counters did not change and no resize was recorded. The server had a token configured in this run; the case of a server started without a token is covered by the component test, not by this run. |
+| Two POSTs sent at once | both returned 200 and were applied one after the other (the second one's `before` equals the first one's `after`) |
+| Upstream llama.cpp (base commit, built separately), same inference flags | identical greedy output to sample A; 22.6 tokens/s (single sample) |
+
+Notes:
+- **Output at a smaller cache differs.** The output at 2 GiB differs from the output at 7 GiB in this run. A resize alone did not change the output: sample C matches sample A.
+- **The first tokens after a resize are slower.** The rebuilt cache starts empty. The intermediate-size decode figures are 32-token samples taken right after each resize, so they are not steady-state speeds. In that sample a cache of 0, with experts computed on the CPU (`--cpu-moe`), was faster (17.4 tokens/s) than a 1 GiB cache that was still refilling (6.2 tokens/s).
+- **The other GPU is touched slightly.** The per-process counters showed about 140 MiB on the other GPU, even though only `ROCm1` was selected. We did not trace which component allocated it.
+- **What the memory figures do and do not show.** They are the Windows counters of one process, sampled after each step. They are not a claim about every allocation the driver makes.
+
+**HIP graph mitigation:**
+- The release replay, on a build of the release candidate (the same compiled code as `v0.1.0-alpha.1`), ran in two consecutive blocks of ten relaunches. With the switch unset, two cycles logged `ECONNRESET` and were marked as crashes. With the switch enabled, all ten returned the expected text. The one-sided Fisher exact p-value was 0.237, so ten cycles per arm cannot establish the effect on their own. The replay records contain no binary hashes or crash stacks. See [docs/cie/hip-graph-reinstantiate.md](docs/cie/hip-graph-reinstantiate.md).
+
+**Tests:**
+- `test-moe-resize` (the resize driver; no device needed) passes on the CPU build (MSVC) and on the HIP build.
+- `test-server-component` (includes the endpoint request checks) passes on the CPU build.
+
+**End to end from the source tarball:**
+- Extracted the source tarball and built it with the documented command (`.\scripts\build-hip-windows.ps1 -GpuTargets gfx1030`) and the script's defaults: portable CPU code, and no prebuilt web UI (`LLAMA_USE_PREBUILT_UI=OFF` in the CMake cache). `test-moe-resize` passed on that build.
+- The server was started with the arguments of the resize example above plus `-dev ROCm1 -c 16384 --port 18350` and `LLAMA_MOE_CACHE_DIRECT_IO=1`, by a local test harness rather than `Start-Process` (the harness also put the HIP SDK `bin` folder on `PATH`), and without `--no-webui`. It returned HTTP 404 at `/`.
+- The README `curl` commands: the GET returned the state, the shrink to 2048 MiB and the grow to 7168 MiB returned status 1, and a request for 9000 MiB returned HTTP 403 (above the ceiling).
+- The README PowerShell steps, with port 18350: the token lines produced 64 lowercase hex characters; the shrink took 254 ms in the engine and the grow 393 ms.
+- `scripts/cie-moe-cache-demo.ps1`, run as in the PowerShell block above (`powershell -NoProfile -ExecutionPolicy Bypass -File ... -ServerPid <pid>`), logged a 236 ms shrink round trip with one slot processing (process GPU memory 11544 → 7030 MiB), then a completed 512-token response and a grow back to 7168 MiB (397 ms round trip). Its input checks refused an `ftp://` URL, out-of-range numbers and a shrink size that was not below the starting size.
+- With native MTP speculative decoding (`--spec-type draft-mtp --spec-draft-n-max 1`), a shrink to 2 GiB took 233 ms in the engine with one slot processing. The three 256-token greedy outputs (before, during and after the resize) were byte-identical. Draft acceptance changed slightly: 116/139 before, 115/140 during the resize and 116/139 after growing back.
+- A later walkthrough used a fresh build of the source archive and ran the PowerShell steps with `Start-Process` as written (with the `PATH` line and a quoted model path), then the `curl` commands and the demo (a 372 ms shrink round trip with one slot processing, process GPU memory 15883 → 11369 MiB), and stopped the server with Ctrl+C (exit code 0). The test PC has two GPUs; `HIP_VISIBLE_DEVICES=1` was set so that only one was used.
+
+## Known limitations
+
+- **Single tested platform.** Live resizing and the HIP mitigation were only run on Windows + HIP (ROCm 6.4) + RX 6800 XT. The CPU (MSVC) build and the two test programs were also run. No other backend or OS was tested.
+- **Resize scheduling and reporting.** A few edge cases in the resize path are known and not fixed in this release: a sustained backlog of authorized resize requests can delay generation, and in rare failure paths the reported result can be wrong or a snapshot can show `"capable": false`. The list is in [docs/cie/moe-cache-resize.md](docs/cie/moe-cache-resize.md#known-limitations). Use a standalone (non-router) `llama-server` instance for live resizing.
+- **The trust boundary is the local operator.** The token protects against other local users and accidental callers. It is not multi-tenant isolation. Anyone who can read the token, or who runs as the server's user, can resize the cache up to the ceiling.
+- **No external resource authority.** The ceiling is fixed at launch. After a contraction, a token holder can grow the cache back up to that ceiling. CIE has no protocol yet for an external controller to lower the ceiling at runtime. Integrators who need managed allocation must enforce it outside the engine.
+- **Peak memory during a resize** is the old cache released first, then the new one allocated, so the two never coexist. Compute buffers are re-reserved, so expect transient allocation churn. Generation is paused while the cache is rebuilt; a failed rebuild can leave the context unusable (see the rules above). Memory accounting reflects the backend's view; driver-level residency can lag.
+- **Host memory pressure:** releasing the old cache reads its state back from the device into host memory (upstream behaviour). If the host is out of memory at that moment, the process can terminate.
+- **Speculative decoding:** only the main model's expert cache is resized. A draft or MTP context keeps its own allocation.
+- **The HIP graph mitigation** is an availability mitigation: it avoids the graph update call on one reproduced crash path. It does not prove HIP graphs reliable in general. If you see crashes in graph code, `GGML_CUDA_DISABLE_GRAPHS=1` is the conservative fallback.
+- Not included: automatic cache sizing, predictive prefetch, expert-residency policies and other research features. They were not qualified, so they are not in this release.
+
+## Security
+
+See [SECURITY.md](SECURITY.md). In short: bind to `127.0.0.1` (the default unless you pass `--host` or `LLAMA_ARG_HOST`), keep `--endpoint-moe-cache` off unless you need it, treat the token as a secret, and treat model files as untrusted input, as upstream llama.cpp's own security notes describe. The build script builds without TLS (`LLAMA_OPENSSL=OFF`); for remote access put an external TLS terminator in front.
+
+## Contributing and issues
+
+Issues and pull requests that concern CIE's patches are welcome here. Problems that also occur in upstream llama.cpp belong upstream: please reproduce them there first. Changes that are useful outside CIE are offered upstream, following [llama.cpp's contribution and AI-usage policy](AGENTS.md). CIE tries to stay a thin patch set, not a diverging fork.
+
+## How this was made
+
+The CIE patches were developed with substantial AI assistance (Anthropic Claude models), under the direction of the project's human maintainer, who is accountable for the release. Commits carry `Co-Authored-By` trailers that disclose this. Runtime release and restore of the upstream expert cache has also been proposed independently upstream (see above). CIE makes no claim of priority or exclusivity.
+
+## License
+
+MIT, like upstream llama.cpp: see [LICENSE](LICENSE) (Copyright (c) 2023-2026 The ggml authors). CIE's own changes are released under the same MIT license (Copyright (c) 2026 bjlly123). Third-party components that upstream vendors keep their own licenses: see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [licenses/](licenses/).
+
+The upstream llama.cpp README is preserved at [docs/llama.cpp-README.md](docs/llama.cpp-README.md).

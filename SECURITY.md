@@ -1,106 +1,32 @@
-# Security Policy
-
- - [**Reporting a vulnerability**](#reporting-a-vulnerability)
- - [**Requirements**](#requirements)
- - [**Covered Topics**](#covered-topics)
- - [**Using llama.cpp securely**](#using-llamacpp-securely)
-   - [Untrusted models](#untrusted-models)
-   - [Untrusted inputs](#untrusted-inputs)
-   - [Data privacy](#data-privacy)
-   - [Untrusted environments or networks](#untrusted-environments-or-networks)
-   - [Multi-Tenant environments](#multi-tenant-environments)
+# Security policy (Cassiopeia Inference Engine)
 
 ## Reporting a vulnerability
 
-> [!IMPORTANT]
-> The private security disclosure program is disabled until further notice. Please submit patches with fixes directly to the repo as public PRs. Emails will be ignored.
+Use GitHub private vulnerability reporting: open this repository's Security tab and choose **Report a vulnerability** (https://github.com/bjlly123/cass-inference/security/advisories/new).
 
-If you have discovered a security vulnerability in this project that falls inside the [covered topics](#covered-topics), please report it privately. **Do not disclose it as a public issue.** This gives us time to work with you to fix the issue before public exposure, reducing the chance that the exploit will be used before a patch is released.
+Please report vulnerabilities in CIE's own changes (listed in [CIE-PATCHES.md](CIE-PATCHES.md)) privately through the channel above, and do not open a public issue. CIE is maintained by one person on a best-effort basis. Please allow up to 90 days before disclosing publicly.
 
-Please disclose it as a private [security advisory](https://github.com/ggml-org/llama.cpp/security/advisories/new).
+If a vulnerability also affects upstream llama.cpp or ggml, report it to upstream according to [their security policy](https://github.com/ggml-org/llama.cpp/blob/master/SECURITY.md). Upstream's policy at the pinned revision is preserved in [docs/llama.cpp-SECURITY.md](docs/llama.cpp-SECURITY.md).
 
-A team of volunteers on a reasonable-effort basis maintains this project. As such, please give us at least 90 days to work on a fix before public exposure.
+## Security posture of CIE's additions
 
-### AI-powered code scan
+| Topic | Behaviour |
+|---|---|
+| Network binding | Unchanged from upstream: `llama-server` binds to `127.0.0.1` unless you pass `--host` (or set `LLAMA_ARG_HOST`). |
+| Expert-cache management endpoint | `GET/POST /moe-cache` are registered, but off by default: both answer 501 until you pass `--endpoint-moe-cache` (or set `LLAMA_ARG_ENDPOINT_MOE_CACHE`). |
+| Authentication | **GET** (state only) needs no cache token: any caller that passes the server's normal request checks can read it. If you set `--api-key`, that applies to GET and POST like any other endpoint. **POST** additionally needs `LLAMA_MOE_CACHE_TOKEN` set in the server's environment, and a matching `X-Moe-Cache-Token` request header. The token is read once at startup (changing the environment later has no effect). Without a configured token every POST is refused. The token is independent of `--api-key`. |
+| Token comparison | The comparison has no early exit on the first mismatching byte. It is not a constant-time guarantee: its running time depends on the lengths of the two values. |
+| Resource ceiling | A POST above `--moe-cache-max-mib` is refused with 403, and nothing is allocated. The ceiling defaults to the launch `--moe-cache-mib`. It limits POST targets only, not the library API, the launch size, or how often resizes are requested. |
+| Concurrency | Resizes are queued as server tasks and run one after another on the server's main loop, between decode steps. |
+| Idle sleep, router mode | The server refuses to start with `--endpoint-moe-cache` together with idle sleep (`--sleep-idle-seconds` of 0 or more; `-1` is fine). In router mode the endpoint answers 501: call the instance that serves the model. A router child can be called directly, which bypasses the router's own API key. |
+| Transport | The token is a reusable credential sent in a request header. The Windows build script (`scripts/build-hip-windows.ps1`) sets `LLAMA_OPENSSL=OFF`, so a server built with it has no TLS. For anything but loopback, put an external TLS terminator (for example a reverse proxy) in front of it. Avoid putting real tokens in command-line arguments that are logged, and avoid sending them through proxies that log headers. |
+| Graph switch | `GGML_CUDA_GRAPH_REINSTANTIATE` changes how GPU graphs are refreshed in the CUDA/HIP backend (it is read once, and any value, including `0`, enables it). It is off by default. It is an availability mitigation for a crash observed in the HIP runtime, not a security feature. |
 
-llama.cpp has an AI security scanner that scans the code periodically. The full prompts and tool set can be found in [ggml-org/security-scan-prompt](https://github.com/ggml-org/security-scan-prompt).
+## Trust boundary and known risks
 
-We greatly appreciate reports that reflect genuine research effort, and we are happy to spend our time reviewing them. Findings that an autonomous AI agent can surface on its own add little on top of the scans we already run.
-
-### Requirements
-
-Before submitting your report, ensure you meet the following requirements:
-
-- You have read this policy and fully understand it.
-- You have searched for existing discussions of the issue. If it has already been reported, your report will likely be rejected as a duplicate.
-- AI is only permitted in an assistive capacity as stated in [AGENTS.md](AGENTS.md). We do not accept reports that are written exclusively by AI.
-- Your report must include a working Proof-of-Concept in the form of a script and/or attached files.
-
-Maintainers reserve the right to close the report if these requirements are not fulfilled.
-
-### Covered Topics
-
-Only vulnerabilities that fall within these parts of the project are considered valid. For problems falling outside of this list, please report them as issues.
-
-- `src/**/*`
-- `ggml/**/*`
-- `gguf-py/**/*`
-- `tools/server/*`, **excluding** the following topics:
-    - Llama Chat, the built-in chat app (`ui/apps/chat`)
-    - Features marked as experimental
-    - Features not recommended for use in untrusted environments (e.g., router, MCP)
-    - Bugs that can lead to Denial-of-Service attack
-
-Note that none of the topics under [Using llama.cpp securely](#using-llamacpp-securely) are considered vulnerabilities in LLaMA C++.
-
-Denial-of-Service (DoS) bugs are generally not treated as vulnerabilities. We don't reject them outright, but we look at them case-by-case and only accept those that are genuinely worth fixing.
-
-For vulnerabilities that fall within the `vendor` directory, please report them directly to the third-party project.
-
-## Using llama.cpp securely
-
-### Untrusted models
-Be careful when running untrusted models. This classification includes models created by unknown developers or utilizing data obtained from unknown sources.
-
-*Always execute untrusted models within a secure, isolated environment such as a sandbox* (e.g., containers, virtual machines). This helps protect your system from potentially malicious code.
-
-> [!NOTE]
-> The trustworthiness of a model is not binary. You must always determine the proper level of caution depending on the specific model and how it matches your use case and risk tolerance.
-
-### Untrusted inputs
-
-Some models accept various input formats (text, images, audio, etc.). The libraries converting these inputs have varying security levels, so it's crucial to isolate the model and carefully pre-process inputs to mitigate script injection risks.
-
-For maximum security when handling untrusted inputs, you may need to employ the following:
-
-* Sandboxing: Isolate the environment where the inference happens.
-* Pre-analysis: Check how the model performs by default when exposed to prompt injection (e.g. using [fuzzing for prompt injection](https://github.com/FonduAI/awesome-prompt-injection?tab=readme-ov-file#tools)). This will give you leads on how hard you will have to work on the next topics.
-* Updates: Keep both LLaMA C++ and your libraries updated with the latest security patches.
-* Input Sanitation: Before feeding data to the model, sanitize inputs rigorously. This involves techniques such as:
-    * Validation: Enforce strict rules on allowed characters and data types.
-    * Filtering: Remove potentially malicious scripts or code fragments.
-    * Encoding: Convert special characters into safe representations.
-    * Verification: Run tooling that identifies potential script injections (e.g. [models that detect prompt injection attempts](https://python.langchain.com/docs/guides/safety/hugging_face_prompt_injection)).
-
-### Data privacy
-
-To protect sensitive data from potential leaks or unauthorized access, it is crucial to sandbox the model execution. This means running the model in a secure, isolated environment, which helps mitigate many attack vectors.
-
-### Untrusted environments or networks
-
-If you can't run your models in a secure and isolated environment or if it must be exposed to an untrusted network, make sure to take the following security precautions:
-* Do not use the RPC backend, [ggml-rpc-server](https://github.com/ggml-org/llama.cpp/tree/master/tools/rpc) and [llama-server](https://github.com/ggml-org/llama.cpp/tree/master/tools/server) functionality (see https://github.com/ggml-org/llama.cpp/pull/13061).
-* Confirm the hash of any downloaded artifact (e.g. pre-trained model weights) matches a known-good value.
-* Encrypt your data if sending it over the network.
-
-### Multi-Tenant environments
-
-If you intend to run multiple models in parallel with shared memory, it is your responsibility to ensure the models do not interact or access each other's data. The primary areas of concern are tenant isolation, resource allocation, model sharing and hardware attacks.
-
-1. Tenant Isolation: Models should run separately with strong isolation methods to prevent unwanted data access. Separating networks is crucial for isolation, as it prevents unauthorized access to data or models and malicious users from sending graphs to execute under another tenant's identity.
-
-2. Resource Allocation: A denial of service caused by one model can impact the overall system health. Implement safeguards like rate limits, access controls, and health monitoring.
-
-3. Model Sharing: In a multitenant model sharing design, tenants and users must understand the security risks of running code provided by others. Since there are no reliable methods to detect malicious models, sandboxing the model execution is the recommended approach to mitigate the risk.
-
-4. Hardware Attacks: GPUs or TPUs can also be attacked. [Researches](https://scholar.google.com/scholar?q=gpu+side+channel) has shown that side channel attacks on GPUs are possible, which can make data leak from other models or processes running on the same system at the same time.
+- **The local operator is trusted.** The token keeps other local users and stray scripts from resizing the cache, provided they cannot read the server's environment. It does not protect against code running as the same OS user, and it is not designed for multi-tenant use.
+- **Denial of service.** A token holder can shrink the cache to 0 (generation keeps working, but is usually slower) or resize it repeatedly. Each resize pauses generation while the cache is rebuilt, and a sustained stream of resize requests can delay generation further. A failed rebuild can leave the cache gone or, rarely, the context unable to decode until a later resize succeeds. Do not hand the token to untrusted parties.
+- **Growing again after a contraction** is allowed up to the launch ceiling. CIE cannot track an external allocator's later decisions. If another program is using memory that the cache gave up, an authorised grow can make allocations fail in that program, or in CIE. CIE attempts to restore the previous target. If it cannot restore that target, it tries to run without a cache. If that also fails, decoding can become unavailable.
+- **Do not expose the server to untrusted networks.** If you must bind to a non-loopback address, use `--api-key`, an external TLS terminator and firewalling, and keep `--endpoint-moe-cache` off or reachable only by the operator.
+- **Router-managed children.** Prefer a standalone instance for live resizing. See the known limitations in [docs/cie/moe-cache-resize.md](docs/cie/moe-cache-resize.md).
+- **Model files are untrusted input**, exactly as in upstream llama.cpp. Only load GGUF files from sources you trust.
