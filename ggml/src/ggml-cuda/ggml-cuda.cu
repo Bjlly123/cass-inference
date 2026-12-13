@@ -3248,6 +3248,17 @@ static void ggml_cuda_graph_update_executable(ggml_cuda_graph_instance & instanc
     GGML_UNUSED(device);
 #endif // USE_CUDA_GRAPH_CLUSTER_CHECK
 
+    // On ROCm 6.4 / Windows (RX 6800 XT, gfx1030) hipGraphExecUpdate was observed to fault (access violation) in a chunked
+    // prefill sequence. GGML_CUDA_GRAPH_REINSTANTIATE replaces every update of an existing executable with destroy + instantiate.
+    // This is a mitigation, not a fix for the root cause.
+    static const bool reinstantiate = getenv("GGML_CUDA_GRAPH_REINSTANTIATE") != nullptr;
+    if (reinstantiate) {
+        CUDA_CHECK(cudaGraphExecDestroy(instance));
+        instance.handle = nullptr;
+        CUDA_CHECK(cudaGraphInstantiate(&instance.handle, cuda_graph, nullptr, nullptr, 0));
+        return;
+    }
+
 #if CUDART_VERSION >= 12000
     cudaGraphExecUpdateResultInfo result_info;
     cudaError_t stat = cudaGraphExecUpdate(instance, cuda_graph, &result_info);
