@@ -10,6 +10,7 @@
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
+#include "llama-moe-resize.h"
 #include "llama-ext.h"
 #include "llama-sampler.h"
 #include "llama.h"
@@ -17,6 +18,8 @@
 #include <algorithm>
 #include <cinttypes>
 #include <cmath>
+#include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -609,6 +612,9 @@ llama_context::llama_context(
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
         }
 
+        // a context created with a MoE cache can be resized later, one created without cannot (the scheduler and the graph settings differ)
+        moe_cache_capable = !model.no_alloc() && (cparams.moe_cache_size > 0 || moe_cache != nullptr);
+
         sched_reserve();
 
         if (!cparams.flash_attn) {
@@ -637,7 +643,7 @@ llama_context::~llama_context() {
     moe_cache.reset();
 
     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
-    if (!model.no_alloc() && !opt_ctx) {
+    if (!model.no_alloc() && !opt_ctx && sched) {
         for (size_t i = 0; i < backend_ptrs.size(); ++i) {
             ggml_backend_t             backend = backend_ptrs[i];
             ggml_backend_buffer_type_t buft    = backend_buft[i];
@@ -1908,6 +1914,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 }
 
 int llama_context::encode(const llama_batch_ext & batch_inp) {
+    if (moe_cache_unusable) {
+        LLAMA_LOG_ERROR("%s: a MoE cache resize failed and the context has no scheduler, resize the cache again first\n", __func__);
+        return -1;
+    }
+
     if (batch_inp.tokens.empty()) {
         LLAMA_LOG_ERROR("%s: n_tokens == 0\n", __func__);
         return -1;
@@ -2170,6 +2181,11 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
 }
 
 int llama_context::decode(const llama_batch_ext & batch_inp) {
+    if (moe_cache_unusable) {
+        LLAMA_LOG_ERROR("%s: a MoE cache resize failed and the context has no scheduler, resize the cache again first\n", __func__);
+        return -1;
+    }
+
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
         return encode(batch_inp);
@@ -2948,6 +2964,177 @@ void llama_context::output_reorder() {
         }
     }
     embd_batch_idxs.clear();
+}
+
+// rebuild the MoE cache at a new size on the live context
+// the cache is released and built again with the KV cache and the model kept, between two decodes
+// the order is: graph results, scheduler, then the cache, so that nothing refers to a tensor of the released cache
+// the old and the new device buffers never exist together; the new cache starts empty, so the first requests after a resize pay the misses again
+// not thread-safe with decode: the caller runs it between two decodes
+// no exception leaves this function: if the state after an exception is unknown the context is marked unusable
+int32_t llama_context::moe_cache_resize(size_t size) {
+    // the context is only marked unusable if the teardown started and the run did not complete: an exception before that leaves it untouched
+    bool teardown_started = false;
+    bool run_done = false;
+    try {
+        const char * trace = std::getenv("LLAMA_MOE_CACHE_TRACE");
+        // an unusable context has no scheduler: a request for its current size (0) is still a resize
+        const auto verdict = llama_moe_resize_check(moe_cache_capable && !model.no_alloc(), moe_cache_unusable ? SIZE_MAX : cparams.moe_cache_size,
+                size, trace != nullptr && *trace != '\0', opt_ctx != nullptr);
+        if (verdict != LLAMA_MOE_RESIZE_GO) {
+            if (verdict != LLAMA_MOE_RESIZE_SAME) {
+                LLAMA_LOG_ERROR("%s: MoE cache resize refused: %s\n", __func__, llama_moe_resize_verdict_text(verdict));
+            }
+            return verdict == LLAMA_MOE_RESIZE_SAME ? 0 : -1;
+        }
+
+        synchronize();
+
+        // telemetry only: a failure to measure is 0 and never decides the outcome of the resize
+        auto cache_bytes = [this]() -> size_t {
+            size_t n = 0;
+            try {
+                if (moe_cache) {
+                    for (const auto & [buft, sz] : moe_cache->memory_breakdown()) {
+                        GGML_UNUSED(buft);
+                        n += sz;
+                    }
+                }
+            } catch (...) {
+                n = 0;
+            }
+            return n;
+        };
+        const size_t before  = cache_bytes();
+        const size_t old_req = cparams.moe_cache_size;
+        const int64_t t0 = ggml_time_us();
+
+        llama_moe_resize_ops ops;
+        ops.release = [this, &teardown_started]() {
+            teardown_started = true;
+            for (auto & r : gf_res_prev) {
+                r->reset();
+            }
+            gf_res_reserve->reset();
+            gf_res_prev_active = nullptr;
+            sched.reset();
+            moe_cache.reset();
+            cparams.moe_cache_size = 0;
+            sched_need_reserve = true;
+        };
+        ops.build = [this](size_t sz) {
+            if (sz > 0) {
+                moe_cache = std::make_unique<llama_moe_cache>(model, false, backend_ptrs, backend_buft, sz, cparams.moe_cache_cpu_share);
+                cparams.moe_cache_size = sz;
+            }
+            sched_need_reserve = true;
+            try {
+                sched_reserve();
+            } catch (...) {
+                // sched_reserve() clears the flag before it allocates: a context that failed here has to reserve again before it is used
+                sched_need_reserve = true;
+                throw;
+            }
+        };
+        const auto res = llama_moe_resize_run(ops, old_req, size);
+        run_done = true;
+
+        moe_cache_unusable     = res.unusable;
+        moe_resize_last_us     = ggml_time_us() - t0;
+        moe_resize_last_before = before;
+        moe_resize_last_after  = cache_bytes();
+        if (res.status > 0) {
+            moe_resizes++;
+        } else {
+            moe_resize_fails++;
+            LLAMA_LOG_ERROR("%s: MoE cache resize to %.0f MiB failed (%s), %s\n", __func__, size/1048576.0, res.error.c_str(),
+                res.unusable ? "the context cannot decode until a resize succeeds" :
+                res.restored ? "the previous cache was restored" : res.installed > 0 ? "a cache is installed" : "running without a cache");
+        }
+        LLAMA_LOG_INFO("%s: MoE cache resized: %.0f -> %.0f MiB (requested %.0f MiB) in %.1f ms, status %d\n", __func__,
+            before/1048576.0, moe_resize_last_after/1048576.0, size/1048576.0, moe_resize_last_us/1000.0, (int) res.status);
+        return res.status;
+    } catch (...) {
+        moe_resize_fails++;
+        if (teardown_started && !run_done) {
+            // the state of the scheduler and of the cache is not known
+            moe_cache_unusable = true;
+            sched_need_reserve = true;
+        }
+        return -1;
+    }
+}
+
+// the JSON is built without printf-style formatting: no fixed buffers, no locale (integers only), backend names escaped
+static void llama_json_append_string(std::string & out, const char * s) {
+    out += '"';
+    for (; s && *s; ++s) {
+        const unsigned char c = (unsigned char) *s;
+        if (c == '"' || c == '\\') {
+            out += '\\';
+            out += (char) c;
+        } else if (c < 0x20) {
+            static const char hex[] = "0123456789abcdef";
+            out += "\\u00";
+            out += hex[c >> 4];
+            out += hex[c & 15];
+        } else if (c >= 0x80) {
+            out += '?'; // not necessarily UTF-8
+        } else {
+            out += (char) c;
+        }
+    }
+    out += '"';
+}
+
+const char * llama_context::moe_cache_info() {
+    try {
+        // the cache buffers are listed by buffer type: each type is attributed to the first backend that uses it
+        // the devices can add up to less than cache_bytes: staging and host buffers of types no backend of the context uses are only in the total
+        std::map<ggml_backend_buffer_type_t, size_t> breakdown;
+        if (moe_cache) {
+            breakdown = moe_cache->memory_breakdown();
+        }
+        size_t cache = 0;
+        for (const auto & [buft, size] : breakdown) {
+            GGML_UNUSED(buft);
+            cache += size;
+        }
+        std::string per_dev = "[";
+        for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+            size_t c = 0;
+            if (auto it = breakdown.find(backend_buft[i]); it != breakdown.end()) {
+                c = it->second;
+                breakdown.erase(it);
+            }
+            const size_t k = sched ? ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[i]) : 0;
+            if (i > 0) {
+                per_dev += ',';
+            }
+            per_dev += "{\"backend\":";
+            llama_json_append_string(per_dev, ggml_backend_name(backend_ptrs[i]));
+            per_dev += ",\"cache_bytes\":" + std::to_string(c) + ",\"compute_bytes\":" + std::to_string(k) + "}";
+        }
+        per_dev += "]";
+
+        std::string json = "{\"capable\":";
+        json += moe_cache_capable ? "true" : "false";
+        json += ",\"usable\":";
+        json += moe_cache_unusable ? "false" : "true";
+        json += ",\"requested_bytes\":" + std::to_string(cparams.moe_cache_size);
+        json += ",\"cache_bytes\":" + std::to_string(cache);
+        json += ",\"cache_mib\":" + std::to_string(cache/1048576);
+        json += ",\"resizes\":" + std::to_string(moe_resizes);
+        json += ",\"failed\":" + std::to_string(moe_resize_fails);
+        json += ",\"last_us\":" + std::to_string(moe_resize_last_us);
+        json += ",\"last_before_bytes\":" + std::to_string(moe_resize_last_before);
+        json += ",\"last_after_bytes\":" + std::to_string(moe_resize_last_after);
+        json += ",\"devices\":" + per_dev + "}";
+        moe_info_json = std::move(json);
+    } catch (...) {
+        moe_info_json = "{\"capable\":false,\"usable\":false,\"error\":\"out of memory\"}";
+    }
+    return moe_info_json.c_str();
 }
 
 //
@@ -4224,7 +4411,7 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
             ggml_backend_buffer_type_t buft    = ggml_backend_sched_get_buffer_type(sched.get(), backend);
             ret[buft].compute += backend_buf_exp_size[i];
         }
-    } else {
+    } else if (sched) { // a context whose MoE cache resize failed completely has no scheduler
         for (const auto & backend_ptr : backends) {
             ggml_backend_t             backend = backend_ptr.get();
             ggml_backend_buffer_type_t buft    = ggml_backend_sched_get_buffer_type(sched.get(), backend);
@@ -4744,6 +4931,19 @@ bool llama_get_causal_attn(const llama_context * ctx) {
 
 void llama_synchronize(llama_context * ctx) {
     ctx->synchronize();
+}
+
+int32_t llama_moe_cache_resize(llama_context * ctx, size_t size) {
+    // no exception crosses the C API
+    try {
+        return ctx->moe_cache_resize(size);
+    } catch (...) {
+        return -1;
+    }
+}
+
+const char * llama_moe_cache_info(llama_context * ctx) {
+    return ctx->moe_cache_info();
 }
 
 float * llama_get_logits(llama_context * ctx) {

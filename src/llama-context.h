@@ -60,6 +60,10 @@ struct llama_context {
 
     void synchronize();
 
+    // rebuild the MoE cache at a new size on the live context, see llama_moe_cache_resize
+    int32_t moe_cache_resize(size_t size);
+    const char * moe_cache_info();
+
     const llama_model   & get_model()   const;
     const llama_cparams & get_cparams() const;
 
@@ -348,6 +352,14 @@ private:
 
     llama_memory_ptr memory;
     llama_moe_cache_ptr moe_cache;
+    bool    moe_cache_capable = false; // created with a MoE cache: the graph and scheduler settings were decided for it
+    int64_t moe_resizes = 0;           // successful run-time resizes
+    int64_t moe_resize_fails = 0;
+    int64_t moe_resize_last_us = 0;
+    bool    moe_cache_unusable = false; // a resize failed down to the build without a cache: decode and encode refuse until a resize succeeds
+    size_t  moe_resize_last_before = 0;
+    size_t  moe_resize_last_after  = 0;
+    std::string moe_info_json;
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};

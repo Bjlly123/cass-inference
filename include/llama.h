@@ -1143,6 +1143,25 @@ extern "C" {
     // and is not necessary to call it explicitly in most cases
     LLAMA_API void llama_synchronize(struct llama_context * ctx);
 
+    // [EXPERIMENTAL] Rebuild the MoE expert cache of the context at a new size, between two decodes
+    // size is in bytes, split among the devices like --moe-cache-mib N; 0 removes the cache
+    // The old device buffers are released first, then the new ones are allocated and the graphs are reserved again
+    // The model and the KV cache are kept; the new cache starts empty
+    // Not thread-safe with llama_decode: call it between decodes
+    // The context must have been created with a MoE cache (moe_cache_size > 0): that is what "capable" means in the info
+    // Only experts held in host memory use expert-cache buffers; rebuilding the scheduler can still allocate compute buffers
+    // An initialized optimizer blocks resizing; a nonempty LLAMA_MOE_CACHE_TRACE blocks cache rebuilds
+    // Releasing the old cache can need host memory (the cache reads its device state back), so a resize can fail on a host that is short of memory
+    // Returns 1 = resized, 0 = nothing to do (same size), -1 = failed; no exception is thrown
+    // On failure the previous size is restored if possible, otherwise the context runs without a cache
+    // If not even that works, the context cannot decode or encode (they return an error) until a later resize succeeds, see "usable" in the info
+    LLAMA_API int32_t llama_moe_cache_resize(struct llama_context * ctx, size_t size);
+
+    // [EXPERIMENTAL] JSON with the state of the MoE cache (usable, bytes allocated, requested, compute buffers, resize counters)
+    // The numbers are integers; the per-device cache bytes can add up to less than cache_bytes (staging and host buffers of other types)
+    // The string is valid until the next call on the same context
+    LLAMA_API const char * llama_moe_cache_info(struct llama_context * ctx);
+
     // Token logits obtained from the last call to llama_decode()
     // The logits for which llama_batch.logits[i] != 0 are stored contiguously
     // in the order they have appeared in the batch.
