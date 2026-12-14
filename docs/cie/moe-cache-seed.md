@@ -46,6 +46,7 @@ Point `LLAMA_MOE_CACHE_SEED_FILE` at a directory that only the server's account 
 
 ## Limits
 
+- A read that never returns (a failing disk or share) blocks a save, a load and the cleanup after a failed one without limit, as it blocks any other read of an expert; there is no timeout.
 - Not measured yet: the effect on the first request and the longer start are to be measured on the target machine.
 - Only experts that were resident when the file was saved are seeded, ranked by their decayed use count at save time; the counts themselves are not kept, so a load starts every expert with the same count and the cache re-learns the real ones.
 - The saved state is what the cache holds when the request arrives, not a long-run average: save after a representative warm-up.

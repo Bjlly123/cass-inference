@@ -737,10 +737,11 @@ static void test_wait_done() {
             for (size_t i = 0; i < 3; ++i) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(40));
                 {
+                    // counted before the state is published, under the same lock: whoever sees the state sees the count
                     std::lock_guard<std::mutex> lock(mutex);
+                    finished++;
                     state[i] = 1;
                 }
-                finished++;
                 cv.notify_all();
             }
         });
@@ -755,8 +756,8 @@ static void test_wait_done() {
             caught = true;
         }
         CHECK(caught);
-        CHECK(finished.load() == 3); // all three reads had completed before the catch ran
-        workers.join();
+        workers.join(); // asserted after the join: nothing is read while a worker is still running
+        CHECK(finished.load() == 3); // and all three reads had completed before the catch ran (the scope left only when all states were set)
         CHECK(state[3] == 0);
     }
     // a read that failed (state 2) counts as done

@@ -1,5 +1,7 @@
 #include "llama-moe-resize.h"
 
+#include "ggml.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -231,7 +233,9 @@ void llama_moe_wait_done(std::mutex & mutex, std::condition_variable & cv, const
             return true;
         });
     } catch (...) {
-        // a failure to wait cannot be reported from here: the callers are on a path that is already leaving
+        // fail closed: the callers are on a path that is already leaving, they cannot report this, and going on while a worker may still read into
+        // memory that is about to be reused or freed is undefined behaviour; stopping is not
+        GGML_ABORT("the MoE cache reader could not wait for its reads to finish (the mutex or the wait failed)");
     }
 }
 
