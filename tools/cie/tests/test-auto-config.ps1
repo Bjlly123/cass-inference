@@ -212,7 +212,7 @@ try {
 } finally { Remove-TestRig $rig }
 
 Write-Host '[11] helpers and CLI'
-Assert-Eq (ConvertTo-CieArgString @('-m', 'D:\a b\m.gguf', '--x', '')) '-m "D:\a b\m.gguf" --x ""' 'argument quoting'
+Assert-Eq (ConvertTo-CieArgString @('-m', 'X:\a b\m.gguf', '--x', '')) '-m "X:\a b\m.gguf" --x ""' 'argument quoting'
 Assert-Eq ((Split-CieArgString '-c 4096 --name "a b"') -join '|') '-c|4096|--name|a b' 'ServerArgs splitting'
 $imp = Get-CiePeImports (Join-Path $env:SystemRoot 'System32\kernel32.dll')
 Assert-That ($imp.Count -gt 0) ('PE import parser reads kernel32.dll (' + $imp.Count + ' imports)')
