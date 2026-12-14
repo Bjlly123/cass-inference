@@ -110,7 +110,7 @@ $explain = [ordered]@{
     '^(hipblas|rocblas|hipblaslt|rocsolver|rocsparse)\.dll$' = 'AMD HIP SDK math library. Not shipped by CIE; install the AMD HIP SDK for Windows and put its bin directory (for example C:\Program Files\AMD\ROCm\6.4\bin) on PATH.'
     '^amd_comgr.*\.dll$'          = 'AMD code-object manager, part of the AMD HIP SDK. Not shipped by CIE; install the AMD HIP SDK and put its bin directory on PATH.'
     '^(vcruntime140|vcruntime140_1|msvcp140|msvcp140_1|msvcp140_2|concrt140|vcomp140)\.dll$' = 'Microsoft Visual C++ runtime. Not shipped by CIE; install the "Microsoft Visual C++ Redistributable for Visual Studio 2015-2022 (x64)" from https://aka.ms/vs/17/release/vc_redist.x64.exe'
-    '^(libomp|libomp140)[\w.]*\.dll$' = 'LLVM OpenMP runtime used by the AMD clang compiler (part of the AMD HIP SDK bin directory). Not shipped by CIE.'
+    '^libomp[\w.]*\.dll$' = 'LLVM OpenMP runtime (Microsoft build, libomp140.x86_64.dll) that this build was linked against. Microsoft does not allow redistributing it separately, so CIE cannot ship it, and it is not certain that the Visual C++ Redistributable installs it. Install the latest Visual C++ Redistributable (x64) first and run this check again; if it is still missing, use a CIE build made with OpenMP off (see README-BINARY.md).'
 }
 
 function Test-ApiSet([string]$n) { return ($n -match '^(api|ext)-ms-') }

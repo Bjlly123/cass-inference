@@ -33,4 +33,6 @@ The changes listed in CIE-PATCHES.md (an opt-in HIP/CUDA graph re-instantiation 
 
 ## Runtime libraries not included
 
-CIE publishes source code only. It does not include the AMD HIP runtime (amdhip64_*.dll, installed with the AMD GPU driver) or the AMD HIP SDK libraries (hipBLAS, rocBLAS, hipBLASLt, amd_comgr). Windows HIP builds need the AMD HIP SDK for Windows, which is installed and licensed separately by AMD. No model weights are included.
+CIE's source tree does not include the AMD HIP runtime (amdhip64_*.dll, installed with the AMD GPU driver) or the AMD HIP SDK libraries (hipBLAS, rocBLAS, hipBLASLt, amd_comgr). Windows HIP builds need the AMD HIP SDK for Windows, which is installed and licensed separately by AMD. No model weights are included.
+
+Binary packages made with `scripts/cie-package-windows.ps1` contain only the programs and libraries built from this source tree. They contain none of the AMD or Microsoft runtime files above, nor the Microsoft Visual C++ runtime (msvcp140, vcruntime140) or Microsoft's OpenMP runtime (libomp140); those are prerequisites the user installs. The license texts of the third-party code compiled into the binaries are in the package's `licenses/` folder.
