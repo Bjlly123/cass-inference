@@ -412,6 +412,24 @@ Source: this build was made from commit $commit (tree $tree) of the CIE source, 
 "@
 Write-LfFile (Join-Path $stage 'README-BINARY.md') $readme
 
+# ---- verify what was staged (the bytes that go into the ZIP, not the source copies) ---------------------------------------------
+# every program and DLL anywhere in the package (also under ui\) must be one of the selected CIE binaries in bin\, or the pinned
+# bin\libomp.dll; staged binaries must still match the build's checksums; the bundled runtime and its license must still be the pinned files
+$stagedNames = @{}; foreach ($f in $selected) { $stagedNames["bin\$($f.Name)".ToLowerInvariant()] = 1 }
+if ($bundledOmp) { $stagedNames['bin\libomp.dll'] = 1 }
+foreach ($f in (Get-ChildItem -LiteralPath $stage -Recurse -File | Where-Object { $_.Extension -in '.exe', '.dll', '.sys', '.ocx', '.cpl', '.scr', '.com' })) {
+    $rel = $f.FullName.Substring($stage.Length).TrimStart('\')
+    if (-not $stagedNames.ContainsKey($rel.ToLowerInvariant())) { Fail 'RUNTIME_DLL_REFUSED' "$rel is a program or DLL that is not one of the CIE binaries selected from bin\ (for example from -UiDir or licenses\); refused." }
+    $h = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+    $n = $f.Name
+    if ($n -eq 'libomp.dll') { if ($h -ne $llvmOmpDllSha) { Fail 'CHANGED_AFTER_BUILD' "staged bin\libomp.dll has SHA-256 $h, not the pinned $llvmOmpDllSha" } }
+    elseif ($buildSums.Count -gt 0 -and $buildSums[$n] -ne $h) { Fail 'CHANGED_AFTER_BUILD' "staged $rel differs from BUILD-SHA256SUMS.txt (changed while packaging)" }
+}
+if ($bundledOmp) {
+    $stLic = Join-Path $stage 'licenses\LLVM-OpenMP-LICENSE.TXT'
+    if (-not (Test-Path -LiteralPath $stLic) -or (Get-FileHash -LiteralPath $stLic -Algorithm SHA256).Hash.ToLowerInvariant() -ne $llvmOmpLicSha) { Fail 'MISSING_LICENSE' 'the staged licenses\LLVM-OpenMP-LICENSE.TXT is missing or is not the LLVM 22.1.8 openmp/LICENSE.TXT (a file of the same name in the source licenses\ folder would replace it)' }
+}
+
 # ---- scan the text files, then SHA256SUMS ---------------------------------------------------------------------------------------
 $textLeaks = New-Object System.Collections.ArrayList
 foreach ($t in (Get-ChildItem -LiteralPath $stage -Recurse -File | Where-Object { $_.Extension -in '.md', '.json', '.ps1', '.txt', '.html', '.js', '.css', '' -and $_.Directory.Name -ne 'bin' })) {

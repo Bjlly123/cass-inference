@@ -155,6 +155,8 @@ $llvmOmpPins = [ordered]@{
 $llvmOmp = @{}
 if ($LlvmOpenMP) {
     if ($NoOpenMP) { Fail 'BAD_ARGS' '-LlvmOpenMP and -NoOpenMP exclude each other' }
+    $ompOverride = @($ExtraDefs | Where-Object { $_ -match '(?i)^-D\s*(OpenMP_|GGML_OPENMP)' })
+    if ($ompOverride.Count) { Fail 'BAD_ARGS' "-ExtraDefs must not set OpenMP options together with -LlvmOpenMP: $($ompOverride -join ' ')" }
     if (-not (Test-Path -LiteralPath $LlvmOpenMP -PathType Container)) { Fail 'MISSING_OPENMP' "-LlvmOpenMP directory not found: $LlvmOpenMP" }
     $LlvmOpenMP = (Resolve-Path -LiteralPath $LlvmOpenMP).Path.TrimEnd('\')
     foreach ($name in $llvmOmpPins.Keys) {
@@ -295,11 +297,15 @@ if ($LlvmOpenMP) {
     Copy-Item -LiteralPath $llvmOmp['libomp.dll'] -Destination (Join-Path $binDir 'libomp.dll') -Force
     Copy-Item -LiteralPath $llvmOmp['LICENSE.TXT'] -Destination (Join-Path $binDir 'LLVM-OpenMP-LICENSE.TXT') -Force
     $dumpbin = Get-Command dumpbin.exe -ErrorAction SilentlyContinue
+    if (-not $dumpbin) { Fail 'OPENMP_CHECK_FAILED' 'dumpbin.exe not found in the Visual Studio environment: the OpenMP import check cannot run, so the -LlvmOpenMP build is not accepted.' }
     if ($dumpbin) {
         $ErrorActionPreference = 'Continue'
         $wrong = @(); $using = @()
         foreach ($f in (Get-ChildItem -LiteralPath $binDir -File | Where-Object { $_.Extension -in '.exe', '.dll' -and $_.Name -ne 'libomp.dll' })) {
-            $deps = (& $dumpbin.Source /nologo /dependents $f.FullName) -join "`n"
+            $depLines = @(& $dumpbin.Source /nologo /dependents $f.FullName)
+            $dumpRc = $LASTEXITCODE
+            $deps = $depLines -join "`n"
+            if ($dumpRc -ne 0 -or $deps -notmatch '(?i)Image has the following') { $ErrorActionPreference = 'Stop'; Fail 'OPENMP_CHECK_FAILED' "dumpbin could not list the imports of $($f.Name) (exit $dumpRc)" }
             if ($deps -match '(?i)libomp140') { $wrong += $f.Name }
             if ($deps -match '(?im)^\s+libomp\.dll\s*$') { $using += $f.Name }
         }
@@ -307,7 +313,7 @@ if ($LlvmOpenMP) {
         if ($wrong.Count) { Fail 'OPENMP_WRONG_RUNTIME' "these binaries still import Microsoft's libomp140: $($wrong -join ', ')" }
         if (-not $using.Count) { Fail 'OPENMP_NOT_LINKED' 'no built binary imports libomp.dll' }
         Add-Content -LiteralPath (Join-Path $BuildDir 'TOOLCHAIN.txt') -Value "libomp.dll imported by: $($using -join ', ')" -Encoding UTF8
-    } else { Write-Warning 'dumpbin.exe not found: the OpenMP import check was skipped' }
+    }
 }
 
 # ---- checksums -----------------------------------------------------------------
