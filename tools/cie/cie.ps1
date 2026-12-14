@@ -1065,27 +1065,54 @@ function Read-CieDeviceList {
 }
 
 function Test-CieGpuDeviceName {
-  # "llama-server --list-devices" also lists CPU-type accelerators (BLAS, AMX, Accelerate, the CPU) and RPC endpoints: not local GPUs.
-  # Fail closed: any other name counts as a GPU.
+  # "llama-server --list-devices" also lists CPU-type accelerators, which are not GPUs: CPU, BLAS, Accelerate, AMX, ZenDNN, OpenVINO (CPU),
+  # KleidiAI (and names that start with these). Fail closed: any other name counts as a GPU, RPC endpoints included.
   param([string]$Name)
-  return ($Name -notmatch '^(?i:CPU|BLAS|Accelerate|AMX|RPC)')
+  return ($Name -notmatch '^(?i:CPU|BLAS|Accelerate|AMX|ZenDNN|OpenVINO|KleidiAI)')
+}
+
+function Test-CieIsolatableGpuName {
+  # isolation (one chosen GPU made the only visible one) works for HIP (ROCm<n>) and CUDA (CUDA<n>) only
+  param([string]$Name)
+  return ($Name -match '^(?:ROCm|CUDA)\d+$')
+}
+
+function Find-CiePlacementOption {
+  # in isolation mode the one -dev that the launcher adds is the only device option the server may see: an option that puts a tensor,
+  # a draft model, an RPC endpoint or anything else on a device ("--x y" or "--x=y") is refused. Returns the first such option or $null.
+  param([string[]]$Tokens)
+  foreach ($t in $Tokens) {
+    if ($t -notmatch '^-') { continue }
+    $name = ($t -split '=', 2)[0]
+    if (@('-devd', '--device-draft', '-ot', '--override-tensor', '-otd', '--override-tensor-draft', '--rpc', '-mmproj-device') -contains $name -or $name -match '(?i)device|override-tensor') { return $name }
+  }
+  return $null
 }
 
 function Stop-CieProbeTree {
-  # kills the probe process AND everything below it (collected first, while the parent links still exist; a child must not be older than
-  # the root) and waits for the exits. Returns $true when everything is gone. (A real llama-server.exe is one process; a .cmd stub is not.)
+  # Collects the probe process and everything below it FIRST (parent links still exist; a child must not be older than the root), then
+  # kills them all and waits for the exits. Returns $true only when the descendants could be enumerated and everything is gone.
+  # (A real llama-server.exe is one process; a .cmd stub is not.)
   param([System.Diagnostics.Process]$Root)
-  $procs = @($Root)
+  $procs = @($Root); $enumerated = $true
   try {
     $rootStart = $Root.StartTime
-    foreach ($id in (Get-CieProcessTree $Root.Id)) {
-      if ($id -eq $Root.Id) { continue }
-      $gp = Get-Process -Id $id -ErrorAction SilentlyContinue
-      if ($null -ne $gp -and $gp.StartTime -ge $rootStart) { $procs += $gp }
+    $table = @(Get-CimInstance Win32_Process -Property ProcessId, ParentProcessId -ErrorAction Stop)
+    $seen = @($Root.Id); $queue = New-Object System.Collections.Queue; $queue.Enqueue($Root.Id)
+    while ($queue.Count -gt 0) {
+      $cur = $queue.Dequeue()
+      foreach ($c in $table) {
+        $cid = [int]$c.ProcessId
+        if ([int]$c.ParentProcessId -eq $cur -and $seen -notcontains $cid) {
+          $seen += $cid; $queue.Enqueue($cid)
+          $gp = Get-Process -Id $cid -ErrorAction SilentlyContinue
+          if ($null -ne $gp -and $gp.StartTime -ge $rootStart) { $procs += $gp }
+        }
+      }
     }
-  } catch { }
+  } catch { $enumerated = $false }
   $rep = Stop-CieProcesses ([System.Diagnostics.Process[]]$procs) $null 10 0
-  return [bool]$rep.all_exited
+  return ($enumerated -and [bool]$rep.all_exited)
 }
 
 function Invoke-CieDeviceProbe {
@@ -1106,13 +1133,14 @@ function Invoke-CieDeviceProbe {
     if ($hip.Count -gt 0) { $psi.EnvironmentVariables['PATH'] = ($hip -join ';') + ';' + $env:PATH }
     $p = [System.Diagnostics.Process]::Start($psi)
     $outT = $p.StandardOutput.ReadToEndAsync(); $errT = $p.StandardError.ReadToEndAsync()
-    if ($p.WaitForExit($timeout * 1000)) {
+    $exited = $false
+    try { $exited = $p.WaitForExit($timeout * 1000) } catch { $res.leftover = $true }   # a wait that fails: the probe's state is unknown (exit 3)
+    if ($exited) {
       $res.exit_code = $p.ExitCode
       $null = $outT.Wait(10000); $null = $errT.Wait(2000)
     } else {
       $res.timed_out = $true
-      try { $p.Kill() } catch { }
-      if (-not (Stop-CieProbeTree $p)) { $res.leftover = $true }
+      if (-not (Stop-CieProbeTree $p)) { $res.leftover = $true }   # enumerates the tree before it kills the root
     }
     if ($outT.IsCompleted) { $res.text = [string]$outT.Result }
   } catch { $res.error = $_.Exception.Message }
@@ -1142,11 +1170,15 @@ function Get-CieGpuDevices {
       $lst = Read-CieDeviceList $pr.text
       if ($pr.error) { $reason = 'the device probe could not run: ' + $pr.error }
       elseif ($pr.timed_out) { $reason = 'llama-server --list-devices did not finish in time and was stopped' }
+      elseif ($pr.exit_code -lt 0 -or [int64]$pr.exit_code -ge 3221225472) {   # a Windows loader/crash status (0xC0000135, 0xC0000139, 0xC0000142, ...)
+        $hex = '0x{0:X8}' -f [BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$pr.exit_code), 0)
+        return @{ source = 'server'; devices = @(); names = @(); authoritative = $false; internal = $true; leftover = $false; reason = ('llama-server could not start (missing DLL? run check-deps.ps1): exit code {0}' -f $hex) }
+      }
       elseif ($pr.exit_code -ne 0) { $reason = ('llama-server --list-devices exited with code {0}' -f $pr.exit_code) }
       elseif (-not $lst.header) { $reason = 'llama-server --list-devices printed no "Available devices" header' }
       elseif ($lst.bad.Count -gt 0) { $reason = ('llama-server --list-devices printed a line that is not a device row: "{0}"' -f $lst.bad[0]) }
       elseif ($lst.rows.Count -eq 0) { $reason = 'llama-server --list-devices listed no device' }
-      else { return @{ source = 'server'; devices = @($lst.rows | Where-Object { Test-CieGpuDeviceName $_.name }); names = @($lst.rows | ForEach-Object { $_.name }); authoritative = $true; reason = ''; leftover = $false } }
+      else { return @{ source = 'server'; devices = @($lst.rows | Where-Object { Test-CieGpuDeviceName $_.name }); names = @($lst.rows | ForEach-Object { $_.name }); authoritative = $true; reason = ''; leftover = $false; internal = $false } }
     }
   } else { $reason = 'a dry run does not start the server to ask it' }
   $d = @()
@@ -1155,25 +1187,20 @@ function Get-CieGpuDevices {
 }
 
 function Get-CieChildGpuEnv {
-  # One chosen GPU "ROCm<N>" / "CUDA<N>" / "Vulkan<N>" (index N among the devices the probe saw) becomes a child environment in which that
-  # GPU is the only visible one: HIP_VISIBLE_DEVICES and CUDA_VISIBLE_DEVICES (or GGML_VK_VISIBLE_DEVICES) = the physical device, which is
-  # element N of the parent's list when the parent already restricts the devices, else N. The server is then given -dev <backend>0.
+  # One chosen GPU "ROCm<N>" / "CUDA<N>" (index N among the devices the probe saw) becomes a child environment in which that GPU is the
+  # only visible one: HIP_VISIBLE_DEVICES and CUDA_VISIBLE_DEVICES = the physical device, which is element N of the parent's list when the
+  # parent already restricts the devices, else N. The server is then given -dev <backend>0. Other backends are not isolated (see the gate).
   # Returns @{ ok; error; child_name; env; physical }.
   param([string]$Name)
-  if ($Name -notmatch '^([A-Za-z]+)(\d+)$') { return @{ ok = $false; error = ("the device '{0}' does not look like a device name such as ROCm1" -f $Name) } }
+  if ($Name -notmatch '^(ROCm|CUDA)(\d+)$') { return @{ ok = $false; error = ("the device '{0}' is not a HIP (ROCm<n>) or CUDA (CUDA<n>) GPU, the only backends this launcher can isolate" -f $Name) } }
   $prefix = $Matches[1]; $n = [int]$Matches[2]
   $hip = [Environment]::GetEnvironmentVariable('HIP_VISIBLE_DEVICES', 'Process'); $cuda = [Environment]::GetEnvironmentVariable('CUDA_VISIBLE_DEVICES', 'Process')
-  $vk = [Environment]::GetEnvironmentVariable('GGML_VK_VISIBLE_DEVICES', 'Process'); $rocr = [Environment]::GetEnvironmentVariable('ROCR_VISIBLE_DEVICES', 'Process')
-  $names = @(); $parent = $null
-  if ($prefix -match '^(?i:ROCm|HIP)$') {
+  $rocr = [Environment]::GetEnvironmentVariable('ROCR_VISIBLE_DEVICES', 'Process')
+  if ($prefix -eq 'ROCm') {
     if ($rocr) { return @{ ok = $false; error = 'ROCR_VISIBLE_DEVICES is set in the environment; the device numbers of a ROCm backend can then not be mapped to one physical GPU. Unset it, or use -AllDevices.' } }
     if ($hip -and $cuda -and $hip -ne $cuda) { return @{ ok = $false; error = 'HIP_VISIBLE_DEVICES and CUDA_VISIBLE_DEVICES are both set and differ; the device numbers can not be mapped to one physical GPU. Unset one of them.' } }
-    $parent = $(if ($hip) { $hip } else { $cuda }); $names = @('HIP_VISIBLE_DEVICES', 'CUDA_VISIBLE_DEVICES')
-  } elseif ($prefix -match '^(?i:CUDA)$') {
-    $parent = $cuda; $names = @('CUDA_VISIBLE_DEVICES', 'HIP_VISIBLE_DEVICES')
-  } elseif ($prefix -match '^(?i:Vulkan)$') {
-    $parent = $vk; $names = @('GGML_VK_VISIBLE_DEVICES')
-  } else { return @{ ok = $false; unsupported = $true; error = ("the backend '{0}' has no environment variable that hides the other GPUs" -f $prefix) } }
+    $parent = $(if ($hip) { $hip } else { $cuda })
+  } else { $parent = $cuda }
   $phys = [string]$n
   if ($parent) {
     $list = @($parent -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
@@ -1181,7 +1208,7 @@ function Get-CieChildGpuEnv {
     $phys = $list[$n]
   }
   if ($phys -notmatch '^[A-Za-z0-9_.:\-]+$') { return @{ ok = $false; error = ("the visible-devices entry '{0}' has characters that are not allowed" -f $phys) } }
-  $envv = [ordered]@{}; foreach ($v in $names) { $envv[$v] = $phys }
+  $envv = [ordered]@{ HIP_VISIBLE_DEVICES = $phys; CUDA_VISIBLE_DEVICES = $phys }
   return @{ ok = $true; child_name = ($prefix + '0'); env = $envv; physical = $phys }
 }
 
@@ -1203,14 +1230,20 @@ function Resolve-CieLaunchDevice {
     if ($measured) { return (& $no ("-Auto and -Elastic need exactly one GPU per server instance, but -Device names several ({0}). Name one device, for example -Device ROCm1." -f $named)) }
     if (-not $all) { return (& $no ("-Device names several GPUs ({0}), so the model is split over all of them. Name one device, for example -Device ROCm1, or pass -AllDevices to use several on purpose. Nothing was started." -f $named)) }
   }
+  if (-not $all -and $Plan.Placement) { return (& $no ("{0} places something on a device, but this launcher gives the server one GPU (the only one it can see) and its own -dev. Remove it, or use -AllDevices (plain run). Nothing was started." -f $Plan.Placement)) }
   if ($all -and -not $named) { return @{ ok = $true; ChildDevice = ''; Env = @{}; Note = '-AllDevices: the server sees every GPU of this machine (no isolation)'; Authoritative = $true } }
   $dry = [bool]$P.DryRun
   $info = Get-CieGpuDevices $Exe -NoServer:$dry
   if ($info.leftover) { return (& $no ('Not starting: ' + $info.reason + '. Nothing was started.') 3) }
+  if ($info.ContainsKey('internal') -and $info.internal) { return (& $no ('Not starting: ' + $info.reason + '. Nothing was started.') 3) }
   $complete = [bool]$info.authoritative
   $chosen = $null
   if (-not $complete -and -not $dry) {
     return (& $no ("No complete device list from llama-server ({0}), so it is not known which GPUs a server would see. Check llama-server --list-devices and name a device with -Device (for example -Device ROCm1). Nothing was started." -f $info.reason.TrimStart('; ')))
+  }
+  if ($complete -and -not $all) {
+    $other = @($info.names | Where-Object { (Test-CieGpuDeviceName $_) -and -not (Test-CieIsolatableGpuName $_) })
+    if ($other.Count -gt 0) { return (& $no ("This launcher isolates one HIP or CUDA GPU; with other GPU backends or RPC devices use -AllDevices or start llama-server yourself. llama-server lists: {0}. Nothing was started." -f ($other -join ', '))) }
   }
   if ($named) {
     foreach ($nm in ($named -split ',')) {
@@ -1240,8 +1273,6 @@ function Resolve-CieLaunchDevice {
   if (-not (Test-CieGpuDeviceName $chosen)) { return @{ ok = $true; ChildDevice = $chosen; Env = @{}; Note = ('-dev {0}: not a GPU' -f $chosen); Authoritative = $complete } }
   $ce = Get-CieChildGpuEnv $chosen
   if (-not $ce.ok) {
-    # a backend that cannot be hidden is acceptable only when the complete list shows it is the only GPU there is
-    if ($ce.ContainsKey("unsupported") -and $complete -and $info.devices.Count -eq 1) { return @{ ok = $true; ChildDevice = $chosen; Env = @{}; Note = ('-dev {0}: the only GPU the server can see ({1})' -f $chosen, $ce.error); Authoritative = $true } }
     return (& $no ("Cannot isolate {0}: {1}. Nothing was started." -f $chosen, $ce.error))
   }
   $envText = (($ce.env.Keys | ForEach-Object { '{0}={1}' -f $_, $ce.env[$_] }) -join ' ')
@@ -1290,7 +1321,7 @@ function Get-CieRunPlan {
   }
   if ($P.Mtp -and -not (Test-CieArgPresent $extra @('--spec-type'))) { $al.AddRange([string[]]@('--spec-type', 'draft-mtp', '--spec-draft-n-max', '1')) }
   if ($extra.Count -gt 0) { $al.AddRange([string[]]$extra) }
-  return @{ Args = $al.ToArray(); Device = $dev; DeviceError = $devErr; Context = $ctx; Parallel = $np; Ubatch = $ub; Initial = $initial; Ceiling = $ceiling; Budget = $budget; Margin = $margin }
+  return @{ Args = $al.ToArray(); Device = $dev; DeviceError = $devErr; Placement = (Find-CiePlacementOption $extra); Context = $ctx; Parallel = $np; Ubatch = $ub; Initial = $initial; Ceiling = $ceiling; Budget = $budget; Margin = $margin }
 }
 
 function Invoke-CieRun {

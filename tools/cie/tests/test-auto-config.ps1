@@ -357,8 +357,22 @@ $r = Invoke-CieDry $two @('-CacheMiB', '2048', '-ServerArgs', '"-dev=ROCm9"')
 Assert-That ($r.code -eq 2 -and $r.text -match "not one that llama-server reports") 'a device that the list does not contain is refused'
 $r = Invoke-CieDry $two @('-CacheMiB', '2048', '-Device', 'ROCm1', '-ServerArgs', '"-dev ROCm1"')
 Assert-That ($r.code -eq 0 -and (Get-DevCount $r.text) -eq 1) 'the same device in -Device and in -ServerArgs is passed once'
-$r = Invoke-CieDry $two @('-CacheMiB', '2048', '-Device', 'ROCm0', '-ServerArgs', '"-devd ROCm1"')
-Assert-That ($r.code -eq 0 -and $r.text -match 'HIP_VISIBLE_DEVICES=0 CUDA_VISIBLE_DEVICES=0') '-devd ROCm1 with -Device ROCm0: the child still sees exactly one GPU (the draft device then does not exist)'
+foreach ($po in @('-devd ROCm1', '--device-draft ROCm1', '-ot x=ROCm1', '--override-tensor x=ROCm1', '--override-tensor=x=ROCm1', '-otd x=ROCm1', '--override-tensor-draft=x=ROCm1', '--rpc rpc-host-a:50052', '--main-device ROCm1')) {
+  $r = Invoke-CieDry $two @('-CacheMiB', '2048', '-Device', 'ROCm0', '-ServerArgs', ('"' + $po + '"'))
+  Assert-That ($r.code -eq 2 -and $r.text -match 'places something on a device' -and $r.text -notmatch 'command: llama-server') ("placement option '" + $po + "' with one chosen GPU: exit 2")
+}
+$r = Invoke-CieDry $two @('-CacheMiB', '2048', '-AllDevices', '-ServerArgs', '"-devd ROCm1"')
+Assert-That ($r.code -eq 0 -and (Get-CmdLine $r.text) -match '-devd ROCm1') '-AllDevices: a placement option is the user''s explicit choice and passes'
+$r = Invoke-CieDry 'ROCm0:A;Vulkan0:B' @('-CacheMiB', '2048')
+Assert-That ($r.code -eq 2 -and $r.text -match 'isolates one HIP or CUDA GPU') 'a Vulkan device in the list: exit 2 (scope cut), no device named'
+$r = Invoke-CieDry 'ROCm0:A;Vulkan0:B' @('-CacheMiB', '2048', '-Device', 'ROCm0')
+Assert-That ($r.code -eq 2 -and $r.text -match 'isolates one HIP or CUDA GPU') 'a Vulkan device in the list: exit 2 even with -Device ROCm0'
+$r = Invoke-CieDry 'ROCm0:A;RPC0:rpc-host-b:50052' @('-CacheMiB', '2048', '-Device', 'ROCm0')
+Assert-That ($r.code -eq 2 -and $r.text -match 'isolates one HIP or CUDA GPU') 'an RPC device in the list: exit 2'
+$r = Invoke-CieDry 'ROCm0:A;Vulkan0:B' @('-CacheMiB', '2048', '-AllDevices')
+Assert-That ($r.code -eq 0) 'other backends with -AllDevices: allowed'
+$r = Invoke-CieDry 'ROCm0:A;ZenDNN:Zen;OpenVINO:CPU;KleidiAI:x;CPU:y' @('-CacheMiB', '2048')
+Assert-That ($r.code -eq 0 -and (Get-CmdLine $r.text) -match '-dev ROCm0') 'ROCm0 + ZenDNN/OpenVINO/KleidiAI/CPU rows: not GPUs, the one GPU starts'
 $r = Invoke-CieDry 'ROCm0:A;BLAS:OpenBLAS' @('-CacheMiB', '2048')
 Assert-That ($r.code -eq 0 -and (Get-CmdLine $r.text) -match '-dev ROCm0' -and $r.text -match 'HIP_VISIBLE_DEVICES=0') 'a BLAS device next to one GPU is not a second GPU; the one GPU is chosen and isolated'
 $r = Invoke-CieDry 'ROCm0:A;ROCm1:B;BLAS:OpenBLAS;CPU:Ryzen' @('-CacheMiB', '2048')
@@ -407,6 +421,17 @@ try {
   $r = Invoke-CieAutoSize $rig.Ctx (New-AutoCfg 10240)
   Assert-That ($r.internal -and $r.message -match 'no per-device GPU cache bytes') 'a server that reports no per-device GPU cache bytes: INTERNAL ERROR, no aggregate fallback'
 } finally { Set-Item -Path Function:\Get-CieCacheState -Value $origGet; Remove-TestRig $rig }
+
+# probe cleanup: if the descendants can not be enumerated the result is "not verified" (exit 3 in the gate), and the root is still killed
+$sl = Start-Process powershell.exe -ArgumentList '-NoProfile', '-Command', 'Start-Sleep -Seconds 60' -WindowStyle Hidden -PassThru
+$null = $sl.Handle
+function Get-CimInstance { throw 'CIM unavailable (test)' }
+try { $okTree = Stop-CieProbeTree $sl } finally { Remove-Item Function:\Get-CimInstance }
+Assert-That (-not $okTree) 'Stop-CieProbeTree: CIM enumeration failure is reported as not verified'
+Assert-That ($sl.HasExited) 'Stop-CieProbeTree: the root is killed even when the enumeration fails'
+$sl2 = Start-Process powershell.exe -ArgumentList '-NoProfile', '-Command', 'Start-Sleep -Seconds 60' -WindowStyle Hidden -PassThru
+$null = $sl2.Handle
+Assert-That ((Stop-CieProbeTree $sl2) -and $sl2.HasExited) 'Stop-CieProbeTree: with working enumeration it reports verified'
 
 Write-Host '[12] cie.ps1 run end to end against a stand-alone mock started through a .cmd stub'
 $work = Join-Path ([IO.Path]::GetTempPath()) ('cie-e2e-' + [guid]::NewGuid().ToString('N'))
@@ -476,8 +501,10 @@ try {
     $g = Get-GateText @{ Device = 'ROCm1' }
     Assert-That ($null -eq $g.text -and $g.dev.ChildDevice -eq 'ROCm0' -and $g.dev.Env['HIP_VISIBLE_DEVICES'] -eq '1' -and $g.dev.Env['CUDA_VISIBLE_DEVICES'] -eq '1') '-Device ROCm1: child HIP/CUDA_VISIBLE_DEVICES=1, server -dev ROCm0'
     Assert-That (@($g.plan.Args | Where-Object { $_ -eq '-dev' }).Count -eq 1 -and ($g.plan.Args -join ' ') -match '-dev ROCm0') 'the plan carries exactly one -dev, the renumbered one'
-    $g = Get-GateText @{ Device = 'ROCm0'; ServerArgs = '-devd ROCm1' }
-    Assert-That ($null -eq $g.text -and $g.dev.Env['HIP_VISIBLE_DEVICES'] -eq '0' -and $g.dev.Env.Count -eq 2 -and ($g.plan.Args -join ' ') -match '-devd ROCm1') '-ServerArgs "-devd ROCm1" with -Device ROCm0: the child still has exactly one visible GPU'
+    foreach ($po in @('-devd ROCm1', '--override-tensor=x=ROCm1', '--rpc rpc-host-a:50052', '-ot x=ROCm1', '--device-draft=ROCm1')) {
+      $g = Get-GateText @{ Device = 'ROCm0'; ServerArgs = $po }
+      Assert-That ($null -ne $g.text -and $g.code -eq 2 -and $g.text -match 'places something on a device') ("in-process: '" + $po + "' with -Device ROCm0 is refused")
+    }
     $env:CIE_MOCK_LIST_DEVICES = 'ROCm0:A;ROCm1:B;ROCm2:C'
     try {
       $env:HIP_VISIBLE_DEVICES = '3,5,7'
@@ -490,11 +517,32 @@ try {
       try { $g = Get-GateText @{ Device = 'ROCm1' }; Assert-That ($null -ne $g.text -and $g.text -match 'ROCR_VISIBLE_DEVICES') 'ROCR_VISIBLE_DEVICES in the parent: refused (cannot map)' } finally { Remove-Item Env:\ROCR_VISIBLE_DEVICES -ErrorAction SilentlyContinue }
       $g = Get-GateText @{ Device = 'ROCm1'; AllDevices = $true }; Assert-That ($null -eq $g.text -and $g.dev.Env.Count -eq 0) '-AllDevices with a device: no isolation'
     } finally { Remove-Item Env:\CIE_MOCK_LIST_DEVICES -ErrorAction SilentlyContinue }
-    # a backend without a visibility variable is accepted only as the sole GPU
-    $env:CIE_MOCK_LIST_DEVICES = 'SYCL0:A;SYCL1:B'
-    try { $g = Get-GateText @{ Device = 'SYCL1' }; Assert-That ($null -ne $g.text -and $g.text -match 'Cannot isolate') 'SYCL1 among two GPUs: no way to hide the other, refused' } finally { Remove-Item Env:\CIE_MOCK_LIST_DEVICES -ErrorAction SilentlyContinue }
-    $env:CIE_MOCK_LIST_DEVICES = 'Vulkan0:A;Vulkan1:B'
-    try { $g = Get-GateText @{ Device = 'Vulkan1' }; Assert-That ($null -eq $g.text -and $g.dev.Env['GGML_VK_VISIBLE_DEVICES'] -eq '1' -and $g.dev.ChildDevice -eq 'Vulkan0') 'Vulkan1: GGML_VK_VISIBLE_DEVICES=1, server -dev Vulkan0' } finally { Remove-Item Env:\CIE_MOCK_LIST_DEVICES -ErrorAction SilentlyContinue }
+    # scope: other GPU backends and RPC devices are refused in isolation mode (exit 2), allowed with -AllDevices
+    foreach ($ld in @('ROCm0:A;Vulkan0:B', 'SYCL0:A;SYCL1:B', 'ROCm0:A;RPC0:host:50052', 'ROCm0:A;MTL0:M', 'ROCm0:A;OpenCL0:O')) {
+      $env:CIE_MOCK_LIST_DEVICES = $ld
+      try {
+        $g = Get-GateText; Assert-That ($null -ne $g.text -and $g.code -eq 2 -and $g.text -match 'isolates one HIP or CUDA GPU') ("list '" + $ld + "', no device: exit 2, scope message")
+        $g = Get-GateText @{ Device = 'ROCm0' }; Assert-That ($null -ne $g.text -and $g.code -eq 2 -and $g.text -match 'use -AllDevices or start llama-server yourself') ("list '" + $ld + "', -Device ROCm0: exit 2")
+        $first = ($ld -split ':')[0]; $g = Get-GateText @{ AllDevices = $true; Device = $first }; Assert-That ($null -eq $g.text) ("list '" + $ld + "', -AllDevices -Device " + $first + ": allowed")
+      } finally { Remove-Item Env:\CIE_MOCK_LIST_DEVICES -ErrorAction SilentlyContinue }
+    }
+    $env:CIE_MOCK_LIST_DEVICES = 'ROCm0:A;ZenDNN:Zen;OpenVINO:CPU;KleidiAI:x'
+    try { $g = Get-GateText; Assert-That ($null -eq $g.text -and $g.dev.ChildDevice -eq 'ROCm0' -and $g.dev.Env['HIP_VISIBLE_DEVICES'] -eq '0') 'ROCm0 + ZenDNN/OpenVINO/KleidiAI: not GPUs, starts' } finally { Remove-Item Env:\CIE_MOCK_LIST_DEVICES -ErrorAction SilentlyContinue }
+    $env:CIE_MOCK_LIST_DEVICES = 'CUDA0:A;CUDA1:B'
+    try { $g = Get-GateText @{ Device = 'CUDA1' }; Assert-That ($null -eq $g.text -and $g.dev.ChildDevice -eq 'CUDA0' -and $g.dev.Env['CUDA_VISIBLE_DEVICES'] -eq '1' -and $g.dev.Env['HIP_VISIBLE_DEVICES'] -eq '1') 'CUDA1: both variables = 1, server -dev CUDA0' } finally { Remove-Item Env:\CIE_MOCK_LIST_DEVICES -ErrorAction SilentlyContinue }
+    # a loader failure of the probe (missing DLL) is an internal error, exit 3, not "name a device"
+    foreach ($ec in @('-1073741515')) {
+      $env:CIE_MOCK_LIST_EXIT = $ec; $env:CIE_MOCK_LIST_GARBAGE = '1'
+      try {
+        $g = Get-GateText; Assert-That ($g.code -eq 3 -and $g.text -match 'could not start \(missing DLL\? run check-deps.ps1\)' -and $g.text -match '0xC0000135' -and $g.text -notmatch 'name a device') 'probe exit -1073741515 (0xC0000135): exit 3, missing-DLL message with the hex code'
+        $g = Get-GateText @{ Device = 'ROCm1' }; Assert-That ($g.code -eq 3) 'the same with -Device: exit 3'
+      } finally { Remove-Item Env:\CIE_MOCK_LIST_EXIT -ErrorAction SilentlyContinue; Remove-Item Env:\CIE_MOCK_LIST_GARBAGE -ErrorAction SilentlyContinue }
+      break
+    }
+    $env:CIE_MOCK_LIST_EXIT = '-1073741701'
+    try { $g = Get-GateText; Assert-That ($g.code -eq 3 -and $g.text -match '0xC000007B') 'probe exit 0xC000007B: exit 3' } finally { Remove-Item Env:\CIE_MOCK_LIST_EXIT -ErrorAction SilentlyContinue }
+    $env:CIE_MOCK_LIST_EXIT = '7'
+    try { $g = Get-GateText; Assert-That ($g.code -eq 2 -and $g.text -match 'exited with code 7') 'an ordinary non-zero probe exit stays exit 2' } finally { Remove-Item Env:\CIE_MOCK_LIST_EXIT -ErrorAction SilentlyContinue }
     # a probe that hangs: killed with its whole tree after the timeout, nothing survives, no launch
     $env:CIE_MOCK_LIST_HANG = '1'; $env:CIE_TEST_PROBE_TIMEOUT_SEC = '4'
     try {
@@ -532,6 +580,13 @@ try {
     Assert-That ($r.code -eq 2 -and $r.text -match 'cmd.exe would interpret') ('cmd metacharacter in ' + $bad[0] + ' ' + $bad[1] + ': exit 2')
     Assert-That (-not (Test-Path (Join-Path $work 'args.txt')) -and -not (Test-Path (Join-Path $work 'pid.txt')) -and -not (Test-Path (Join-Path $work 'meta'))) ('cmd metacharacter in ' + $bad[0] + ': nothing started')
   }
+  # placement options with one chosen GPU: refused, nothing started (through the real stub)
+  Remove-Item -LiteralPath (Join-Path $work 'args.txt'), (Join-Path $work 'pid.txt') -ErrorAction SilentlyContinue
+  foreach ($po in @('"-devd ROCm1"', '"--override-tensor=x=ROCm1"', '"--rpc rpc-host-a:50052"')) {
+    $r = Invoke-CieChild @('run', '-Model', 'x.gguf', '-Server', ('"' + $stub + '"'), '-VramBudgetMiB', '10240', '-CacheMiB', '2048', '-Device', 'ROCm0', '-ServerArgs', $po, '-Port', ($port + 16), '-LogDir', ('"' + (Join-Path $work 'plc') + '"'))
+    Assert-That ($r.code -eq 2 -and $r.text -match 'places something on a device') ('placement option ' + $po + ': exit 2')
+    Assert-That (-not (Test-Path (Join-Path $work 'args.txt')) -and -not (Test-Path (Join-Path $work 'pid.txt')) -and -not (Test-Path (Join-Path $work 'plc'))) ('placement option ' + $po + ': the mock never started as a model server')
+  }
   # one GPU through the real probe: the mock lists ROCm0 and BLAS; a real launch starts with HIP_VISIBLE_DEVICES=0 and -dev ROCm0
   Remove-Item -LiteralPath (Join-Path $work 'args.txt') -ErrorAction SilentlyContinue
   $env:CIE_TEST_FAKE_OWN_MIB = '5000'; $env:CIE_MOCK_LIST_DEVICES = 'ROCm0:Mock GPU A;BLAS:OpenBLAS'
@@ -539,7 +594,8 @@ try {
   Assert-That ($r.done -and $r.code -eq 0 -and (Test-Path (Join-Path $work 'args.txt'))) '0b2: ROCm0 + BLAS, no device: the mock was started as a model server'
   Assert-That ((Get-Content (Join-Path $work 'args.txt') -Raw) -match '-dev ROCm0' -and (Get-Content (Join-Path $work 'env.txt') -Raw) -match 'HIP_VISIBLE_DEVICES=0 CUDA_VISIBLE_DEVICES=0') '0b2: it got -dev ROCm0 and exactly one visible GPU'
   Assert-That ($r.text -match 'devices: ROCm0 is the only GPU the server can see') '0b2: the run output reports the child environment'
-  Assert-That ((Get-Content (Join-Path $work 's15\decisions.jsonl') -Raw) -match '"event":"launch".*HIP_VISIBLE_DEVICES') '0b2: decisions.jsonl records the launch environment'
+  $launch = @(Get-Content (Join-Path $work 's15\decisions.jsonl') | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.event -eq 'launch' })
+  Assert-That ($launch.Count -eq 1 -and $launch[0].child_env.HIP_VISIBLE_DEVICES -eq '0' -and $launch[0].child_env.CUDA_VISIBLE_DEVICES -eq '0' -and $launch[0].dev -eq 'ROCm0') '0b2: decisions.jsonl records the launch event (fields read by name)'
   Remove-Item -LiteralPath (Join-Path $work 'args.txt') -ErrorAction SilentlyContinue
   # 0c: plain runs that are allowed do start the mock as a model server (args.txt is written only by that start, not by --list-devices)
   $env:CIE_TEST_FAKE_OWN_MIB = '5000'
@@ -547,7 +603,7 @@ try {
   foreach ($case in @(
       @{ n = 'plain run -Device ROCm1'; a = @('-Device', 'ROCm1'); want = '-dev ROCm0'; wantEnv = 'HIP_VISIBLE_DEVICES=1 CUDA_VISIBLE_DEVICES=1' },
       @{ n = 'plain run -ServerArgs "-dev ROCm1"'; a = @('-ServerArgs', '"-dev ROCm1"'); want = '-dev ROCm0'; wantEnv = 'HIP_VISIBLE_DEVICES=1 CUDA_VISIBLE_DEVICES=1' },
-      @{ n = 'plain run -Device ROCm0 -ServerArgs "-devd ROCm1"'; a = @('-Device', 'ROCm0', '-ServerArgs', '"-devd ROCm1"'); want = '-devd ROCm1'; wantEnv = 'HIP_VISIBLE_DEVICES=0 CUDA_VISIBLE_DEVICES=0' },
+      @{ n = 'plain run -Device ROCm0'; a = @('-Device', 'ROCm0'); want = '-dev ROCm0'; wantEnv = 'HIP_VISIBLE_DEVICES=0 CUDA_VISIBLE_DEVICES=0' },
       @{ n = 'plain run -Device "ROCm0,ROCm1" -AllDevices'; a = @('-Device', '"ROCm0,ROCm1"', '-AllDevices'); want = '-dev ROCm0,ROCm1'; wantEnv = ('HIP_VISIBLE_DEVICES=' + $env:HIP_VISIBLE_DEVICES + ' CUDA_VISIBLE_DEVICES=' + $env:CUDA_VISIBLE_DEVICES) })) {
     Remove-Item -LiteralPath (Join-Path $work 'args.txt') -ErrorAction SilentlyContinue
     $r = Invoke-CieChild (@('run', '-Model', 'x.gguf', '-Server', ('"' + $stub + '"'), '-VramBudgetMiB', '10240', '-CacheMiB', '2048', '-Port', ($port + $k), '-LogDir', ('"' + (Join-Path $work ('s' + $k)) + '"'), '-StartTimeoutSec', '60', '-MaxRunSec', '3') + $case.a)
