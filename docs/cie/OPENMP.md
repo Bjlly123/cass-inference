@@ -56,7 +56,7 @@ Windows 10, RX 6800 XT (`-dev ROCm1`), Ryzen 9 5900XT (16 cores, 32 threads); en
 
 - **LLVM vs Microsoft runtime:** the same within the spread of the two runs in every cell (prefill 73-77 tokens/s in all of them).
 - **OpenMP off:** the same at share 0, and the known collapse at share 1.0 under a restricted mask (0.5 tokens/s; prefill also halves). The LLVM OpenMP build does not collapse there. So the release build uses LLVM OpenMP, and OpenMP off stays a documented fallback only.
-- **Output:** the generated text was identical (same SHA-256) in all 32 runs, across the three runtimes, the masks and the two share settings.
+- **Output:** within each share setting, the generated text (128 tokens) was identical across the three runtimes and the masks. This is not a quality statement for share 1.0: with longer generations its output differs from share 0, and it remains numerically unqualified.
 - **Runtime loaded:** each server process had exactly one OpenMP runtime loaded: `libomp.dll` from the program folder (LLVM build), `libomp140.x86_64.dll` from `System32` (Microsoft build), none (OpenMP off).
 - `--moe-cache-cpu-share 1.0` remains experimental and numerically unqualified; these runs measure speed, not quality.
 

@@ -10,6 +10,7 @@ $cie = Join-Path (Split-Path -Parent $here) 'cie.ps1'
 $script:fail = 0; $script:pass = 0
 # the launcher refuses a device mask in its own environment, so the tests run without one (the child processes inherit this)
 foreach ($mv in 'HIP_VISIBLE_DEVICES', 'CUDA_VISIBLE_DEVICES', 'ROCR_VISIBLE_DEVICES') { Remove-Item -Path ('Env:\' + $mv) -ErrorAction SilentlyContinue }
+Get-ChildItem Env: | Where-Object { $_.Name -match '^LLAMA_ARG_' } | ForEach-Object { Remove-Item -Path ('Env:\' + $_.Name) -ErrorAction SilentlyContinue }
 function Assert-That { param([bool]$Cond, [string]$Name) if ($Cond) { $script:pass++; Write-Host ('  ok   ' + $Name) } else { $script:fail++; Write-Host ('  FAIL ' + $Name) } }
 function Assert-Eq { param($Got, $Want, [string]$Name) Assert-That ($Got -eq $Want) ('{0} (got {1}, want {2})' -f $Name, $Got, $Want) }
 
@@ -535,6 +536,17 @@ try {
           Assert-That ($null -eq $g.text) ($mv + ' in the parent with -AllDevices: allowed (no isolation)')
         } finally { Remove-Item -Path ('Env:\' + $mv) -ErrorAction SilentlyContinue }
       }
+      foreach ($ev in 'LLAMA_ARG_DEVICE', 'LLAMA_ARG_HF_REPO', 'LLAMA_ARG_MODELS_DIR', 'LLAMA_ARG_MODELS_PRESET', 'LLAMA_ARG_RPC', 'LLAMA_ARG_OVERRIDE_TENSOR', 'LLAMA_ARG_MODEL', 'LLAMA_ARG_SERVICE_SOCK', 'llama_arg_device') {
+        Set-Item -Path ('Env:\' + $ev) -Value 'x'
+        try {
+          $g = Get-GateText @{ Device = 'ROCm1' }
+          Assert-That ($null -ne $g.text -and $g.code -eq 2 -and $g.text -match ('(?i)' + [regex]::Escape($ev))) ($ev + ' in the parent: refused (exit 2) with one isolated GPU')
+          $g = Get-GateText @{ Device = 'ROCm1'; AllDevices = $true }
+          Assert-That ($null -eq $g.text) ($ev + ' in the parent with -AllDevices: allowed (no isolation)')
+        } finally { Remove-Item -Path ('Env:\' + $ev) -ErrorAction SilentlyContinue }
+      }
+      $env:LLAMA_ARG_CTX_SIZE = '4096'
+      try { $g = Get-GateText @{ Device = 'ROCm1' }; Assert-That ($null -eq $g.text) 'an unrelated LLAMA_ARG_ variable (LLAMA_ARG_CTX_SIZE) does not block the launch' } finally { Remove-Item Env:\LLAMA_ARG_CTX_SIZE -ErrorAction SilentlyContinue }
       $g = Get-GateText @{ Device = 'ROCm2' }
       Assert-That ($null -eq $g.text -and $g.dev.Env['HIP_VISIBLE_DEVICES'] -eq '2' -and $g.dev.Env['CUDA_VISIBLE_DEVICES'] -eq '2') 'no mask in the parent: the child mask is the probe index itself (ROCm2 -> 2)'
       # model sources and router options: refused with one isolated GPU (the model comes only from -Model)

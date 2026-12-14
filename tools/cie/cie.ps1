@@ -1218,8 +1218,13 @@ function Get-CieParentMaskText {
   # The launcher sets the visibility mask itself. A mask that is already in the environment would renumber the devices (ROCm 6.4 on
   # Windows enumerates a masked list in physical order, not in list order), so isolation mode refuses it. Returns $null or the text.
   $set = @(@('HIP_VISIBLE_DEVICES', 'CUDA_VISIBLE_DEVICES', 'ROCR_VISIBLE_DEVICES') | Where-Object { [Environment]::GetEnvironmentVariable($_, 'Process') })
-  if ($set.Count -eq 0) { return $null }
-  return ('{0} is set in the environment. Unset HIP_VISIBLE_DEVICES / CUDA_VISIBLE_DEVICES (and ROCR_VISIBLE_DEVICES) and choose the GPU with -Device; the launcher sets the mask itself.' -f ($set -join ', '))
+  if ($set.Count -gt 0) { return ('{0} is set in the environment. Unset HIP_VISIBLE_DEVICES / CUDA_VISIBLE_DEVICES (and ROCR_VISIBLE_DEVICES) and choose the GPU with -Device; the launcher sets the mask itself.' -f ($set -join ', ')) }
+  # llama-server also reads its options from LLAMA_ARG_* variables, which the child inherits: the device, model-source, router and
+  # placement options that -ServerArgs may not carry may not come from the environment either
+  $argEnv = @([Environment]::GetEnvironmentVariables('Process').Keys | ForEach-Object { [string]$_ } |
+    Where-Object { $_ -match '(?i)^LLAMA_ARG_' -and $_ -match '(?i)DEVICE|OVERRIDE_TENSOR|RPC|_HF_|HF_REPO|HF_FILE|DOCKER|MODEL|SERVICE' -and [Environment]::GetEnvironmentVariable($_, 'Process') } | Sort-Object)
+  if ($argEnv.Count -gt 0) { return ('{0} is set in the environment. llama-server would read it as a device, model or router option, which the launcher does not allow when it isolates one GPU. Unset it (the model comes only from -Model, the GPU only from -Device).' -f ($argEnv -join ', ')) }
+  return $null
 }
 
 function Get-CieChildGpuEnv {

@@ -195,6 +195,8 @@ With the endpoint off and the variable unset, CIE's additions do not change infe
 
 ## Verification
 
+The runs in this section are the `v0.1.0-alpha.1` live-resize qualification. Measurements of the `v0.2.0-alpha.1` release binaries (automatic sizing, elastic adaptation, device refusal, performance) are in the release notes of that version.
+
 Measured on the release candidate source before its final documentation corrections (the compiled code is the same as in `v0.1.0-alpha.1`; since then only documentation text and comment lines in `include/llama.h` changed), built with `scripts/build-hip-windows.ps1 -Native` (an earlier revision of the script that kept upstream's prebuilt web UI default; see Web UI above). Each run used one server process, and every figure below is a single sample (n = 1 per step), so speeds are indicative only.
 
 **Setup:**
