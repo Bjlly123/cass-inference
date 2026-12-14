@@ -557,7 +557,15 @@ bool llama_moe_seed_write_file(const std::string & path, const std::vector<uint8
         std::string tmp;
         for (int attempt = 0; attempt < 8 && fd < 0; ++attempt) {
             tmp = seed_temp_name(path);
-            fd  = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0666); // the umask applies, as for fopen
+#if defined(O_CLOEXEC)
+            // not inherited by a process that the server starts while the file is open (a child would keep the descriptor, and the space of an unlinked file)
+            fd  = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666); // the umask applies, as for fopen
+#else
+            fd  = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0666);
+            if (fd >= 0) {
+                fcntl(fd, F_SETFD, FD_CLOEXEC);
+            }
+#endif
             if (fd < 0 && errno != EEXIST) {
                 break;
             }
