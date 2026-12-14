@@ -118,7 +118,7 @@ public:
     llama_moe_cache_snapshot snapshot(bool hash_experts);
     llama_moe_cache_seed_result seed(const llama_moe_cache_snapshot & snap, bool check);
 
-    // a seed file (see llama_moe_seed_encode): the resident experts and their statistics, for the next start
+    // a seed file (see llama_moe_seed_encode): the resident experts of each layer, best first and without statistics, for the next start
     // identity: what a seed file must have been made for (the cached layers and the shapes of their experts, not the size of the cache)
     std::vector<uint64_t> identity() const;
     // brings the state of the devices to the host and encodes it; empty if there is nothing to save

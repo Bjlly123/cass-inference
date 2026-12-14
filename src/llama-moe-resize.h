@@ -115,16 +115,14 @@ struct llama_moe_seed_ops {
 // returns true if committed; on false, error says why. never throws
 bool llama_moe_seed_run(const llama_moe_seed_ops & ops, std::string & error);
 
-// a seed file: the resident experts of a cache and the statistics that rank them, kept on disk to warm the next start
-// no expert bytes (the model has them), so a file made for another model of the same shape only seeds the wrong experts: the bytes always come from the model that loads it
-// layout, little endian: "CIES", u32 version, u32 n_identity, u64 identity[n_identity], u32 n_layers, then per layer:
-//   i32 il, i64 clock, u32 n_expert, f32 crf[n_expert], i64 last_use[n_expert], u8 resident[n_expert]; at the end u64 FNV-1a hash of all the bytes before it
+// a seed file: which experts were resident in the cache of an earlier run, best first, to warm the next start
+// it stores NO statistics (no counts, no times): a loader makes fresh, valid ones from the rank, so nothing in the file can put the cache in an invalid state
+// it stores no expert bytes either (the model has them), so a file made for another model of the same shape only seeds the wrong experts
+// layout, little endian: "CIES", u32 version (2), u32 n_identity, u64 identity[n_identity], u32 n_layers, then per layer:
+//   i32 il, u32 count, u32 expert[count] (best first); at the end u64 FNV-1a hash of all the bytes before it
 struct llama_moe_seed_layer {
-    int32_t il    = -1;
-    int64_t clock = 0;
-    std::vector<float>   crf;
-    std::vector<int64_t> last_use;
-    std::vector<uint8_t> resident;
+    int32_t il = -1;
+    std::vector<uint32_t> experts; // resident experts, best first, no duplicates
 };
 
 struct llama_moe_seed_file {
@@ -135,8 +133,27 @@ struct llama_moe_seed_file {
 std::vector<uint8_t> llama_moe_seed_encode(const llama_moe_seed_file & f);
 
 // parses and checks bytes, never reads outside them, never allocates more than the bytes can hold
-// false and error set if they are not a complete, intact seed file of this version, or if the identity is not exactly the one given (a different model)
-bool llama_moe_seed_decode(const uint8_t * data, size_t size, const std::vector<uint64_t> & identity, llama_moe_seed_file & out, std::string & error);
+// false and error set (out is empty) if they are not a complete, intact seed file of this version made for exactly this identity,
+// or if a layer appears twice, an expert appears twice in a layer, or a layer lists more than max_expert experts or an expert >= max_expert
+bool llama_moe_seed_decode(const uint8_t * data, size_t size, const std::vector<uint64_t> & identity, uint32_t max_expert, llama_moe_seed_file & out, std::string & error);
+
+// the experts of a layer in the order of a file: resident ones, the highest decayed use count first (see llama_moe_resize_score), ties by the later last use then the lower id
+// crf, last_use and resident have one entry per expert; non-finite or negative counts rank last
+std::vector<uint32_t> llama_moe_seed_rank(const std::vector<float> & crf, const std::vector<int64_t> & last_use, int64_t clock, const std::vector<uint8_t> & resident, float half_life);
+
+// the statistics of a layer of a loaded file, made from the rank alone: the expert at rank r was last used r + 1 clocks before `clock` and has the count of an expert
+// that was just filled (1.0), the others are unused (0, -1). clock must be >= the longest list of the file, so every time is >= 0
+struct llama_moe_seed_stats {
+    std::vector<float>   crf;
+    std::vector<int64_t> last_use;
+    std::vector<uint8_t> resident;
+};
+llama_moe_seed_stats llama_moe_seed_synthesize(const std::vector<uint32_t> & experts, uint32_t n_expert, int64_t clock);
+
+// writes bytes to path: a new file with a unique name in the same directory is created exclusively (never an existing file or a link), written, flushed and closed with every step checked,
+// then moved over path (MoveFileEx with replace on Windows, rename elsewhere); on any failure the new file is removed and error says why
+// a reader that opens path during the replace on Windows can find no file and start cold, which is the safe fallback
+bool llama_moe_seed_write_file(const std::string & path, const std::vector<uint8_t> & bytes, std::string & error);
 
 // FNV-1a 64
 uint64_t llama_moe_seed_hash(const uint8_t * data, size_t size, uint64_t h = 14695981039346656037ull);

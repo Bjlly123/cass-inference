@@ -4,9 +4,9 @@ Status: **experimental**, off unless an environment variable names a file. Build
 
 ## What it does
 
-The first requests after a start pay for an empty expert cache: every expert the model selects is a miss and is uploaded from host memory or disk. A **seed file** records which experts were in the cache of an earlier run and how often and how recently each was used. A new run that points at the file fills its cache with the best of them before the first decode, using the same upload code as a miss and the same prepare, upload, commit steps as the resize warm start.
+The first requests after a start pay for an empty expert cache: every expert the model selects is a miss and is uploaded from host memory or disk. A **seed file** records which experts were in the cache of an earlier run, per layer, best first. A new run that points at the file fills its cache with the best of them before the first decode, using the same upload code as a miss and the same prepare, upload, commit steps as the resize warm start.
 
-The file holds no expert bytes (a few hundred KiB, one record per cached layer), so seeding is lossless: the bytes always come from the model that is loading. A file made for a different model of the same shape cannot corrupt anything, it only seeds the wrong experts, which cost some upload time and are evicted as usual.
+The file holds no expert bytes and no statistics (a few tens of KiB: the ids in rank order, one record per cached layer), so seeding is lossless: the bytes always come from the model that is loading. A file made for a different model of the same shape cannot corrupt anything, it only seeds the wrong experts, which cost some upload time and are evicted as usual.
 
 ## Use
 
@@ -26,11 +26,19 @@ The file records the number of layers, the layers whose experts the cache holds 
 
 ## Format
 
-Little endian: `"CIES"`, u32 version (1), u32 `n_identity`, u64 identity words, u32 layers, then per layer `i32 il, i64 clock, u32 n_expert, f32 crf[n_expert], i64 last_use[n_expert], u8 resident[n_expert]`, then a u64 FNV-1a hash of everything before it. The reader checks the hash first, then every length against the bytes that remain, and refuses anything else; it never reads outside the file or allocates more than the file can hold. Files are not portable to a big-endian host (refused by the check).
+Little endian: `"CIES"`, u32 version (2), u32 `n_identity`, u64 identity words, u32 layers, then per layer `i32 il, u32 count, u32 expert[count]` (best first), then a u64 FNV-1a hash of everything before it.
+
+The file stores **no counts and no times**. When it is loaded, the new cache gets fresh, valid statistics made from the rank alone: the expert at rank r is treated as last used r + 1 tokens ago with the use count of an expert that was just filled. So nothing in the file can put the cache in an invalid state (no count or time is read from it). The loader checks the hash first, then the identity, that every layer is a cached layer of this model, that every expert id exists, and that no layer and no expert in a layer appears twice, and it refuses the whole file otherwise. It never reads outside the file or allocates more than the file can hold. Files are not portable to a big-endian host (refused by the check).
+
+When a cache is smaller than the file, the experts with the lowest ranks across the layers are kept (ties go to the lower layer).
+
+## Saving
+
+The file is written to a new file with a unique name in the same directory (process id and a random part), created exclusively (it never opens an existing file or a link), written, flushed and closed with every step checked, and then moved over the destination (`MoveFileEx` with replace on Windows, `rename` elsewhere). On any failure the new file is removed and the save reports an error. On Windows the replace is not guaranteed atomic, so a process that opens the destination during the replace can find no file and start with an empty cache, which is the safe fallback. The endpoint body is parsed as ordinary JSON, so a body that repeats a key is read with the last value.
 
 ## Limits
 
 - Not measured yet: the effect on the first request and the longer start are to be measured on the target machine.
-- Only experts that were resident when the file was saved are seeded, ranked by their decayed use count at save time.
+- Only experts that were resident when the file was saved are seeded, ranked by their decayed use count at save time; the counts themselves are not kept, so a load starts every expert with the same count and the cache re-learns the real ones.
 - The saved state is what the cache holds when the request arrives, not a long-run average: save after a representative warm-up.
 - A seed file that was saved by one run is read by the next. Nothing updates it automatically; saving is an explicit request.

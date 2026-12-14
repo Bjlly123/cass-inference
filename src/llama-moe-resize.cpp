@@ -6,7 +6,23 @@
 #include <cstring>
 #include <exception>
 #include <set>
+#include <chrono>
+#include <random>
+#include <atomic>
+#include <cstdio>
 #include <tuple>
+
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#include <cerrno>
+#endif
 
 llama_moe_resize_verdict llama_moe_resize_check(bool capable, size_t current, size_t requested, bool trace_active, bool optimizer_active) {
     if (!capable) {
@@ -215,7 +231,7 @@ struct seed_writer {
     std::vector<uint8_t> out;
     template <typename T> void put(T v) {
         uint8_t b[sizeof(T)];
-        memcpy(b, &v, sizeof(T)); // little endian hosts only: the file is not portable to a big endian machine and the check of the magic/version/hash refuses it there
+        memcpy(b, &v, sizeof(T)); // little endian hosts only: on a big endian host the version/hash checks refuse the file
         out.insert(out.end(), b, b + sizeof(T));
     }
     void raw(const void * p, size_t n) {
@@ -251,9 +267,8 @@ struct seed_reader {
     }
 };
 
-constexpr uint32_t seed_version  = 1;
+constexpr uint32_t seed_version  = 2;
 constexpr uint32_t seed_max_layers = 4096;
-constexpr uint32_t seed_max_expert = 1u << 16;
 constexpr uint32_t seed_max_identity = 1u << 20;
 
 } // namespace
@@ -268,20 +283,17 @@ std::vector<uint8_t> llama_moe_seed_encode(const llama_moe_seed_file & f) {
     }
     w.put<uint32_t>((uint32_t) f.layers.size());
     for (const auto & l : f.layers) {
-        const uint32_t ne = (uint32_t) l.resident.size();
         w.put<int32_t>(l.il);
-        w.put<int64_t>(l.clock);
-        w.put<uint32_t>(ne);
-        // the three arrays have n_expert entries each, whatever the caller gave
-        for (uint32_t e = 0; e < ne; ++e) w.put<float>(e < l.crf.size() ? l.crf[e] : 0.0f);
-        for (uint32_t e = 0; e < ne; ++e) w.put<int64_t>(e < l.last_use.size() ? l.last_use[e] : -1);
-        for (uint32_t e = 0; e < ne; ++e) w.put<uint8_t>(l.resident[e] ? 1 : 0);
+        w.put<uint32_t>((uint32_t) l.experts.size());
+        for (uint32_t e : l.experts) {
+            w.put<uint32_t>(e);
+        }
     }
     w.put<uint64_t>(llama_moe_seed_hash(w.out.data(), w.out.size()));
     return w.out;
 }
 
-bool llama_moe_seed_decode(const uint8_t * data, size_t size, const std::vector<uint64_t> & identity, llama_moe_seed_file & out, std::string & error) {
+bool llama_moe_seed_decode(const uint8_t * data, size_t size, const std::vector<uint64_t> & identity, uint32_t max_expert, llama_moe_seed_file & out, std::string & error) {
     auto fail = [&](const char * what) {
         llama_moe_resize_set_error(error, what, false);
         out = {};
@@ -289,6 +301,9 @@ bool llama_moe_seed_decode(const uint8_t * data, size_t size, const std::vector<
     };
     try {
         out = {};
+        if (max_expert == 0 || max_expert > (1u << 16)) {
+            return fail("seed file: bad expert count of the model");
+        }
         if (data == nullptr || size < 4 + 4 + 4 + 4 + 8) {
             return fail("seed file: too short");
         }
@@ -324,27 +339,30 @@ bool llama_moe_seed_decode(const uint8_t * data, size_t size, const std::vector<
         }
         llama_moe_seed_file res;
         res.identity = std::move(id);
+        std::set<int32_t> seen_layers;
+        std::vector<uint8_t> seen; // per expert, for the layer being read
         for (uint32_t i = 0; i < n_layers; ++i) {
             llama_moe_seed_layer l;
-            l.il    = r.get<int32_t>();
-            l.clock = r.get<int64_t>();
-            const uint32_t ne = r.get<uint32_t>();
-            if (!r.ok || ne > seed_max_expert || (size_t) ne*(4 + 8 + 1) > r.left()) {
+            l.il = r.get<int32_t>();
+            const uint32_t count = r.get<uint32_t>();
+            if (!r.ok || l.il < 0 || count > max_expert || (size_t) count*4 > r.left()) {
                 return fail("seed file: bad layer record");
             }
-            l.crf.resize(ne);
-            l.last_use.resize(ne);
-            l.resident.resize(ne);
-            r.raw(l.crf.data(), (size_t) ne*4);
-            r.raw(l.last_use.data(), (size_t) ne*8);
-            r.raw(l.resident.data(), ne);
-            if (!r.ok || l.il < 0) {
-                return fail("seed file: bad layer record");
+            if (!seen_layers.insert(l.il).second) {
+                return fail("seed file: a layer is listed twice");
             }
-            for (uint32_t e = 0; e < ne; ++e) {
-                if (l.resident[e] > 1 || !(l.crf[e] >= 0.0f)) { // also NaN
-                    return fail("seed file: bad value");
+            seen.assign(max_expert, 0);
+            l.experts.resize(count);
+            for (uint32_t k = 0; k < count; ++k) {
+                const uint32_t e = r.get<uint32_t>();
+                if (!r.ok || e >= max_expert) {
+                    return fail("seed file: bad expert id");
                 }
+                if (seen[e]) {
+                    return fail("seed file: an expert is listed twice in a layer");
+                }
+                seen[e] = 1;
+                l.experts[k] = e;
             }
             res.layers.push_back(std::move(l));
         }
@@ -355,6 +373,191 @@ bool llama_moe_seed_decode(const uint8_t * data, size_t size, const std::vector<
         return true;
     } catch (...) {
         out = {};
+        llama_moe_resize_set_error(error, "seed file: out of memory", false);
+        return false;
+    }
+}
+
+std::vector<uint32_t> llama_moe_seed_rank(const std::vector<float> & crf, const std::vector<int64_t> & last_use, int64_t clock, const std::vector<uint8_t> & resident, float half_life) {
+    struct item { uint32_t e; float score; int64_t last_use; };
+    std::vector<item> v;
+    const size_t n = std::min(resident.size(), std::min(crf.size(), last_use.size()));
+    for (size_t e = 0; e < n; ++e) {
+        if (!resident[e]) {
+            continue;
+        }
+        float c = crf[e];
+        if (!std::isfinite(c) || c < 0.0f) {
+            c = 0.0f;
+        }
+        // an age is never negative or overflowing: a time in the future counts as just used
+        const int64_t lu  = last_use[e];
+        const int64_t age = lu >= clock || clock < 0 || lu < 0 ? 0 : clock - lu;
+        v.push_back({ (uint32_t) e, llama_moe_resize_score(c, age, half_life), lu });
+    }
+    std::sort(v.begin(), v.end(), [](const item & a, const item & b) {
+        if (a.score != b.score)       return a.score > b.score;
+        if (a.last_use != b.last_use) return a.last_use > b.last_use;
+        return a.e < b.e;
+    });
+    std::vector<uint32_t> res;
+    res.reserve(v.size());
+    for (const auto & it : v) {
+        res.push_back(it.e);
+    }
+    return res;
+}
+
+llama_moe_seed_stats llama_moe_seed_synthesize(const std::vector<uint32_t> & experts, uint32_t n_expert, int64_t clock) {
+    llama_moe_seed_stats s;
+    s.crf.assign(n_expert, 0.0f);
+    s.last_use.assign(n_expert, -1);
+    s.resident.assign(n_expert, 0);
+    for (size_t r = 0; r < experts.size(); ++r) {
+        const uint32_t e = experts[r];
+        if (e >= n_expert) {
+            continue;
+        }
+        const int64_t t = clock - 1 - (int64_t) r;
+        if (t < 0) {
+            continue; // the caller gave a clock below the length of the list: the expert is left out rather than given an invalid time
+        }
+        s.crf[e]      = 1.0f;
+        s.last_use[e] = t;
+        s.resident[e] = 1;
+    }
+    return s;
+}
+
+// ---- writing a seed file
+
+namespace {
+
+std::string seed_unique_suffix() {
+    static std::atomic<uint64_t> counter{0};
+    std::random_device rd;
+    const uint64_t t = (uint64_t) std::chrono::steady_clock::now().time_since_epoch().count();
+    uint64_t x = ((uint64_t) rd() << 32) ^ rd() ^ t ^ (counter++ * 0x9e3779b97f4a7c15ull);
+#if defined(_WIN32)
+    const unsigned long pid = (unsigned long) GetCurrentProcessId();
+#else
+    const unsigned long pid = (unsigned long) getpid();
+#endif
+    char buf[64];
+    snprintf(buf, sizeof(buf), "%lu.%016llx", pid, (unsigned long long) x);
+    return buf;
+}
+
+std::string seed_temp_name(const std::string & path) {
+    // in the same directory (a rename across volumes is a copy)
+    const size_t slash = path.find_last_of("/\\");
+    const std::string dir  = slash == std::string::npos ? "" : path.substr(0, slash + 1);
+    const std::string base = slash == std::string::npos ? path : path.substr(slash + 1);
+    return dir + "." + base + "." + seed_unique_suffix() + ".tmp";
+}
+
+#if defined(_WIN32)
+std::wstring seed_widen(const std::string & s) {
+    if (s.empty()) {
+        return std::wstring();
+    }
+    const int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int) s.size(), nullptr, 0);
+    if (n <= 0) {
+        return std::wstring();
+    }
+    std::wstring w((size_t) n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int) s.size(), &w[0], n);
+    return w;
+}
+#endif
+
+} // namespace
+
+bool llama_moe_seed_write_file(const std::string & path, const std::vector<uint8_t> & bytes, std::string & error) {
+    try {
+        if (path.empty()) {
+            llama_moe_resize_set_error(error, "seed file: empty path", false);
+            return false;
+        }
+#if defined(_WIN32)
+        const std::wstring wpath = seed_widen(path);
+        if (wpath.empty()) {
+            llama_moe_resize_set_error(error, "seed file: the path is not valid UTF-8", false);
+            return false;
+        }
+        HANDLE h = INVALID_HANDLE_VALUE;
+        std::string tmp;
+        std::wstring wtmp;
+        for (int attempt = 0; attempt < 8 && h == INVALID_HANDLE_VALUE; ++attempt) {
+            tmp  = seed_temp_name(path);
+            wtmp = seed_widen(tmp);
+            // CREATE_NEW: fails if anything (a file, a link) is there already
+            h = CreateFileW(wtmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (h == INVALID_HANDLE_VALUE && GetLastError() != ERROR_FILE_EXISTS && GetLastError() != ERROR_ALREADY_EXISTS) {
+                break;
+            }
+        }
+        if (h == INVALID_HANDLE_VALUE) {
+            llama_moe_resize_set_error(error, "seed file: cannot create a temporary file next to the destination", false);
+            return false;
+        }
+        bool ok = true;
+        size_t done = 0;
+        while (ok && done < bytes.size()) {
+            DWORD w = 0;
+            const DWORD chunk = (DWORD) std::min<size_t>(bytes.size() - done, 1u << 20);
+            ok = WriteFile(h, bytes.data() + done, chunk, &w, nullptr) && w == chunk;
+            done += w;
+        }
+        ok = ok && FlushFileBuffers(h);
+        const bool closed = CloseHandle(h) != 0; // checked on its own: the handle is gone either way
+        ok = ok && closed;
+        ok = ok && MoveFileExW(wtmp.c_str(), wpath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+        if (!ok) {
+            DeleteFileW(wtmp.c_str());
+            llama_moe_resize_set_error(error, "seed file: could not write or replace the file", false);
+            return false;
+        }
+        return true;
+#else
+        int fd = -1;
+        std::string tmp;
+        for (int attempt = 0; attempt < 8 && fd < 0; ++attempt) {
+            tmp = seed_temp_name(path);
+            fd  = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+            if (fd < 0 && errno != EEXIST) {
+                break;
+            }
+        }
+        if (fd < 0) {
+            llama_moe_resize_set_error(error, "seed file: cannot create a temporary file next to the destination", false);
+            return false;
+        }
+        bool ok = true;
+        size_t done = 0;
+        while (ok && done < bytes.size()) {
+            const ssize_t w = write(fd, bytes.data() + done, bytes.size() - done);
+            if (w <= 0) {
+                if (w < 0 && errno == EINTR) {
+                    continue;
+                }
+                ok = false;
+            } else {
+                done += (size_t) w;
+            }
+        }
+        ok = ok && fsync(fd) == 0;
+        const bool closed = close(fd) == 0;
+        ok = ok && closed;
+        ok = ok && rename(tmp.c_str(), path.c_str()) == 0;
+        if (!ok) {
+            unlink(tmp.c_str());
+            llama_moe_resize_set_error(error, "seed file: could not write or replace the file", false);
+            return false;
+        }
+        return true;
+#endif
+    } catch (...) {
         llama_moe_resize_set_error(error, "seed file: out of memory", false);
         return false;
     }

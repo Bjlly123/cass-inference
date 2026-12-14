@@ -1896,6 +1896,7 @@ struct llama_moe_cache::impl {
         return res;
     }
 
+    // the resident experts of each cached layer, best first, as a seed file: no statistics are kept, a loader makes new ones from the rank
     std::vector<uint8_t> save_seed() {
         const llama_moe_cache_snapshot snap = snapshot(false);
         if (snap.layers.empty()) {
@@ -1905,29 +1906,52 @@ struct llama_moe_cache::impl {
         f.identity = identity();
         for (const auto & sl : snap.layers) {
             llama_moe_seed_layer l;
-            l.il       = sl.il;
-            l.clock    = sl.clock;
-            l.crf      = sl.crf;
-            l.last_use = sl.last_use;
-            l.resident = sl.resident;
+            l.il      = sl.il;
+            l.experts = llama_moe_seed_rank(sl.crf, sl.last_use, sl.clock, sl.resident, moe_cache_lru::crf_half_life);
             f.layers.push_back(std::move(l));
         }
         return llama_moe_seed_encode(f);
     }
 
+    // everything in the file is checked before the cache is touched: the format, the identity, that each layer is a cached layer of this model and each expert
+    // exists in it; the statistics are made here from the rank (see llama_moe_seed_synthesize), none are read
     bool load_seed(const uint8_t * data, size_t size, bool check, std::string & error, llama_moe_cache_seed_result * result) {
+        std::vector<uint32_t> n_expert_of(layers.size(), 0); // 0 = the layer is not a cached layer
+        uint32_t max_expert = 0;
+        for (const group & g : groups) {
+            const uint32_t ne = (uint32_t) g.ref[0]->ne[2];
+            max_expert = std::max(max_expert, ne);
+            for (int32_t il : g.layers) {
+                n_expert_of[il] = ne;
+            }
+        }
         llama_moe_seed_file f;
-        if (!llama_moe_seed_decode(data, size, identity(), f, error)) {
+        if (!llama_moe_seed_decode(data, size, identity(), max_expert, f, error)) {
             return false;
         }
+        size_t longest = 0;
+        for (const auto & l : f.layers) {
+            if (l.il < 0 || (size_t) l.il >= layers.size() || n_expert_of[l.il] == 0) {
+                error = "seed file: a layer that this cache does not cache";
+                return false;
+            }
+            for (uint32_t e : l.experts) {
+                if (e >= n_expert_of[l.il]) {
+                    error = "seed file: an expert that the model does not have";
+                    return false;
+                }
+            }
+            longest = std::max(longest, l.experts.size());
+        }
         llama_moe_cache_snapshot snap;
-        for (auto & l : f.layers) {
+        for (const auto & l : f.layers) {
+            auto st = llama_moe_seed_synthesize(l.experts, n_expert_of[l.il], (int64_t) longest);
             llama_moe_cache_snapshot::layer sl;
             sl.il       = l.il;
-            sl.clock    = l.clock;
-            sl.crf      = std::move(l.crf);
-            sl.last_use = std::move(l.last_use);
-            sl.resident = std::move(l.resident);
+            sl.clock    = (int64_t) longest;
+            sl.crf      = std::move(st.crf);
+            sl.last_use = std::move(st.last_use);
+            sl.resident = std::move(st.resident);
             snap.layers.push_back(std::move(sl));
         }
         const auto r = seed(snap, check);
@@ -2016,7 +2040,8 @@ struct llama_moe_cache::impl {
             }
             snap_of[sl.il] = (int32_t) is;
             for (int32_t e = 0; e < (int32_t) ne; ++e) {
-                if (sl.resident[e]) {
+                // a resident expert has a finite count and a last use that is not in the future; anything else is not trusted (the cache never makes it, a snapshot of it is always valid)
+                if (sl.resident[e] && std::isfinite(sl.crf[e]) && sl.crf[e] >= 0.0f && sl.last_use[e] >= 0 && sl.last_use[e] <= sl.clock) {
                     cands.push_back({ ig, sl.il, e, llama_moe_resize_score(sl.crf[e], sl.clock - sl.last_use[e], moe_cache_lru::crf_half_life), sl.last_use[e] });
                 }
             }

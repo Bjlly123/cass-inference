@@ -6,7 +6,11 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <chrono>
 #include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
@@ -472,20 +476,12 @@ static void test_seed_run() {
 
 // ---- the seed file
 
+static const uint32_t SEED_NE = 16; // experts per layer of the fixture
+
 static llama_moe_seed_file make_seed_file() {
     llama_moe_seed_file f;
     f.identity = { 40, 8, 2, 4, 1, 3, 2048, 512, 1024, 262144 };
-    for (int32_t il : { 0, 1, 5 }) {
-        llama_moe_seed_layer l;
-        l.il    = il;
-        l.clock = 1000 + il;
-        for (int e = 0; e < 16; ++e) {
-            l.crf.push_back(e % 4 == 0 ? 0.0f : 1.0f + (float) ((e*7 + il) % 11));
-            l.last_use.push_back(e % 4 == 0 ? -1 : 900 + e + il);
-            l.resident.push_back(e % 3 == 0 ? 1 : 0);
-        }
-        f.layers.push_back(l);
-    }
+    f.layers = { { 0, { 3, 9, 0, 12 } }, { 1, { 5 } }, { 5, {} }, { 7, { 15, 14, 13, 12, 11, 10 } } };
     return f;
 }
 
@@ -502,17 +498,18 @@ static void test_seed_file_roundtrip() {
     const auto bytes = llama_moe_seed_encode(f);
     llama_moe_seed_file g;
     std::string err;
-    CHECK(llama_moe_seed_decode(bytes.data(), bytes.size(), f.identity, g, err));
-    CHECK(g.identity == f.identity && g.layers.size() == 3);
+    CHECK(llama_moe_seed_decode(bytes.data(), bytes.size(), f.identity, SEED_NE, g, err));
+    CHECK(g.identity == f.identity && g.layers.size() == f.layers.size());
     for (size_t i = 0; i < g.layers.size() && i < f.layers.size(); ++i) {
-        CHECK(g.layers[i].il == f.layers[i].il && g.layers[i].clock == f.layers[i].clock);
-        CHECK(g.layers[i].crf == f.layers[i].crf && g.layers[i].last_use == f.layers[i].last_use && g.layers[i].resident == f.layers[i].resident);
+        CHECK(g.layers[i].il == f.layers[i].il && g.layers[i].experts == f.layers[i].experts);
     }
+    // the file has no statistics at all: its size is the ids and the headers
+    CHECK(bytes.size() == 4 + 4 + 4 + 8*f.identity.size() + 4 + 4*(4 + 4) + 4*(4 + 1 + 0 + 6) + 8);
     // an empty cache (no layers) is a valid file
     llama_moe_seed_file e;
     e.identity = f.identity;
     const auto eb = llama_moe_seed_encode(e);
-    CHECK(llama_moe_seed_decode(eb.data(), eb.size(), f.identity, g, err) && g.layers.empty());
+    CHECK(llama_moe_seed_decode(eb.data(), eb.size(), f.identity, SEED_NE, g, err) && g.layers.empty());
 }
 
 static void test_seed_file_wrong_model() {
@@ -522,14 +519,18 @@ static void test_seed_file_wrong_model() {
     std::string err;
     auto other = f.identity;
     other[3] += 1; // a different shape
-    CHECK(!llama_moe_seed_decode(bytes.data(), bytes.size(), other, g, err) && g.layers.empty() && err.find("different model") != std::string::npos);
+    CHECK(!llama_moe_seed_decode(bytes.data(), bytes.size(), other, SEED_NE, g, err) && g.layers.empty() && err.find("different model") != std::string::npos);
     other = f.identity;
     other.push_back(1); // a different number of layers
-    CHECK(!llama_moe_seed_decode(bytes.data(), bytes.size(), other, g, err));
+    CHECK(!llama_moe_seed_decode(bytes.data(), bytes.size(), other, SEED_NE, g, err));
     other = f.identity;
     other.pop_back();
-    CHECK(!llama_moe_seed_decode(bytes.data(), bytes.size(), other, g, err));
-    CHECK(!llama_moe_seed_decode(bytes.data(), bytes.size(), {}, g, err));
+    CHECK(!llama_moe_seed_decode(bytes.data(), bytes.size(), other, SEED_NE, g, err));
+    CHECK(!llama_moe_seed_decode(bytes.data(), bytes.size(), {}, SEED_NE, g, err));
+    // a model with fewer experts than the file names
+    CHECK(!llama_moe_seed_decode(bytes.data(), bytes.size(), f.identity, 15, g, err) && err.find("expert") != std::string::npos);
+    CHECK(!llama_moe_seed_decode(bytes.data(), bytes.size(), f.identity, 0, g, err));
+    CHECK(!llama_moe_seed_decode(bytes.data(), bytes.size(), f.identity, 0xffffffffu, g, err));
 }
 
 static void test_seed_file_damaged() {
@@ -537,125 +538,148 @@ static void test_seed_file_damaged() {
     const auto bytes = llama_moe_seed_encode(f);
     llama_moe_seed_file g;
     std::string err;
+    auto dec = [&](const std::vector<uint8_t> & b, uint32_t ne = SEED_NE) { return llama_moe_seed_decode(b.data(), b.size(), f.identity, ne, g, err); };
     // every truncation is refused (including the empty one and a null pointer)
     for (size_t n = 0; n < bytes.size(); ++n) {
-        CHECK(!llama_moe_seed_decode(bytes.data(), n, f.identity, g, err) && g.layers.empty());
+        CHECK(!llama_moe_seed_decode(bytes.data(), n, f.identity, SEED_NE, g, err) && g.layers.empty());
     }
-    CHECK(!llama_moe_seed_decode(nullptr, 100, f.identity, g, err));
+    CHECK(!llama_moe_seed_decode(nullptr, 100, f.identity, SEED_NE, g, err));
     // every single changed byte is refused
     for (size_t i = 0; i < bytes.size(); ++i) {
         auto b = bytes;
         b[i] ^= 0x5a;
-        CHECK(!llama_moe_seed_decode(b.data(), b.size(), f.identity, g, err));
+        CHECK(!dec(b));
     }
-    // extra bytes after the hash
     auto longer = bytes;
     longer.push_back(0);
-    CHECK(!llama_moe_seed_decode(longer.data(), longer.size(), f.identity, g, err));
+    CHECK(!dec(longer));
 
-    // files with a VALID hash but bad content: the parser must refuse them without reading out of bounds or allocating what the bytes cannot hold
+    // files with a VALID hash but bad content
     auto body = bytes;
-    body.resize(body.size() - 8); // without the hash
+    body.resize(body.size() - 8);
     auto put32 = [](std::vector<uint8_t> & b, size_t at, uint32_t v) { for (int i = 0; i < 4; ++i) b[at + i] = (uint8_t) (v >> (8*i)); };
-    const size_t n_id = f.identity.size();
-    const size_t at_layers = 4 + 4 + 4 + 8*n_id;           // n_layers
-    const size_t at_ne     = at_layers + 4 + 4 + 8;       // n_expert of the first layer
+    const size_t at_layers = 4 + 4 + 4 + 8*f.identity.size(); // n_layers
+    const size_t at_l0     = at_layers + 4;                   // first layer record: il, count, ids
     {
         auto b = body; b[0] = 'X';
-        CHECK(!llama_moe_seed_decode(with_hash(b).data(), b.size() + 8, f.identity, g, err) && err.find("not a seed file") != std::string::npos);
+        CHECK(!dec(with_hash(b)) && err.find("not a seed file") != std::string::npos);
     }
-    {
-        auto b = body; put32(b, 4, 2);
-        const auto h = with_hash(b);
-        CHECK(!llama_moe_seed_decode(h.data(), h.size(), f.identity, g, err) && err.find("version") != std::string::npos);
+    for (uint32_t v : { 1u, 3u, 0u, 0xffffffffu }) {
+        auto b = body; put32(b, 4, v);
+        CHECK(!dec(with_hash(b)) && err.find("version") != std::string::npos);
     }
+    { auto b = body; put32(b, 8, 0xffffffffu); CHECK(!dec(with_hash(b))); }           // identity length
+    { auto b = body; put32(b, at_layers, 0xffffffffu); CHECK(!dec(with_hash(b))); }   // layer count
+    { auto b = body; put32(b, at_layers, 5); CHECK(!dec(with_hash(b))); }             // one layer more than the bytes hold
+    { auto b = body; put32(b, at_layers, 3); CHECK(!dec(with_hash(b))); }             // one fewer: trailing bytes
+    { auto b = body; put32(b, at_l0, 0xffffffffu); CHECK(!dec(with_hash(b))); }       // negative layer
+    { auto b = body; put32(b, at_l0 + 4, 0xffffffffu); CHECK(!dec(with_hash(b))); }   // count
+    { auto b = body; put32(b, at_l0 + 4, 17); CHECK(!dec(with_hash(b))); }            // more ids than the model has experts
+    { auto b = body; put32(b, at_l0 + 8, 16); CHECK(!dec(with_hash(b)) && err.find("expert id") != std::string::npos); } // expert id >= n_expert
+    { auto b = body; put32(b, at_l0 + 8, 0xffffffffu); CHECK(!dec(with_hash(b))); }
+    { auto b = body; put32(b, at_l0 + 12, 3); CHECK(!dec(with_hash(b)) && err.find("twice") != std::string::npos); }  // duplicate expert in a layer
     {
-        auto b = body; put32(b, 8, 0xffffffffu); // identity length
-        const auto h = with_hash(b);
-        CHECK(!llama_moe_seed_decode(h.data(), h.size(), f.identity, g, err));
+        // the second layer record repeats the first layer
+        auto b = body; put32(b, at_l0 + 8 + 4*4, 0);  // il of the second record (after il, count and 4 ids of the first)
+        CHECK(!dec(with_hash(b)) && err.find("twice") != std::string::npos);
     }
+    // the intact file with a valid hash still loads (the harness itself is right)
+    CHECK(dec(with_hash(body)));
+}
+
+static void test_seed_rank_and_synthesize() {
+    const float hl = 128.0f;
+    // best first: the highest decayed count, then the later last use, then the lower id; non-resident experts are not listed
     {
-        auto b = body; put32(b, at_layers, 0xffffffffu); // layer count
-        const auto h = with_hash(b);
-        CHECK(!llama_moe_seed_decode(h.data(), h.size(), f.identity, g, err));
+        std::vector<float>   crf      = { 4.0f, 8.0f, 2.0f, 2.0f, 9.0f, 1.0f };
+        std::vector<int64_t> last_use = { 100,  100,  100,  90,   100,  100  };
+        std::vector<uint8_t> res      = { 1,    1,    1,    1,    0,    1    };
+        const auto r = llama_moe_seed_rank(crf, last_use, 100, res, hl);
+        CHECK((r == std::vector<uint32_t>{ 1, 0, 2, 3, 5 }));
     }
+    // hostile numbers (a damaged cache state can never make them, but the ranking must not depend on that): no UB, no overflow, they rank last
     {
-        auto b = body; put32(b, at_layers, 4); // one layer more than the bytes hold
-        const auto h = with_hash(b);
-        CHECK(!llama_moe_seed_decode(h.data(), h.size(), f.identity, g, err));
+        const float inf = INFINITY, nan = std::nanf("");
+        std::vector<float>   crf      = { inf, nan, -3.0f, 5.0f, 5.0f };
+        std::vector<int64_t> last_use = { 10, 10, 10, INT64_MIN, INT64_MAX };
+        std::vector<uint8_t> res      = { 1, 1, 1, 1, 1 };
+        const auto r = llama_moe_seed_rank(crf, last_use, INT64_MAX, res, hl);
+        CHECK(r.size() == 5);
+        CHECK(r.size() == 5 && (r[0] == 3 || r[0] == 4) && (r[1] == 3 || r[1] == 4));
+        const auto r2 = llama_moe_seed_rank(crf, last_use, INT64_MIN, res, hl);
+        CHECK(r2.size() == 5);
+        // vectors of different lengths: only what all three have
+        CHECK(llama_moe_seed_rank({ 1.0f }, { 1, 2, 3 }, 5, { 1, 1 }, hl).size() == 1);
+        CHECK(llama_moe_seed_rank({}, {}, 5, {}, hl).empty());
     }
+    // synthesized statistics are always valid: finite count >= 1 for a listed expert, 0 <= last use < clock, the best last used most recently
     {
-        auto b = body; put32(b, at_layers, 2); // one layer fewer: trailing bytes
-        const auto h = with_hash(b);
-        CHECK(!llama_moe_seed_decode(h.data(), h.size(), f.identity, g, err));
+        const auto st = llama_moe_seed_synthesize({ 7, 2, 11 }, 16, 5);
+        CHECK(st.crf.size() == 16 && st.last_use.size() == 16 && st.resident.size() == 16);
+        CHECK(st.resident[7] && st.resident[2] && st.resident[11] && !st.resident[0]);
+        CHECK(st.crf[7] == 1.0f && st.crf[0] == 0.0f && st.last_use[0] == -1);
+        CHECK(st.last_use[7] == 4 && st.last_use[2] == 3 && st.last_use[11] == 2);
+        for (size_t e = 0; e < 16; ++e) {
+            CHECK(st.last_use[e] < 5 && (st.resident[e] ? st.last_use[e] >= 0 && st.crf[e] >= 1.0f : st.crf[e] == 0.0f));
+        }
+        // an id outside the model, or a clock below the length of the list: left out, never an invalid time
+        const auto bad = llama_moe_seed_synthesize({ 3, 99, 4 }, 16, 2);
+        CHECK(bad.resident[3] && !bad.resident[4] && bad.last_use[3] == 1);
     }
+    // what a loader does with a capacity below the file: the ranks decide, best first, whatever the order of the layers
     {
-        auto b = body; put32(b, at_ne, 0xffffffffu); // n_expert
-        const auto h = with_hash(b);
-        CHECK(!llama_moe_seed_decode(h.data(), h.size(), f.identity, g, err));
-    }
-    {
-        auto b = body; put32(b, at_ne, 1u << 16); // within the cap but more than the bytes hold
-        const auto h = with_hash(b);
-        CHECK(!llama_moe_seed_decode(h.data(), h.size(), f.identity, g, err));
-    }
-    {
-        auto b = body; put32(b, at_layers + 4, 0xffffffffu); // negative layer index
-        const auto h = with_hash(b);
-        CHECK(!llama_moe_seed_decode(h.data(), h.size(), f.identity, g, err));
-    }
-    {
-        auto b = body; b[at_ne + 4 + 3] = 0xff; // a NaN or huge negative crf: the sign bit and exponent of crf[0]
-        b[at_ne + 4 + 2] = 0xff;
-        const auto h = with_hash(b);
-        CHECK(!llama_moe_seed_decode(h.data(), h.size(), f.identity, g, err));
-    }
-    {
-        auto b = body; b[at_ne + 4 + 16*4 + 16*8] = 2; // resident flag that is not 0 or 1
-        const auto h = with_hash(b);
-        CHECK(!llama_moe_seed_decode(h.data(), h.size(), f.identity, g, err));
+        std::vector<llama_moe_keep_candidate> c;
+        const std::vector<std::vector<uint32_t>> layers = { { 4, 5, 6, 7 }, { 8, 9 } };
+        const int64_t clock = 4;
+        for (size_t il = 0; il < layers.size(); ++il) {
+            const auto st = llama_moe_seed_synthesize(layers[il], 16, clock);
+            for (uint32_t e = 0; e < 16; ++e) {
+                if (st.resident[e]) {
+                    c.push_back({ 0, (int32_t) il, (int32_t) e, llama_moe_resize_score(st.crf[e], clock - st.last_use[e], hl), st.last_use[e] });
+                }
+            }
+        }
+        const auto k = llama_moe_resize_select(c, { 3 });
+        // the two best of each layer by rank are kept before the third: ranks 0 of both layers and rank 1 of one
+        CHECK(k.size() == 3);
+        bool has4 = false, has8 = false;
+        for (const auto & e : k) {
+            has4 = has4 || (e.layer == 0 && e.expert == 4);
+            has8 = has8 || (e.layer == 1 && e.expert == 8);
+            CHECK(!(e.layer == 0 && e.expert >= 6)); // rank 2 and 3 of layer 0 are out
+        }
+        CHECK(has4 && has8);
+        CHECK(llama_moe_resize_select(c, { 100 }).size() == 6);
     }
 }
 
-static void test_seed_file_capacity() {
-    // a file with more resident experts than the cache has slots: the best ranked are kept (what seed() does with the file's layers)
-    const auto f = make_seed_file();
-    const auto bytes = llama_moe_seed_encode(f);
-    llama_moe_seed_file g;
+static void test_seed_write_file() {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / ("cie-seed-test-" + std::to_string((unsigned long long) std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    CHECK(fs::is_directory(dir));
+    auto list = [&]() { std::vector<std::string> v; for (const auto & e : fs::directory_iterator(dir)) v.push_back(e.path().filename().string()); return v; };
+    auto read = [&](const fs::path & p) { std::ifstream f(p, std::ios::binary); return std::vector<uint8_t>((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>()); };
+    const std::string dest = (dir / "seed.bin").string();
     std::string err;
-    CHECK(llama_moe_seed_decode(bytes.data(), bytes.size(), f.identity, g, err));
-    std::vector<llama_moe_keep_candidate> c;
-    size_t resident = 0;
-    for (const auto & l : g.layers) {
-        for (size_t e = 0; e < l.resident.size(); ++e) {
-            if (l.resident[e]) {
-                resident++;
-                c.push_back({ 0, l.il, (int32_t) e, llama_moe_resize_score(l.crf[e], l.clock - l.last_use[e], 128.0f), l.last_use[e] });
-            }
-        }
-    }
-    CHECK(resident == 18); // 6 per layer
-    const auto k = llama_moe_resize_select(c, { 5 });
-    CHECK(k.size() == 5);
-    float worst = 1e30f;
-    for (const auto & e : k) {
-        for (const auto & s : c) {
-            if (s.layer == e.layer && s.expert == e.expert) {
-                worst = std::min(worst, s.score);
-            }
-        }
-    }
-    size_t better_out = 0;
-    for (const auto & s : c) {
-        bool in = false;
-        for (const auto & e : k) {
-            in = in || (s.layer == e.layer && s.expert == e.expert);
-        }
-        better_out += !in && s.score > worst;
-    }
-    CHECK(better_out == 0);
-    CHECK(llama_moe_resize_select(c, { 100 }).size() == resident); // a bigger cache keeps all
-    CHECK(llama_moe_resize_select(c, { 0 }).empty());
+
+    const std::vector<uint8_t> a = { 1, 2, 3, 4, 5 };
+    CHECK(llama_moe_seed_write_file(dest, a, err));
+    CHECK(read(dest) == a);
+    CHECK(list().size() == 1); // no temporary file is left
+    // replaces an existing file, also with different content and size
+    const std::vector<uint8_t> b(300000, 0xab);
+    CHECK(llama_moe_seed_write_file(dest, b, err) && read(dest) == b && list().size() == 1);
+    CHECK(llama_moe_seed_write_file(dest, {}, err) && read(dest).empty() && list().size() == 1);
+    // a directory that does not exist: refused, nothing created
+    CHECK(!llama_moe_seed_write_file((dir / "nope" / "seed.bin").string(), a, err) && !err.empty() && list().size() == 1);
+    CHECK(!llama_moe_seed_write_file("", a, err));
+    // a destination that cannot be replaced (a directory): refused, the temporary file is removed, the destination is untouched
+    fs::create_directories(dir / "adir", ec);
+    CHECK(!llama_moe_seed_write_file((dir / "adir").string(), a, err) && fs::is_directory(dir / "adir"));
+    CHECK(list().size() == 2); // seed.bin and adir
+    fs::remove_all(dir, ec);
 }
 
 int main() {
@@ -675,7 +699,8 @@ int main() {
     test_seed_file_roundtrip();
     test_seed_file_wrong_model();
     test_seed_file_damaged();
-    test_seed_file_capacity();
+    test_seed_rank_and_synthesize();
+    test_seed_write_file();
 
     if (n_failed > 0) {
         fprintf(stderr, "test-moe-resize: %d check(s) failed\n", n_failed);

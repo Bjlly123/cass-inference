@@ -21,7 +21,6 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include <filesystem>
 #include <fstream>
 #include <limits>
 #include <stdexcept>
@@ -3154,20 +3153,9 @@ int64_t llama_context::moe_cache_save_seed(const char * path) {
         if (bytes.empty()) {
             return -1;
         }
-        const std::string tmp = std::string(path) + ".tmp";
-        {
-            std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-            if (!f || !f.write((const char *) bytes.data(), (std::streamsize) bytes.size()) || !f.flush()) {
-                f.close();
-                std::error_code ec;
-                std::filesystem::remove(tmp, ec);
-                return -1;
-            }
-        }
-        std::error_code ec;
-        std::filesystem::rename(tmp, path, ec);
-        if (ec) {
-            std::filesystem::remove(tmp, ec);
+        std::string error;
+        if (!llama_moe_seed_write_file(path, bytes, error)) {
+            LLAMA_LOG_WARN("%s: %s\n", __func__, error.c_str());
             return -1;
         }
         return (int64_t) bytes.size();
