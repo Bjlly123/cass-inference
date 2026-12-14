@@ -1243,6 +1243,13 @@ function Get-CieChildGpuEnv {
   # can name a model source or a router preset. The child gets both pointed at a new empty folder in this user's temp folder (which
   # other accounts cannot write), so no config file is read whatever appears in the real locations after the launcher's check.
   # Windows may write caches there (Microsoft\Windows\Caches); the launcher deletes the folder after the server exits.
+  # leftovers of earlier launches (a scanner can hold a cache file in the folder for a few seconds after the server exits, so the
+  # removal at exit can fail): this launcher's own folders, older than one hour, are deleted here, best effort
+  try {
+    Get-ChildItem -LiteralPath ([System.IO.Path]::GetTempPath()) -Directory -Filter 'cie-noconfig-*' -ErrorAction SilentlyContinue |
+      Where-Object { $_.Name -match '^cie-noconfig-[0-9a-f]{32}$' -and $_.CreationTime -lt (Get-Date).AddHours(-1) } |
+      ForEach-Object { try { [System.IO.Directory]::Delete($_.FullName, $true) } catch { } }
+  } catch { }
   try {
     $noCfg = Join-Path ([System.IO.Path]::GetTempPath()) ('cie-noconfig-' + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $noCfg -ErrorAction Stop | Out-Null
@@ -1485,7 +1492,14 @@ function Invoke-CieRun {
     $script:CieProcCounters = @{}
     # the launcher's own config folder (unique name, made for this server) once the server is no longer running; a detached server
     # keeps it. [IO.Directory]::Delete never prompts (Remove-Item on a folder with content asks for confirmation in PowerShell 5.1)
-    try { if ($dev -and $dev.Env -and $dev.Env.Contains('APPDATA') -and "$($dev.Env['APPDATA'])" -match '\\cie-noconfig-[0-9a-f]{32}$' -and (-not $proc -or $proc.HasExited)) { [System.IO.Directory]::Delete([string]$dev.Env['APPDATA'], $true) } } catch { }
+    # (retried for a few seconds; a file Windows writes there can be held by a scanner just after the server exits)
+    try {
+      if ($dev -and $dev.Env -and $dev.Env.Contains('APPDATA') -and "$($dev.Env['APPDATA'])" -match '\\cie-noconfig-[0-9a-f]{32}$' -and (-not $proc -or $proc.WaitForExit(5000))) {
+        $why = ''
+        for ($i = 0; $i -lt 20 -and [System.IO.Directory]::Exists([string]$dev.Env['APPDATA']); $i++) { try { [System.IO.Directory]::Delete([string]$dev.Env['APPDATA'], $true) } catch { $why = $_.Exception.Message; Start-Sleep -Milliseconds 300 } }
+        if ([System.IO.Directory]::Exists([string]$dev.Env['APPDATA'])) { Write-Host ('note: the server''s empty config folder {0} could not be removed yet ({1}); the next launch removes it after an hour, or delete it by hand' -f $dev.Env['APPDATA'], $why) }
+      }
+    } catch { }
   }
 }
 
