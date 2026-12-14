@@ -9,6 +9,7 @@ $cie = Join-Path (Split-Path -Parent $here) 'cie.ps1'
 
 $script:fail = 0; $script:pass = 0
 # the launcher refuses a device mask in its own environment, so the tests run without one (the child processes inherit this)
+$script:testStart = Get-Date
 foreach ($mv in 'HIP_VISIBLE_DEVICES', 'CUDA_VISIBLE_DEVICES', 'ROCR_VISIBLE_DEVICES') { Remove-Item -Path ('Env:\' + $mv) -ErrorAction SilentlyContinue }
 Get-ChildItem Env: | Where-Object { $_.Name -match '^LLAMA_ARG_' } | ForEach-Object { Remove-Item -Path ('Env:\' + $_.Name) -ErrorAction SilentlyContinue }
 function Assert-That { param([bool]$Cond, [string]$Name) if ($Cond) { $script:pass++; Write-Host ('  ok   ' + $Name) } else { $script:fail++; Write-Host ('  FAIL ' + $Name) } }
@@ -566,6 +567,9 @@ try {
       $env:LLAMA_ARG_CTX_SIZE = '4096'
       try { $g = Get-GateText @{ Device = 'ROCm1' }; Assert-That ($null -eq $g.text) 'an unrelated LLAMA_ARG_ variable (LLAMA_ARG_CTX_SIZE) does not block the launch' } finally { Remove-Item Env:\LLAMA_ARG_CTX_SIZE -ErrorAction SilentlyContinue }
       $g = Get-GateText @{ Device = 'ROCm2' }
+      $nc = $g.dev.Env['APPDATA']
+      Assert-That ($nc -and $g.dev.Env['PROGRAMDATA'] -eq $nc -and $nc -ne $env:APPDATA -and (Test-Path -LiteralPath $nc -PathType Container) -and -not (Get-ChildItem -LiteralPath $nc -Force)) 'isolated child: APPDATA and PROGRAMDATA point at a new empty folder (no llama.cpp config file can be read)'
+      if ($nc) { Remove-Item -LiteralPath $nc -Force -ErrorAction SilentlyContinue }
       Assert-That ($null -eq $g.text -and $g.dev.Env['HIP_VISIBLE_DEVICES'] -eq '2' -and $g.dev.Env['CUDA_VISIBLE_DEVICES'] -eq '2') 'no mask in the parent: the child mask is the probe index itself (ROCm2 -> 2)'
       # model sources and router options: refused with one isolated GPU (the model comes only from -Model)
       foreach ($mo in @('-m other.gguf', '--model other.gguf', '--model=other.gguf', '--models-dir models', '--models-dir=models', '--models-preset p.ini', '--models-max 4', '--models-autoload', '--no-models-autoload', '--models-memory-margin 1', '-hf user/repo', '--hf-repo=user/repo', '-hfr user/repo', '-hff f.gguf', '--hf-file f.gguf', '-mu remote-model.gguf', '--model-url remote-model.gguf', '-dr user/model', '--docker-repo user/model', '--service-sock x.sock')) {
@@ -729,5 +733,7 @@ try {
 }
 
 Write-Host ''
+# the launcher config folders made by the gate calls of this run (unique names; deleted without a prompt)
+Get-ChildItem ([System.IO.Path]::GetTempPath()) -Directory -Filter 'cie-noconfig-*' -ErrorAction SilentlyContinue | Where-Object { $_.CreationTime -ge $script:testStart -and $_.Name -match '^cie-noconfig-[0-9a-f]{32}$' } | ForEach-Object { try { [System.IO.Directory]::Delete($_.FullName, $true) } catch { } }
 Write-Host ('{0} passed, {1} failed' -f $script:pass, $script:fail)
 exit $(if ($script:fail -gt 0) { 1 } else { 0 })

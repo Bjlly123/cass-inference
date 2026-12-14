@@ -447,6 +447,8 @@ foreach ($t in (Get-ChildItem -LiteralPath $stage -Recurse -File | Where-Object 
     foreach ($n in $needles) { if ($c.IndexOf($n, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $null = $textLeaks.Add("$($t.Name): $n") } }
 }
 if ($textLeaks.Count -gt 0) { if ($AllowPathLeaks) { $null = $overrides.Add('AllowPathLeaks:text'); Write-Warning "private path in text files: $($textLeaks -join '; ')" } else { Fail 'PATH_LEAK_TEXT' "private path in a packaged text file: $($textLeaks -join '; ')" } }
+# an override found after BUILD-INFO.json was written goes into it too, so the manifest lists every override the package used
+if (@($info.overrides).Count -ne $overrides.Count) { $info.overrides = @($overrides); Write-LfFile (Join-Path $stage 'BUILD-INFO.json') ($info | ConvertTo-Json -Depth 8) }
 
 $files = @(Get-ChildItem -LiteralPath $stage -Recurse -File | Sort-Object { $_.FullName.Substring($stage.Length).Replace('\', '/') })
 $sumLines = foreach ($f in $files) {

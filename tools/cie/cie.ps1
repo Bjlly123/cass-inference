@@ -1239,6 +1239,15 @@ function Get-CieChildGpuEnv {
   if ($Name -notmatch '^(ROCm|CUDA)(\d+)$') { return @{ ok = $false; error = ("the device '{0}' is not a HIP (ROCm<n>) or CUDA (CUDA<n>) GPU, the only backends this launcher can isolate" -f $Name) } }
   $prefix = $Matches[1]; $phys = [string][int]$Matches[2]
   $envv = [ordered]@{ HIP_VISIBLE_DEVICES = $phys; CUDA_VISIBLE_DEVICES = $phys }
+  # llama-server applies %PROGRAMDATA%\llama.cpp\config.ini and %APPDATA%\llama.cpp\config.ini at start (common/arg.cpp); such a file
+  # can name a model source or a router preset. The child gets both pointed at a new empty folder in this user's temp folder (which
+  # other accounts cannot write), so no config file is read whatever appears in the real locations after the launcher's check.
+  # Windows may write caches there (Microsoft\Windows\Caches); the launcher deletes the folder after the server exits.
+  try {
+    $noCfg = Join-Path ([System.IO.Path]::GetTempPath()) ('cie-noconfig-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $noCfg -ErrorAction Stop | Out-Null
+  } catch { return @{ ok = $false; error = ('the empty config folder for the server could not be created: ' + $_.Exception.Message) } }
+  $envv['APPDATA'] = $noCfg; $envv['PROGRAMDATA'] = $noCfg
   return @{ ok = $true; child_name = ($prefix + '0'); env = $envv; physical = $phys }
 }
 
@@ -1474,6 +1483,9 @@ function Invoke-CieRun {
   } finally {
     foreach ($pc in $script:CieProcCounters.Values) { try { $pc.Dispose() } catch { } }
     $script:CieProcCounters = @{}
+    # the launcher's own config folder (unique name, made for this server) once the server is no longer running; a detached server
+    # keeps it. [IO.Directory]::Delete never prompts (Remove-Item on a folder with content asks for confirmation in PowerShell 5.1)
+    try { if ($dev -and $dev.Env -and $dev.Env.Contains('APPDATA') -and "$($dev.Env['APPDATA'])" -match '\\cie-noconfig-[0-9a-f]{32}$' -and (-not $proc -or $proc.HasExited)) { [System.IO.Directory]::Delete([string]$dev.Env['APPDATA'], $true) } } catch { }
   }
 }
 
