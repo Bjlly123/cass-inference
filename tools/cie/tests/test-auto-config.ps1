@@ -298,7 +298,7 @@ try {
   Assert-That $rep.all_exited 'stopping an already exited process is fine'
 } finally { try { $bystander.Kill() } catch { }; try { $sleeper.Kill() } catch { } }
 
-Write-Host '[11c] -Auto/-Elastic need exactly one GPU (dry runs with injected device lists)'
+Write-Host '[11c] every mode needs exactly one named GPU when several are visible (dry runs with injected device lists)'
 $psx = (Get-Command powershell.exe).Source
 function Invoke-CieDry { param([string]$Devices, [string[]]$More) $env:CIE_TEST_FAKE_DEVICES = $Devices; try { $o = & $psx -NoProfile -ExecutionPolicy Bypass -File $cie run -Model x -VramBudgetMiB 12288 -DryRun @More | Out-String; return @{ code = $LASTEXITCODE; text = $o } } finally { Remove-Item Env:\CIE_TEST_FAKE_DEVICES -ErrorAction SilentlyContinue } }
 $two = 'ROCm0:Mock GPU A;ROCm1:Mock GPU B'
@@ -317,7 +317,25 @@ Assert-That ($r.code -eq 0 -and $r.text -match '-dev ROCm0') '-dev in -ServerArg
 $r = Invoke-CieDry $two @('-Auto', '-Device', '"ROCm0,ROCm1"')
 Assert-That ($r.code -eq 2 -and $r.text -match 'names several') '-Device naming two GPUs is refused'
 $r = Invoke-CieDry $two @('-CacheMiB', '2048')
-Assert-That ($r.code -eq 0 -and $r.text -notmatch '-dev ') 'a fixed-size run without -Auto/-Elastic is not restricted'
+Assert-That ($r.code -eq 2 -and $r.text -match 'ROCm1: Mock GPU B' -and $r.text -match 'Pass -Device' -and $r.text -match '-AllDevices' -and $r.text -match 'Nothing was started' -and $r.text -notmatch 'command: llama-server') 'plain run, two GPUs, no device: exit 2, lists the devices, says how to choose'
+$r = Invoke-CieDry $two @('-CacheMiB', '2048', '-Device', 'ROCm1')
+Assert-That ($r.code -eq 0 -and $r.text -match '-dev ROCm1') 'plain run with -Device ROCm1 is accepted'
+$r = Invoke-CieDry $two @('-CacheMiB', '2048', '-ServerArgs', '"-dev ROCm1"')
+Assert-That ($r.code -eq 0 -and $r.text -match '-dev ROCm1') 'plain run with -dev in -ServerArgs is accepted'
+$r = Invoke-CieDry $two @('-CacheMiB', '2048', '-ServerArgs', '"-dev ROCm0,ROCm1"')
+Assert-That ($r.code -eq 2 -and $r.text -match 'names several') 'plain run with -dev naming two GPUs in -ServerArgs is refused'
+$r = Invoke-CieDry $two @('-CacheMiB', '2048', '-Device', '"ROCm0,ROCm1"')
+Assert-That ($r.code -eq 2 -and $r.text -match 'names several' -and $r.text -match '-AllDevices') 'plain run with -Device naming two GPUs and no -AllDevices: exit 2'
+$r = Invoke-CieDry $two @('-CacheMiB', '2048', '-Device', '"ROCm0,ROCm1"', '-AllDevices')
+Assert-That ($r.code -eq 0 -and $r.text -match '-dev ROCm0,ROCm1') 'plain run with -Device naming two GPUs and -AllDevices is accepted'
+$r = Invoke-CieDry $two @('-CacheMiB', '2048', '-AllDevices')
+Assert-That ($r.code -eq 0 -and $r.text -notmatch '-dev ') 'plain run with -AllDevices and no device is accepted (explicit opt-in)'
+$r = Invoke-CieDry $two @('-Auto', '-AllDevices')
+Assert-That ($r.code -eq 2 -and $r.text -match 'cannot be combined') '-Auto -AllDevices: exit 2'
+$r = Invoke-CieDry $two @('-Elastic', '-CacheMiB', '2048', '-Device', '"ROCm0,ROCm1"', '-AllDevices')
+Assert-Eq $r.code 2 '-Elastic -AllDevices: exit 2'
+$r = Invoke-CieDry 'ROCm0:Only GPU' @('-CacheMiB', '2048')
+Assert-That ($r.code -eq 0 -and $r.text -notmatch '-dev ') 'plain run, one GPU, no device: unchanged, accepted'
 $r = Invoke-CieDry 'ROCm0:Only GPU' @('-Auto')
 Assert-Eq $r.code 0 'a single GPU needs no -Device'
 
@@ -347,6 +365,38 @@ try {
   Assert-Eq $r.code 2 '0: exit code 2'
   Assert-That ($r.text -match 'ROCm0: Mock GPU A' -and $r.text -match 'ROCm1: Mock GPU B' -and $r.text -match 'reports \(--list-devices\)') '0: the devices come from llama-server --list-devices'
   Assert-That (-not (Test-Path (Join-Path $work 'args.txt'))) '0: no server was started'
+  # 0b: plain run (fixed cache, no -Auto) on the same two-GPU "machine": refused, and the mock's own record shows no model server was started
+  $r = Invoke-CieChild @('run', '-Model', 'x.gguf', '-Server', ('"' + $stub + '"'), '-VramBudgetMiB', '10240', '-CacheMiB', '2048', '-Port', ($port + 10), '-LogDir', ('"' + (Join-Path $work 'z2') + '"'))
+  Assert-Eq $r.code 2 '0b: plain run, no device: exit code 2'
+  Assert-That ($r.text -match 'ROCm0: Mock GPU A' -and $r.text -match 'ROCm1: Mock GPU B' -and $r.text -match 'Pass -Device') '0b: the devices and the way to choose one are printed'
+  Assert-That (-not (Test-Path (Join-Path $work 'args.txt')) -and -not (Test-Path (Join-Path $work 'pid.txt')) -and -not (Test-Path (Join-Path $work 'z2'))) '0b: the mock never started as a model server (no args.txt, pid.txt or log dir)'
+  $r = Invoke-CieChild @('run', '-Model', 'x.gguf', '-Server', ('"' + $stub + '"'), '-VramBudgetMiB', '10240', '-Auto', '-AllDevices', '-Port', ($port + 11), '-LogDir', ('"' + (Join-Path $work 'z3') + '"'))
+  Assert-Eq $r.code 2 '0b: -Auto -AllDevices: exit code 2'
+  $r = Invoke-CieChild @('run', '-Model', 'x.gguf', '-Server', ('"' + $stub + '"'), '-VramBudgetMiB', '10240', '-CacheMiB', '2048', '-Device', '"ROCm0,ROCm1"', '-Port', ($port + 12), '-LogDir', ('"' + (Join-Path $work 'z4') + '"'))
+  Assert-Eq $r.code 2 '0b: plain run, two devices, no -AllDevices: exit code 2'
+  Assert-That (-not (Test-Path (Join-Path $work 'args.txt'))) '0b: still no model server started'
+  # 0c: plain runs that are allowed do start the mock as a model server (args.txt is written only by that start, not by --list-devices)
+  $env:CIE_TEST_FAKE_OWN_MIB = '5000'
+  $k = 20
+  foreach ($case in @(
+      @{ n = 'plain run -Device ROCm1'; a = @('-Device', 'ROCm1'); want = '-dev ROCm1' },
+      @{ n = 'plain run -ServerArgs "-dev ROCm1"'; a = @('-ServerArgs', '"-dev ROCm1"'); want = '-dev ROCm1' },
+      @{ n = 'plain run -Device "ROCm0,ROCm1" -AllDevices'; a = @('-Device', '"ROCm0,ROCm1"', '-AllDevices'); want = '-dev ROCm0,ROCm1' })) {
+    Remove-Item -LiteralPath (Join-Path $work 'args.txt') -ErrorAction SilentlyContinue
+    $r = Invoke-CieChild (@('run', '-Model', 'x.gguf', '-Server', ('"' + $stub + '"'), '-VramBudgetMiB', '10240', '-CacheMiB', '2048', '-Port', ($port + $k), '-LogDir', ('"' + (Join-Path $work ('s' + $k)) + '"'), '-StartTimeoutSec', '60', '-MaxRunSec', '3') + $case.a)
+    $k++
+    Assert-That ($r.done -and $r.code -eq 0) ('0c: ' + $case.n + ': exit code 0')
+    Assert-That ((Test-Path (Join-Path $work 'args.txt')) -and ((Get-Content (Join-Path $work 'args.txt') -Raw) -match [regex]::Escape($case.want))) ('0c: ' + $case.n + ': the mock was started as a model server with ' + $case.want)
+    Assert-That ($null -eq (Get-Process -Id ([int](Get-Content (Join-Path $work 'pid.txt'))) -ErrorAction SilentlyContinue)) ('0c: ' + $case.n + ': the mock is gone afterwards')
+  }
+  # one visible GPU (device list injected for the child): no device needed, the server starts without -dev
+  Remove-Item -LiteralPath (Join-Path $work 'args.txt') -ErrorAction SilentlyContinue
+  $env:CIE_TEST_FAKE_DEVICES = 'ROCm0:Only GPU'
+  try { $r = Invoke-CieChild @('run', '-Model', 'x.gguf', '-Server', ('"' + $stub + '"'), '-VramBudgetMiB', '10240', '-CacheMiB', '2048', '-Port', ($port + $k), '-LogDir', ('"' + (Join-Path $work ('s' + $k)) + '"'), '-StartTimeoutSec', '60', '-MaxRunSec', '3') } finally { Remove-Item Env:\CIE_TEST_FAKE_DEVICES -ErrorAction SilentlyContinue }
+  Assert-That ($r.done -and $r.code -eq 0) '0c: one GPU, no device: exit code 0'
+  Assert-That ((Test-Path (Join-Path $work 'args.txt')) -and ((Get-Content (Join-Path $work 'args.txt') -Raw) -notmatch '-dev ')) '0c: one GPU, no device: the mock was started as a model server without -dev'
+  Remove-Item Env:\CIE_TEST_FAKE_OWN_MIB -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath (Join-Path $work 'args.txt') -ErrorAction SilentlyContinue
   # A: no GPU counters for the stub's pids -> a clear error, exit 3, and the process it started is gone
   $r = Invoke-CieChild @('run', '-Model', 'x.gguf', '-Server', ('"' + $stub + '"'), '-VramBudgetMiB', '10240', '-Auto', '-Device', 'mock0', '-Port', $port, '-LogDir', ('"' + (Join-Path $work 'a') + '"'), '-StartTimeoutSec', '60')
   Assert-That $r.done 'A: finished'

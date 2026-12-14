@@ -8,6 +8,10 @@
 # if the measurement is over budget. The budget is a measured, sampled target. It is NOT an enforced limit: the driver and
 # other processes can still change what the GPU holds. See docs/cie/auto-config.md.
 #
+# Device rule: a llama-server that is started on a machine with more than one visible GPU must be given exactly one device (-Device or
+# -dev in -ServerArgs), otherwise it splits the model over all of them and uses GPUs nobody reserved. cie.ps1 refuses (exit 2, nothing
+# started) in every mode. -Device with several names, or no device at all on purpose, needs -AllDevices (not with -Auto/-Elastic).
+#
 # Raw llama-server arguments go in -ServerArgs "..." (one string). PowerShell 5.1 does not support a "--" separator for scripts.
 [CmdletBinding()]
 param(
@@ -21,6 +25,7 @@ param(
   [switch]$Elastic,
   [switch]$DryRun,
   [string]$Device = '',
+  [switch]$AllDevices,
   [int]$UBatch = 0,
   [int]$Parallel = 1,
   [switch]$Mtp,
@@ -1019,18 +1024,27 @@ function Get-CieGpuDevices {
 }
 
 function Test-CieSingleGpu {
-  # -Auto and -Elastic measure one adapter, so they need exactly one target GPU. Returns $null when fine, else the refusal text.
+  # The gate that runs before anything is started (the only thing it may start is the "--list-devices" probe, which loads no model).
+  # Every mode needs one named device when several GPUs are visible; -AllDevices is the explicit opt-in to split a plain run over
+  # several. -Auto and -Elastic measure one adapter, so they never accept several. Returns $null when fine, else the refusal text.
   param([hashtable]$P, [hashtable]$Plan, [string]$Exe)
-  if (-not ($P.Auto -or $P.Elastic)) { return $null }
+  $measured = [bool]($P.Auto -or $P.Elastic)
+  if ($P.AllDevices -and $measured) { return '-AllDevices splits the model over several GPUs and cannot be combined with -Auto or -Elastic, which budget and measure exactly one GPU. Name one device with -Device, or drop -Auto/-Elastic. Nothing was started.' }
   if ($Plan.Device) {
-    if ($Plan.Device -match ',') { return ("-Auto and -Elastic need exactly one GPU per server instance, but -Device names several ({0}). Name one device, for example -Device ROCm1." -f $Plan.Device) }
-    return $null
+    if ($Plan.Device -notmatch ',') { return $null }
+    if ($measured) { return ("-Auto and -Elastic need exactly one GPU per server instance, but -Device names several ({0}). Name one device, for example -Device ROCm1." -f $Plan.Device) }
+    if ($P.AllDevices) { return $null }
+    return ("-Device names several GPUs ({0}), so the model is split over all of them. Name one device, for example -Device ROCm1, or pass -AllDevices to use several on purpose. Nothing was started." -f $Plan.Device)
   }
+  if ($P.AllDevices) { return $null }
   $info = Get-CieGpuDevices $Exe -NoServer:([bool]$P.DryRun)
   if ($info.devices.Count -le 1) { return $null }
   $names = ($info.devices | ForEach-Object { '{0}: {1}' -f $_.name, $_.desc }) -join '; '
   $what = switch ($info.source) { 'server' { 'devices that llama-server reports (--list-devices)' } 'test' { 'devices (test)' } default { 'GPU adapters that Windows lists (a dry run does not start the server to ask it; its device names are ROCm0, ROCm1, ... in the order of --list-devices)' } }
-  return ("-Auto and -Elastic need exactly one GPU per server instance. Without -Device, llama-server splits the model and the expert cache over all of its GPUs, and one process counter would be read for the budget. This machine has {0} GPUs (from the {3}): {1}.`nPass -Device <name> to choose one (for example -Device {2}). Nothing was started." -f $info.devices.Count, $names, $(if ($info.source -eq 'server' -or $info.source -eq 'test') { $info.devices[-1].name } else { 'ROCm1' }), $what)
+  $eg = $(if ($info.source -eq 'server' -or $info.source -eq 'test') { $info.devices[-1].name } else { 'ROCm1' })
+  $why = $(if ($measured) { '-Auto and -Elastic need exactly one GPU per server instance. Without -Device, llama-server splits the model and the expert cache over all of its GPUs, and one process counter would be read for the budget.' } else { 'Without -Device, llama-server splits the model over all of its GPUs, which uses GPUs that may be reserved for something else.' })
+  $opt = $(if ($measured) { '' } else { ', or -AllDevices to use all of them on purpose' })
+  return ("{0} This machine has {1} GPUs (from the {2}): {3}.`nPass -Device <name> to choose one (for example -Device {4}){5}. Nothing was started." -f $why, $info.devices.Count, $what, $names, $eg, $opt)
 }
 
 function Get-CieRunPlan {
@@ -1076,7 +1090,7 @@ function Invoke-CieRun {
   if ($P.Elastic -and $P.Detach) { throw '-Elastic needs the script to stay attached; do not combine it with -Detach' }
   $plan = Get-CieRunPlan $P
   $exe = Find-CieServer $P.Server
-  $refuse = Test-CieSingleGpu $P $plan $exe
+  $refuse = Test-CieSingleGpu $P $plan $exe   # before anything that could start a model server (dry run included)
   if ($refuse) { Write-Host ('error: ' + $refuse); return 2 }
   if ($plan.Budget -lt ($plan.Margin + 64)) { throw ("the budget {0} MiB is not larger than the margin {1} MiB" -f $plan.Budget, $plan.Margin) }
   if ($P.DryRun) {
@@ -1203,7 +1217,9 @@ cie.ps1 - automatic memory configuration and elastic control for a CIE llama-ser
       -Auto     closed loop: start small, measure the process VRAM during a warm-up, grow the cache to fit the budget
       -Elastic  then watch free VRAM on the adapter and shrink/grow the cache when another workload moves
       -DryRun   print the command and the plan, start nothing
-    options: -Context 8192 -Port 8080 -Device ROCm1 -UBatch 2048 -Parallel 1 -Mtp -ServerArgs "raw llama-server args" -HostWsCapGiB 16 -CacheRamMiB 0
+    GPUs: with more than one visible GPU, run starts nothing (exit 2) unless one device is named with -Device ROCm1 or -dev in -ServerArgs.
+          -Device "ROCm0,ROCm1" or no device on purpose needs -AllDevices (plain run only; refused with -Auto/-Elastic).
+    options: -Context 8192 -Port 8080 -Device ROCm1 -AllDevices -UBatch 2048 -Parallel 1 -Mtp -ServerArgs "raw llama-server args" -HostWsCapGiB 16 -CacheRamMiB 0
              -InitialCacheMiB 1024 -CacheMaxMiB N -MarginMiB 768 -MinGrowMiB 128 -MaxIterations 6 -WarmupDecode 48
              -AdapterLuid 0x14837 -Server <exe> -LogDir <dir> -StartTimeoutSec 900 -Detach -OnExit stop|leave -StopFile <path>
     elastic: -LowWaterMiB 1024 -HighWaterMiB 3072 -DwellSec 30 -MinIntervalSec 30 -ShrinkIntervalSec 5 -MaxStepMiB 2048
@@ -1222,7 +1238,7 @@ if (-not $NoMain) {
         $bound = @{}
         foreach ($k in $PSBoundParameters.Keys) { $bound[$k] = $PSBoundParameters[$k] }
         $pp = @{ Model = $Model; Server = $Server; VramBudgetMiB = $VramBudgetMiB; Context = $Context; Port = $Port; Auto = [bool]$Auto; Elastic = [bool]$Elastic; DryRun = [bool]$DryRun
-                 Device = $Device; UBatch = $UBatch; Parallel = $Parallel; Mtp = [bool]$Mtp; ServerArgs = $ServerArgs; CacheMiB = $CacheMiB; InitialCacheMiB = $InitialCacheMiB
+                 Device = $Device; AllDevices = [bool]$AllDevices; UBatch = $UBatch; Parallel = $Parallel; Mtp = [bool]$Mtp; ServerArgs = $ServerArgs; CacheMiB = $CacheMiB; InitialCacheMiB = $InitialCacheMiB
                  CacheMaxMiB = $CacheMaxMiB; MarginMiB = $MarginMiB; MinGrowMiB = $MinGrowMiB; MaxIterations = $MaxIterations; WarmupDecode = $WarmupDecode; AdapterLuid = $AdapterLuid
                  StartTimeoutSec = $StartTimeoutSec; LogDir = $LogDir; Detach = [bool]$Detach; OnExit = $OnExit; StopFile = $StopFile; LowWaterMiB = $LowWaterMiB; HighWaterMiB = $HighWaterMiB
                  DwellSec = $DwellSec; MinIntervalSec = $MinIntervalSec; ShrinkIntervalSec = $ShrinkIntervalSec; MaxStepMiB = $MaxStepMiB; ShrinkPadMiB = $ShrinkPadMiB
