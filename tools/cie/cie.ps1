@@ -1224,6 +1224,10 @@ function Get-CieParentMaskText {
   $argEnv = @([Environment]::GetEnvironmentVariables('Process').Keys | ForEach-Object { [string]$_ } |
     Where-Object { $_ -match '(?i)^LLAMA_ARG_' -and $_ -match '(?i)DEVICE|OVERRIDE_TENSOR|RPC|_HF_|HF_REPO|HF_FILE|DOCKER|MODEL|SERVICE' -and [Environment]::GetEnvironmentVariable($_, 'Process') } | Sort-Object)
   if ($argEnv.Count -gt 0) { return ('{0} is set in the environment. llama-server would read it as a device, model or router option, which the launcher does not allow when it isolates one GPU. Unset it (the model comes only from -Model, the GPU only from -Device).' -f ($argEnv -join ', ')) }
+  # llama-server also applies config files on Windows: %PROGRAMDATA%\llama.cpp\config.ini and %APPDATA%\llama.cpp\config.ini
+  # (common/arg.cpp), which can name a model source or a preset that turns the server into a router
+  $ini = @(@($env:PROGRAMDATA, $env:APPDATA) | Where-Object { $_ } | ForEach-Object { Join-Path (Join-Path $_ 'llama.cpp') 'config.ini' } | Where-Object { Test-Path -LiteralPath $_ })
+  if ($ini.Count -gt 0) { return ('a llama.cpp config file exists ({0}). llama-server applies it at start and it can name a model or turn on router mode, which the launcher does not allow when it isolates one GPU. Move it away, or use -AllDevices.' -f ($ini -join ', ')) }
   return $null
 }
 

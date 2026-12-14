@@ -120,6 +120,9 @@ if (-not (Test-Path -LiteralPath (Join-Path $Source 'CMakeLists.txt'))) {
     Fail 'MISSING_SOURCE' "no CMakeLists.txt in $Source"
 }
 if (-not $BuildDir) { $BuildDir = Join-Path $Source 'build-hip' }
+# a release package is made only from a build directory that was empty when this build started, so every binary in it came
+# from this build (a reused directory can hold files that no CIE target produced); recorded for the packager
+$buildDirFresh = (-not (Test-Path -LiteralPath $BuildDir)) -or (-not (Get-ChildItem -LiteralPath $BuildDir -Force -ErrorAction Stop | Select-Object -First 1))
 New-Item -ItemType Directory -Force -Path $BuildDir | Out-Null
 $BuildDir = (Resolve-Path -LiteralPath $BuildDir).Path.TrimEnd('\')
 
@@ -234,6 +237,7 @@ $toolchain = @(
     "source:      $sourceId",
     "source dir:  $Source",
     "build dir:   $BuildDir",
+    "build dir state: $(if ($buildDirFresh) { 'fresh (empty when the build started)' } else { 'reused (not empty when the build started)' })",
     "cmake:       $cmakeVer",
     "ninja:       $ninjaVer",
     "hip clang++: $clangVer",

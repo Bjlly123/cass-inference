@@ -41,8 +41,10 @@
   A built web UI folder (must contain index.html). Copied to ui\ and served with: llama-server --public-path ui
 .PARAMETER AllowRuntime / RedistEvidence
   See above. Do not use without a written redistribution permission.
-.PARAMETER AllowDirty, AllowPathLeaks, AllowSourceMismatch
-  Dry-test escapes. Each one is written to BUILD-INFO.json under "overrides". AllowSourceMismatch also lifts the check
+.PARAMETER AllowDirty, AllowPathLeaks, AllowSourceMismatch, AllowReusedBuildDir
+  Dry-test escapes. Each one used (and -AllowRuntime) is written to BUILD-INFO.json under "overrides", and a package with any
+  override is named <name>-DRYRUN-NOT-FOR-RELEASE.zip. AllowReusedBuildDir lifts the rule that the build directory was empty
+  when the build started (TOOLCHAIN.txt "build dir state: fresh"). AllowSourceMismatch also lifts the check
   below that the commit being packaged is the commit the binaries were built from.
   Build binding: the build script records the source commit in <BuildDir>\TOOLCHAIN.txt ("source:") each time it runs.
   The packager refuses (BUILD_COMMIT_MISMATCH) when that commit is not the commit being packaged, when the build was made
@@ -62,7 +64,8 @@ param(
     [string]$RedistEvidence = '',
     [switch]$AllowDirty,
     [switch]$AllowPathLeaks,
-    [switch]$AllowSourceMismatch
+    [switch]$AllowSourceMismatch,
+    [switch]$AllowReusedBuildDir
 )
 
 $ErrorActionPreference = 'Stop'
@@ -163,6 +166,7 @@ $runtimeAllowed = @($AllowRuntime | ForEach-Object { $_ -split '[,;\s]+' } | Whe
 if ($runtimeAllowed.Count -gt 0) {
     if (-not $RedistEvidence -or -not (Test-Path -LiteralPath $RedistEvidence)) { Fail 'NO_REDIST_EVIDENCE' '-AllowRuntime needs -RedistEvidence pointing at the written permission (a file that exists).' }
     Write-Warning "RUNTIME DLLS ALLOWED BY OVERRIDE: $($runtimeAllowed -join ', ') (evidence: $RedistEvidence)"
+    $null = $overrides.Add("AllowRuntime:$($runtimeAllowed -join '+')")
 }
 foreach ($f in $selected) {
     $n = $f.Name.ToLowerInvariant()
@@ -315,6 +319,11 @@ if (-not $buildCommit) {
     if ($AllowDirty) { $null = $overrides.Add('AllowDirty:build') }
     else { Fail 'BUILD_FROM_DIRTY_TREE' "the build of commit $buildCommit was made from a tree with uncommitted changes, so the binaries are not that commit." }
 }
+# every binary must come from this build: the build directory must have been empty when the build started
+if ((Get-Tc 'build dir state') -notmatch '^fresh') {
+    if ($AllowReusedBuildDir) { $null = $overrides.Add('AllowReusedBuildDir') }
+    else { Fail 'BUILD_DIR_REUSED' "TOOLCHAIN.txt does not record a fresh build directory ('$(Get-Tc 'build dir state')'): a reused directory can hold binaries no CIE target produced. Build the release into a new, empty directory, or pass -AllowReusedBuildDir for a dry test." }
+}
 $rocmRoot = (Get-Cache 'CMAKE_CXX_COMPILER') -replace '/', '\'
 $rocmVer = ''
 if ($rocmRoot) { $rr = Split-Path -Parent (Split-Path -Parent $rocmRoot); if ($rr) { $rocmVer = Split-Path -Leaf $rr } }
@@ -437,7 +446,7 @@ foreach ($t in (Get-ChildItem -LiteralPath $stage -Recurse -File | Where-Object 
     $c = [System.IO.File]::ReadAllText($t.FullName)
     foreach ($n in $needles) { if ($c.IndexOf($n, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $null = $textLeaks.Add("$($t.Name): $n") } }
 }
-if ($textLeaks.Count -gt 0) { if ($AllowPathLeaks) { Write-Warning "private path in text files: $($textLeaks -join '; ')" } else { Fail 'PATH_LEAK_TEXT' "private path in a packaged text file: $($textLeaks -join '; ')" } }
+if ($textLeaks.Count -gt 0) { if ($AllowPathLeaks) { $null = $overrides.Add('AllowPathLeaks:text'); Write-Warning "private path in text files: $($textLeaks -join '; ')" } else { Fail 'PATH_LEAK_TEXT' "private path in a packaged text file: $($textLeaks -join '; ')" } }
 
 $files = @(Get-ChildItem -LiteralPath $stage -Recurse -File | Sort-Object { $_.FullName.Substring($stage.Length).Replace('\', '/') })
 $sumLines = foreach ($f in $files) {
@@ -516,8 +525,16 @@ try {
     [System.IO.File]::Move($zipPath, $finalZip)
 } catch { $lock.Dispose(); Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue; Fail 'ZIP_VERIFY' "$($_.Exception.Message); the ZIP was deleted" }
 $lock.Dispose()
-$zipPath = $finalZip
-Write-LfFile "$zipPath.sha256" "$zipHash *$zipName"
+# the file now under the release name is hashed again through a handle that denies writers and deletion, and the checksum file
+# is written while that handle is open: the .sha256 always describes the bytes that carry the release name at that moment
+$final = [System.IO.File]::Open($finalZip, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+try {
+    $atFinal = [BitConverter]::ToString([System.Security.Cryptography.SHA256]::Create().ComputeHash($final)).Replace('-', '').ToLowerInvariant()
+    if ($atFinal -ne $zipHash) { throw 'the file under the release name is not the verified ZIP' }
+    $zipPath = $finalZip
+    Write-LfFile "$zipPath.sha256" "$zipHash *$zipName"
+} catch { $final.Dispose(); Remove-Item -LiteralPath $finalZip -Force -ErrorAction SilentlyContinue; Fail 'ZIP_VERIFY' "$($_.Exception.Message); it was deleted" }
+$final.Dispose()
 Remove-Item -LiteralPath $stageRoot -Recurse -Force
 
 Write-Host "PACKAGE_OK $zipPath"

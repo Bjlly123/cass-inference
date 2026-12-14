@@ -545,6 +545,24 @@ try {
           Assert-That ($null -eq $g.text) ($ev + ' in the parent with -AllDevices: allowed (no isolation)')
         } finally { Remove-Item -Path ('Env:\' + $ev) -ErrorAction SilentlyContinue }
       }
+      # llama.cpp config files: refused with one isolated GPU, allowed with -AllDevices (PROGRAMDATA/APPDATA pointed at temp dirs)
+      $savedPd = $env:PROGRAMDATA; $savedAd = $env:APPDATA
+      $cfgRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('cie-cfg-' + [guid]::NewGuid().ToString('N'))
+      try {
+        foreach ($which in 'PROGRAMDATA', 'APPDATA') {
+          $pd = Join-Path $cfgRoot "$which-pd"; $ad = Join-Path $cfgRoot "$which-ad"
+          New-Item -ItemType Directory -Force -Path (Join-Path $pd 'llama.cpp'), (Join-Path $ad 'llama.cpp') | Out-Null
+          $env:PROGRAMDATA = $pd; $env:APPDATA = $ad
+          $g = Get-GateText @{ Device = 'ROCm1' }
+          Assert-That ($null -eq $g.text) "no config.ini under $which : allowed"
+          $cfg = Join-Path (Join-Path $(if ($which -eq 'PROGRAMDATA') { $pd } else { $ad }) 'llama.cpp') 'config.ini'
+          Set-Content -LiteralPath $cfg -Value "[*]`nhf-repo = user/preset" -Encoding ASCII
+          $g = Get-GateText @{ Device = 'ROCm1' }
+          Assert-That ($null -ne $g.text -and $g.code -eq 2 -and $g.text -match 'llama.cpp config file exists') "a config.ini under %$which%\llama.cpp: refused (exit 2) with one isolated GPU"
+          $g = Get-GateText @{ Device = 'ROCm1'; AllDevices = $true }
+          Assert-That ($null -eq $g.text) "a config.ini under %$which% with -AllDevices: allowed (no isolation)"
+        }
+      } finally { $env:PROGRAMDATA = $savedPd; $env:APPDATA = $savedAd; Remove-Item -LiteralPath $cfgRoot -Recurse -Force -ErrorAction SilentlyContinue }
       $env:LLAMA_ARG_CTX_SIZE = '4096'
       try { $g = Get-GateText @{ Device = 'ROCm1' }; Assert-That ($null -eq $g.text) 'an unrelated LLAMA_ARG_ variable (LLAMA_ARG_CTX_SIZE) does not block the launch' } finally { Remove-Item Env:\LLAMA_ARG_CTX_SIZE -ErrorAction SilentlyContinue }
       $g = Get-GateText @{ Device = 'ROCm2' }
