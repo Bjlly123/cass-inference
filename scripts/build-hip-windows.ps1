@@ -159,8 +159,8 @@ $nativeFlag = if ($Native) { 'ON' } else { 'OFF' }
 # Keep the build machine's directory names out of the binaries: the compiler would otherwise embed the absolute
 # source path in assertion and log strings (__FILE__). Map the source tree (and the build directory when it is
 # outside it) to '.'. Skipped when -ExtraDefs already sets the compiler flags.
-$prefixMaps = @("-ffile-prefix-map=$($Source.Replace('', '/'))=.")
-if (-not $BuildDir.StartsWith($Source + '', [StringComparison]::OrdinalIgnoreCase)) { $prefixMaps += "-ffile-prefix-map=$($BuildDir.Replace('', '/'))=.build" }
+$prefixMaps = @("-ffile-prefix-map=$($Source.Replace('\', '/'))=.")
+if (-not $BuildDir.StartsWith($Source + '\', [StringComparison]::OrdinalIgnoreCase)) { $prefixMaps += "-ffile-prefix-map=$($BuildDir.Replace('\', '/'))=.build" }
 $prefixDefs = @()
 if (-not ($ExtraDefs | Where-Object { $_ -match '^-DCMAKE_(C|CXX|HIP)_FLAGS=' })) {
     $prefixDefs = @("-DCMAKE_C_FLAGS=$($prefixMaps -join ' ')", "-DCMAKE_CXX_FLAGS=$($prefixMaps -join ' ')", "-DCMAKE_HIP_FLAGS=$($prefixMaps -join ' ')")
