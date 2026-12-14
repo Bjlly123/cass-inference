@@ -2,6 +2,12 @@
 
 CIE versions are listed below. Each is a pinned upstream llama.cpp commit plus the patches in [CIE-PATCHES.md](CIE-PATCHES.md). Upstream's own changes are in its git history.
 
+## Unreleased
+
+- Changed (experimental): a MoE cache resize now keeps the most valuable resident experts. The rebuilt cache is filled from the host copy of the model before the first decode, so it no longer starts empty; the resize itself takes longer. `LLAMA_MOE_RESIZE_KEEP=0` restores the empty cache, `LLAMA_MOE_RESIZE_VERIFY=1` is a debug byte check. See `docs/cie/moe-cache-resize.md`.
+- Added (opt-in tooling): `tools/cie/cie.ps1`, a PowerShell launcher that sizes the cache from a measured VRAM figure and can run an elastic controller through `/moe-cache` (`docs/cie/auto-config.md`).
+- Added: `scripts/cie-package-windows.ps1` (portable ZIP from an existing HIP build), `scripts/cie-check-deps.ps1` (DLL dependency check), and `-NoOpenMP` and a source-path prefix map in `scripts/build-hip-windows.ps1`.
+
 ## v0.1.0-alpha.1 (2026-12-13)
 
 First public preview.
