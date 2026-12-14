@@ -398,11 +398,12 @@ function Invoke-CieAutoSize {
   $peak = $wu.peak_mib
   $prevPeak = $null; $prevReq = $null; $k = 1.0
   $limit = $Cfg.MaxIter + 4
+  $ceil = $Cfg.Ceiling
   for ($it = 1; $it -le $limit; $it++) {
     $st = Get-CieCacheState $Ctx
     $alloc = [double]$st.cache_mib
     $fixed = $peak - $alloc
-    $dec = Get-CieAutoDecision @{ budget = $Cfg.Budget; margin = $Cfg.Margin; peak = $peak; cache_req = $cacheReq; ceiling = $Cfg.Ceiling; min_grow = $Cfg.MinGrow; k = $k; gain = 0.9 }
+    $dec = Get-CieAutoDecision @{ budget = $Cfg.Budget; margin = $Cfg.Margin; peak = $peak; cache_req = $cacheReq; ceiling = $ceil; min_grow = $Cfg.MinGrow; k = $k; gain = 0.9 }
     $over = ($peak + $Cfg.Margin) -gt $Cfg.Budget
     $rec = [ordered]@{ iter = $it; cache_requested_mib = $cacheReq; cache_allocated_mib = $alloc; sampled_peak_mib = [math]::Round($peak, 0); fixed_cost_mib = [math]::Round($fixed, 0); decode_tps = $wu.decode_tps; decision = $dec.action; target_mib = $dec.target; reason = $dec.reason }
     $iters += , $rec
@@ -426,7 +427,15 @@ function Invoke-CieAutoSize {
     }
     $r = Set-CieCache $Ctx ([int]$dec.target)
     if (-not $r.ok) {
-      $res.message = 'resize to {0} MiB failed: {1}' -f $dec.target, $r.error
+      if ($dec.action -eq 'grow' -and $null -ne $r.after -and $r.after.usable) {
+        # the engine refused or failed a grow (for example an allocation failure) and kept the previous cache: treat the failed size as too big
+        $cacheReq = [int][math]::Floor($r.after.requested_bytes / 1MB)
+        $ceil = [int][math]::Max($cacheReq, [math]::Floor(($cacheReq + $dec.target) / 2) - 1)
+        & $say ('[auto] grow to {0:N0} MiB failed ({1}); the context stays at {2:N0} MiB; lowering the working ceiling to {3:N0} MiB' -f $dec.target, $r.error, $cacheReq, $ceil)
+        $iters[-1]['resize_failed'] = $r.error
+        continue
+      }
+      $res.message = ('resize to {0} MiB failed: {1}' -f $dec.target, $r.error)
       return $res
     }
     $prevPeak = $peak; $prevReq = $cacheReq
@@ -580,7 +589,7 @@ function Invoke-CieSession {
     }
   } catch {
     & $say ('[error] ' + $_.Exception.Message)
-    $stopAtEnd = $true
+    if ($_.Exception -isnot [System.Management.Automation.PipelineStoppedException]) { $stopAtEnd = $true }   # Ctrl+C follows -OnExit
     $code = 3
   } finally {
     if ($stopAtEnd) { & $Ctx.StopServer }
@@ -915,7 +924,7 @@ function Invoke-CieRun {
     Write-Host ('server healthy (pids {0})' -f ($ctx.Pids -join ','))
     $stopFile = $P.StopFile; if (-not $stopFile) { $stopFile = Join-Path $logDir 'stop' }
     Write-Host ('stop file: {0}' -f $stopFile)
-    if ($P.Detach) { $tf = Join-Path $logDir 'token.txt'; Set-Content -LiteralPath $tf -Value $token -Encoding ASCII; $ctx.TokenFile = $tf }
+    if ($P.Detach -or $P.OnExit -eq 'leave') { $tf = Join-Path $logDir 'token.txt'; Set-Content -LiteralPath $tf -Value $token -Encoding ASCII; $ctx.TokenFile = $tf }
     $cfg = Get-CieSessionConfig $P $plan $stopFile
     $code = Invoke-CieSession $ctx $cfg
     return $code
@@ -931,7 +940,7 @@ function Invoke-CieRun {
 
 function Get-CieSessionConfig {
   param([hashtable]$P, [hashtable]$Plan, [string]$StopFile)
-  $slot = $Plan.Context
+  $slot = [int][math]::Floor($Plan.Context / [math]::Max(1, $Plan.Parallel))
   $auto = @{ Budget = $Plan.Budget; Margin = $Plan.Margin; Ceiling = $Plan.Ceiling; MinGrow = $P.MinGrowMiB; MaxIter = $P.MaxIterations; Ubatch = $Plan.Ubatch; NPredict = $P.WarmupDecode; Parallel = $Plan.Parallel; SlotContext = $slot }
   $el = @{ Low = $P.LowWaterMiB; High = $P.HighWaterMiB; Dwell = $P.DwellSec; MinInterval = $P.MinIntervalSec; ShrinkInterval = $P.ShrinkIntervalSec; MaxStep = $P.MaxStepMiB; ShrinkPad = $P.ShrinkPadMiB; MinGrow = $P.ElasticMinGrowMiB; Ceiling = $Plan.Ceiling; Budget = $Plan.Budget; Margin = $Plan.Margin; Poll = $P.PollSec; StopFile = $StopFile; MaxRun = $P.MaxRunSec }
   return @{ Auto = [bool]$P.Auto; Elastic = [bool]$P.Elastic; Detach = [bool]$P.Detach; OnExit = $P.OnExit; AutoCfg = $auto; ElasticCfg = $el }

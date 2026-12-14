@@ -100,6 +100,17 @@ try {
   Assert-That ($last.body -match '"mib":0') 'the cache was resized to 0 and measured before giving up'
 } finally { Remove-TestRig $rig }
 
+Write-Host '[5b] a grow that the engine fails keeps the old cache and lowers the working ceiling'
+$rig = New-TestRig @{ FixedMib = 5000; TransientMib = 500; CeilingMib = 9472; InitialMib = 1024 }
+try {
+  $rig.S.fail_next_resize = $true
+  $r = Invoke-CieAutoSize $rig.Ctx (New-AutoCfg 10240)
+  Assert-That $r.ok 'auto-size still ends ok'
+  Assert-That (@($r.iterations | Where-Object { $_.Contains('resize_failed') }).Count -eq 1) 'the failed grow is recorded'
+  Assert-That (($r.peak_mib + 768) -le 10240) ('final sampled peak ' + $r.peak_mib + ' + margin is within the budget')
+  Assert-That ($r.cache_mib -gt 1024) 'it still grew after the failure, to a smaller size'
+} finally { Remove-TestRig $rig }
+
 Write-Host '[6] endpoint refusals and failure reporting'
 $rig = New-TestRig @{ CeilingMib = 2000; InitialMib = 1024 }
 try {
