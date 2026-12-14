@@ -1153,7 +1153,7 @@ function Invoke-CieDeviceProbe {
   try {
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $Exe
-    $psi.Arguments = '--list-devices'
+    $psi.Arguments = '--standalone --list-devices'   # --standalone: the probe reads no llama.cpp config file either
     $psi.WorkingDirectory = Split-Path -Parent $Exe
     $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
     $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
