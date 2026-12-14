@@ -3109,6 +3109,10 @@ void llama_context::moe_cache_load_seed() {
     if (path == nullptr || *path == '\0' || !moe_cache) {
         return;
     }
+    if (!llama_moe_seed_path_ok(path)) {
+        LLAMA_LOG_WARN("%s: LLAMA_MOE_CACHE_SEED_FILE must be a plain ASCII path, the cache starts empty\n", __func__);
+        return;
+    }
     try {
         std::ifstream f(path, std::ios::binary | std::ios::ate);
         if (!f) {
@@ -3146,6 +3150,10 @@ void llama_context::moe_cache_load_seed() {
 int64_t llama_context::moe_cache_save_seed(const char * path) {
     try {
         if (path == nullptr || *path == '\0' || !moe_cache || moe_cache_unusable) {
+            return -1;
+        }
+        if (!llama_moe_seed_path_ok(path)) {
+            LLAMA_LOG_WARN("%s: the seed file path must be plain ASCII\n", __func__);
             return -1;
         }
         synchronize();

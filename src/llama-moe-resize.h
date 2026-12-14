@@ -150,7 +150,14 @@ struct llama_moe_seed_stats {
 };
 llama_moe_seed_stats llama_moe_seed_synthesize(const std::vector<uint32_t> & experts, uint32_t n_expert, int64_t clock);
 
-// writes bytes to path: a new file with a unique name in the same directory is created exclusively (never an existing file or a link), written, flushed and closed with every step checked,
+// a seed file path must be plain ASCII (every byte 1..127): the loader opens the path in the code page of the process and the writer in UTF-8, which are different files for a name with
+// other characters on Windows, so such a path is refused for both loading and saving
+bool llama_moe_seed_path_ok(const std::string & path);
+
+// the name of the temporary file for a destination: its directory + ".moe-seed-<pid>-<random>.tmp", different at every call
+std::string llama_moe_seed_temp_name(const std::string & path);
+
+// writes bytes to path (see llama_moe_seed_path_ok): a new file with a short unique name (.moe-seed-<pid>-<random>.tmp, not derived from the name of the destination) in the same directory is created exclusively (never an existing file or a link), written, flushed and closed with every step checked,
 // then moved over path (MoveFileEx with replace on Windows, rename elsewhere); on any failure the new file is removed and error says why
 // a reader that opens path during the replace on Windows can find no file and start cold, which is the safe fallback
 bool llama_moe_seed_write_file(const std::string & path, const std::vector<uint8_t> & bytes, std::string & error);

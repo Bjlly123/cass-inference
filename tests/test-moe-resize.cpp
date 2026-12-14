@@ -675,6 +675,30 @@ static void test_seed_write_file() {
     // a directory that does not exist: refused, nothing created
     CHECK(!llama_moe_seed_write_file((dir / "nope" / "seed.bin").string(), a, err) && !err.empty() && list().size() == 1);
     CHECK(!llama_moe_seed_write_file("", a, err));
+    // only plain ASCII paths: a name with other bytes (UTF-8 or a code page) is refused, and nothing is created
+    CHECK(llama_moe_seed_path_ok("seed.bin") && llama_moe_seed_path_ok("C:/dir with space/seed-1.bin"));
+    CHECK(!llama_moe_seed_path_ok("") && !llama_moe_seed_path_ok("caf\xc3\xa9.bin") && !llama_moe_seed_path_ok("seed\xe9.bin") && !llama_moe_seed_path_ok(std::string("a\0b", 3)));
+    CHECK(!llama_moe_seed_write_file((dir / "caf\xc3\xa9.bin").string(), a, err) && err.find("ASCII") != std::string::npos && list().size() == 1);
+    // the temporary name: in the directory of the destination, short, fixed pattern, not derived from the destination's name, different every time
+    {
+        const std::string base = std::string(200, 'y') + ".bin";
+        const std::string t1 = llama_moe_seed_temp_name("some/dir/" + base);
+        const std::string t2 = llama_moe_seed_temp_name("some/dir/" + base);
+        CHECK(t1.rfind("some/dir/.moe-seed-", 0) == 0 && t1.size() <= std::string("some/dir/").size() + 64);
+        CHECK(t1.find(base) == std::string::npos && t1.size() > 4 && t1.compare(t1.size() - 4, 4, ".tmp") == 0);
+        CHECK(t1 != t2);
+        CHECK(llama_moe_seed_temp_name("seed.bin").rfind(".moe-seed-", 0) == 0);
+        CHECK(llama_moe_seed_temp_name("C:\\dir\\seed.bin").rfind("C:\\dir\\.moe-seed-", 0) == 0);
+    }
+    // a destination with a very long name (the temporary name does not derive from it)
+    {
+        const std::string longname = std::string(150, 'x') + ".bin";
+        CHECK(llama_moe_seed_write_file((dir / longname).string(), a, err) && read(dir / longname) == a);
+        for (const auto & n : list()) {
+            CHECK(n.size() <= 154 && n.find(".tmp") == std::string::npos); // no temporary file is left
+        }
+        fs::remove(dir / longname, ec);
+    }
     // a destination that cannot be replaced (a directory): refused, the temporary file is removed, the destination is untouched
     fs::create_directories(dir / "adir", ec);
     CHECK(!llama_moe_seed_write_file((dir / "adir").string(), a, err) && fs::is_directory(dir / "adir"));

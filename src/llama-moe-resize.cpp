@@ -444,16 +444,16 @@ std::string seed_unique_suffix() {
     const unsigned long pid = (unsigned long) getpid();
 #endif
     char buf[64];
-    snprintf(buf, sizeof(buf), "%lu.%016llx", pid, (unsigned long long) x);
+    snprintf(buf, sizeof(buf), "%lu-%016llx", pid, (unsigned long long) x);
     return buf;
 }
 
+// in the same directory as the destination (a rename across volumes is a copy), with a short name of its own: the name of the destination can be as long as the
+// system allows and a prefix and suffix would make the temporary one too long
 std::string seed_temp_name(const std::string & path) {
-    // in the same directory (a rename across volumes is a copy)
     const size_t slash = path.find_last_of("/\\");
-    const std::string dir  = slash == std::string::npos ? "" : path.substr(0, slash + 1);
-    const std::string base = slash == std::string::npos ? path : path.substr(slash + 1);
-    return dir + "." + base + "." + seed_unique_suffix() + ".tmp";
+    const std::string dir = slash == std::string::npos ? "" : path.substr(0, slash + 1);
+    return dir + ".moe-seed-" + seed_unique_suffix() + ".tmp";
 }
 
 #if defined(_WIN32)
@@ -473,10 +473,26 @@ std::wstring seed_widen(const std::string & s) {
 
 } // namespace
 
+std::string llama_moe_seed_temp_name(const std::string & path) {
+    return seed_temp_name(path);
+}
+
+bool llama_moe_seed_path_ok(const std::string & path) {
+    if (path.empty()) {
+        return false;
+    }
+    for (unsigned char c : path) {
+        if (c == 0 || c >= 0x80) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool llama_moe_seed_write_file(const std::string & path, const std::vector<uint8_t> & bytes, std::string & error) {
     try {
-        if (path.empty()) {
-            llama_moe_resize_set_error(error, "seed file: empty path", false);
+        if (!llama_moe_seed_path_ok(path)) {
+            llama_moe_resize_set_error(error, "seed file: the path must be plain ASCII and not empty", false);
             return false;
         }
 #if defined(_WIN32)
@@ -524,7 +540,7 @@ bool llama_moe_seed_write_file(const std::string & path, const std::vector<uint8
         std::string tmp;
         for (int attempt = 0; attempt < 8 && fd < 0; ++attempt) {
             tmp = seed_temp_name(path);
-            fd  = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+            fd  = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0666); // the umask applies, as for fopen
             if (fd < 0 && errno != EEXIST) {
                 break;
             }
