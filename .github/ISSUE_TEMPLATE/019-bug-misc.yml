@@ -55,6 +55,25 @@ body:
     validations:
       required: false
   - type: textarea
+    id: environment
+    attributes:
+      label: GPU runtime environment (Windows HIP builds)
+      description: >
+        HIP results depend on the exact AMD runtime, SDK and driver, and the HIP SDK on the build machine is not always the
+        runtime that is loaded. Please give all of these; docs/cie/ENVIRONMENT.md shows how to collect them with PowerShell.
+        Leave out user names and private paths.
+      placeholder: |
+        Windows build (winver, or Get-CimInstance Win32_OperatingSystem): 10.0.19045.6466
+        GPU and gfx target: Radeon RX 6800 XT, gfx1030
+        AMD driver version (Device Manager, or Win32_VideoController DriverVersion): 32.0.21045.29003
+        AMD Software (Adrenalin) version: 26.11.2
+        HIP SDK used to build (hipcc --version, first line): HIP version 6.4.50101-9a6572ae7
+        HIP SDK clang (clang --version, first line): clang version 20.0.0git
+        amdhip64_6.dll actually loaded by the process (path, file version, SHA-256): C:\Windows\System32\amdhip64_6.dll, 10.0.3652.0, 8a8890f3...
+        OpenMP runtime loaded (libomp.dll bundled / libomp140 / none):
+    validations:
+      required: false
+  - type: textarea
     id: command
     attributes:
       label: Command line

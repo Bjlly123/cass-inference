@@ -2,7 +2,12 @@
 
 CIE versions are listed below. Each is a pinned upstream llama.cpp commit plus the patches in [CIE-PATCHES.md](CIE-PATCHES.md). Upstream's own changes are in its git history.
 
-## Unreleased
+## v0.2.0-alpha.1 (release candidate, not yet released)
+
+- Base: upstream llama.cpp `a48159cd9903ccaaa585f393ec086a0a921d89b5` (unchanged from v0.1.0-alpha.1).
+- Added (opt-in tooling): `tools/cie/cie.ps1` starts no `llama-server` on a PC with more than one GPU unless exactly one device is named (`-Device`), in every mode; `-AllDevices` is the explicit opt-in for a plain run. The launched server sees only the chosen GPU (`HIP_VISIBLE_DEVICES` in its environment). Device discovery must be complete, or the launch is refused.
+- Changed (packaging): the Windows binary package uses the LLVM project's OpenMP runtime (`libomp.dll` from the official LLVM 22.1.8 release, the file upstream llama.cpp ships), bundled with its license; `scripts/build-hip-windows.ps1 -LlvmOpenMP`. The OpenMP-off build stays a documented fallback. See `docs/cie/OPENMP.md`.
+- Added (docs): `docs/cie/ENVIRONMENT.md`, the exact HIP SDK, compiler, runtime, driver and Windows versions that were tested, why the HIP runtime that runs comes from the driver, and a warning for RDNA2 users not to install HIP SDK 7.x. The bug report templates ask for these values.
 
 - Added (experimental, OFF by default): a MoE cache resize can keep the most valuable resident experts. With `LLAMA_MOE_RESIZE_KEEP=1` the rebuilt cache is filled from the host copy of the model before the first decode instead of starting empty; `LLAMA_MOE_RESIZE_VERIFY=1` is a debug byte check. Measured once (7168 <-> 3072 MiB, direct I/O, cache share 0): output identical to a fresh server, +0.5 to +1.5 % on a replayed prompt after a shrink, +3 to +5 % on a new prompt after a grow, resize about 1 s longer; the 10 % goal for the first request was not reached, so it is not the default. See `docs/cie/moe-cache-resize.md`.
 - Added (experimental, opt-in): MoE cache seed file. `LLAMA_MOE_CACHE_SEED_FILE` fills the cache of a new context with the experts of an earlier run; `llama_moe_cache_save_seed()` and `POST /moe-cache {"save_seed": true}` write it. See `docs/cie/moe-cache-seed.md`.

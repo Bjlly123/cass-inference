@@ -4,7 +4,7 @@
 
 CIE is a small, openly licensed distribution of [llama.cpp](https://github.com/ggml-org/llama.cpp). It applies a few reviewable patches to a pinned upstream commit and is aimed at running large mixture-of-experts (MoE) models on consumer AMD GPUs. It is **not** a new engine written from scratch: almost everything in this repository is upstream llama.cpp and ggml, by the ggml authors and llama.cpp contributors.
 
-> **Status: `v0.1.0-alpha.1`, experimental.** The features below are opt-in and off by default. Only one platform has been hardware-tested (see [Tested hardware](#tested-hardware)). Do not expose the management endpoint to untrusted networks or users. Live resizing is recommended on a standalone `llama-server` instance, not on a router-managed child (see [Known limitations](#known-limitations)).
+> **Status: `v0.2.0-alpha.1` (release candidate), experimental.** The features below are opt-in and off by default. Only one platform has been hardware-tested (see [Tested hardware](#tested-hardware)). Do not expose the management endpoint to untrusted networks or users. Live resizing is recommended on a standalone `llama-server` instance, not on a router-managed child (see [Known limitations](#known-limitations)).
 
 CIE is not affiliated with or endorsed by ggml-org, the llama.cpp project or AMD.
 
@@ -13,9 +13,13 @@ CIE is not affiliated with or endorsed by ggml-org, the llama.cpp project or AMD
 | Feature | What it does | Default | Status |
 |---|---|---|---|
 | **Elastic MoE expert cache** (`llama_moe_cache_resize`, `GET/POST /moe-cache`) | Resizes upstream's GPU expert cache (`--moe-cache-mib`) to a requested size in whole MiB, including intermediate sizes and 0, on a live server process. The model and every slot's KV cache stay loaded. Requests that are generating continue across the change: the resize runs between two decode steps, and generation is paused while the cache is rebuilt. | off (`--endpoint-moe-cache`) | experimental; hardware-tested on one AMD HIP platform |
+| **Launcher with automatic cache sizing** (`tools/cie/cie.ps1 run -Auto`, Windows) | Starts `llama-server` on one named GPU, measures the server's own GPU memory during a warm-up and grows the expert cache in place until the sampled peak is within a VRAM budget minus a safety margin; reports INFEASIBLE when the budget is below the model's fixed cost. The budget is a **sampled target, not an enforced limit** ([docs/cie/auto-config.md](docs/cie/auto-config.md)). | off (opt-in tool) | experimental; hardware-tested on one AMD HIP platform |
+| **Elastic controller** (`cie.ps1 run -Elastic`) | Keeps watching the GPU while the server runs: shrinks the cache when other programs take GPU memory and grows it back when they release it, without restarting the server. | off (opt-in tool) | experimental; hardware-tested on one AMD HIP platform |
+| **Host-memory options** (`cie.ps1 -HostWsCapGiB`, `-CacheRamMiB`) | A Windows working-set cap on the server process and the size of the server's prompt cache in host RAM. The working-set cap bounds **resident pages of that one process**; it is not a commit limit and **not a ceiling on total system memory**. | off | experimental |
+| **Warm start across a resize** (`LLAMA_MOE_RESIZE_KEEP=1`) and **seed file** (`LLAMA_MOE_CACHE_SEED_FILE`) | Refill the expert cache from the experts of the old cache or of an earlier run instead of starting empty. Output is unchanged; the measured speed-ups were small and below the qualification bar. | **off** | experimental, not qualified |
 | **HIP graph re-instantiation** (`GGML_CUDA_GRAPH_REINSTANTIATE`, enabled by being set) | Replaces the GPU graph *update* call with destroy + instantiate. This is an availability mitigation for an access violation we observed in the HIP runtime on ROCm 6.4 / Windows during a chunked-prefill sequence. Development debugging pointed at `hipGraphExecUpdate`; those records are not part of this release. | off | experimental mitigation, not a root-cause fix |
 
-Everything else (the MoE expert cache itself, direct-I/O expert streaming, CPU expert execution `--moe-cache-cpu-share`, native multi-token prediction, quantization, the backends) comes from upstream llama.cpp. See [CIE-PATCHES.md](CIE-PATCHES.md) for the patch list against upstream.
+Everything else (the MoE expert cache itself, direct-I/O expert streaming, CPU expert execution `--moe-cache-cpu-share`, native multi-token prediction, quantization, the backends) comes from upstream llama.cpp. `--moe-cache-cpu-share` above 0 is **numerically unqualified** in CIE's tests: do not rely on it for output quality. See [CIE-PATCHES.md](CIE-PATCHES.md) for the patch list against upstream.
 
 ### Why an elastic expert cache?
 
@@ -27,7 +31,7 @@ Related upstream work: the expert cache itself (PR [#29887](https://github.com/g
 
 | Platform | Backend | Build | Elastic cache | HIP graph mitigation |
 |---|---|---|---|---|
-| Windows 10 x86-64, AMD Radeon RX 6800 XT (RDNA2, gfx1030), Ryzen 9 5900XT, 64 GB | HIP (AMD HIP SDK / ROCm 6.4) | locally compiled | hardware-tested (see [Verification](#verification)) | hardware-tested on one reproduction |
+| Windows 10 x86-64, AMD Radeon RX 6800 XT (RDNA2, gfx1030), Ryzen 9 5900XT, 64 GB | HIP (AMD HIP SDK 6.4: HIP 6.4.50101, clang 20.0; driver 32.0.21045.29003; exact versions in [docs/cie/ENVIRONMENT.md](docs/cie/ENVIRONMENT.md)) | locally compiled | hardware-tested (see [Verification](#verification)) | hardware-tested on one reproduction |
 | Windows 10, CPU only (MSVC) | CPU | locally compiled | only the two test programs listed under Verification were run; no live resize | not applicable |
 | Linux, Vulkan, CUDA, Metal, other GPUs | upstream backends | not built or tested by CIE | not tested | not tested |
 
@@ -35,7 +39,9 @@ Backends other than the two above were not tested. CIE changes shared library an
 
 ## Build
 
-Requirements on Windows (HIP): Visual Studio 2022 Build Tools (C++), CMake 3.21+, Ninja, and the [AMD HIP SDK for Windows](https://www.amd.com/en/developer/resources/rocm-hub/hip-sdk.html). Version 6.4 is the tested one.
+Requirements on Windows (HIP): Visual Studio 2022 Build Tools (C++), CMake 3.21+, Ninja, and the [AMD HIP SDK for Windows](https://www.amd.com/en/developer/resources/rocm-hub/hip-sdk.html), **6.4 series**. The tested installation reports HIP 6.4.50101 (clang 20.0.0git); see [docs/cie/ENVIRONMENT.md](docs/cie/ENVIRONMENT.md) for the exact compiler, runtime and driver versions.
+
+> **RDNA2 (gfx1030, for example RX 6800 / 6800 XT / 6900 XT): do not install the latest HIP SDK blindly.** AMD lists gfx1030 as supported by HIP SDK 6.4.2 and as unsupported by HIP SDK 7.2. Install the "Windows 10 & 11 | 6.4.2" row of [AMD's HIP SDK page](https://www.amd.com/en/developer/resources/rocm-hub/hip-sdk.html). Also note that the HIP runtime a program actually loads (`amdhip64_6.dll`) comes from the graphics driver in `System32`, not from the SDK folder; [ENVIRONMENT.md](docs/cie/ENVIRONMENT.md) shows how to check it.
 
 ```powershell
 git clone https://github.com/bjlly123/cass-inference
@@ -45,6 +51,8 @@ cd cass-inference
 ```
 
 Instead of cloning, you can download `cass-inference-v0.1.0-alpha.1-src.tar.gz` from the [Releases page](https://github.com/bjlly123/cass-inference/releases), check it against `SHA256SUMS.txt`, extract it with `tar -xzf cass-inference-v0.1.0-alpha.1-src.tar.gz` and run the build script from the extracted `cass-inference-v0.1.0-alpha.1` folder.
+
+OpenMP: the default build links Microsoft's OpenMP runtime (`libomp140.x86_64.dll`), which may not be redistributed. For a build you can share, use `-LlvmOpenMP <dir>` (the LLVM project's own `libomp.dll`, the same pinned file upstream llama.cpp ships; the script checks its hash and copies it with its license next to the programs) or `-NoOpenMP`. See [docs/cie/OPENMP.md](docs/cie/OPENMP.md).
 
 If PowerShell's execution policy blocks the script, run it as `powershell -ExecutionPolicy Bypass -File .\scripts\build-hip-windows.ps1 -GpuTargets gfx1030`; that changes the policy for that one process only. The script changes only its own process environment. By default the CPU code is portable (`GGML_NATIVE=OFF`); `-Native` tunes it for the build machine. The script sets `LLAMA_OPENSSL=OFF`, so a build made with it has no TLS (see [SECURITY.md](SECURITY.md)). It builds `llama-server`, `llama-cli`, `llama-bench` and `test-moe-resize`, and writes `TOOLCHAIN.txt` and `CONFIGURE-COMMAND.txt` into the build directory (the second file joins arguments without quoting, so it is a record, not a command to paste when paths contain spaces).
 
@@ -174,6 +182,7 @@ With the endpoint off and the variable unset, CIE's additions do not change infe
 | `'vswhere.exe' is not recognized` during the build | Printed by Visual Studio's environment script. The build continues; check that it ends with `BUILD_OK`. |
 | A missing-DLL dialog (for example `hipblas.dll`), or the program exits at once with no output | Add the HIP SDK `bin` folder to `PATH`, see [Run](#run). |
 | Which GPU is used? | `.\build-hip\bin\llama-server.exe --list-devices`, then select one with `-dev` (for example `-dev ROCm0`). |
+| `cie.ps1 run` exits with code 2 and lists several GPUs | Expected on a PC with more than one GPU: the launcher starts nothing until one device is named. Pass `-Device ROCm1` (or `-AllDevices` for a plain run that should split over all of them). |
 | `/moe-cache` answers 501 | The server was started without `--endpoint-moe-cache`, or it is a router. |
 | POST answers 403 | No token was set when the server started, the header is missing or different, or the size is above the ceiling. The error message says which. |
 | POST answers 500 | The server was started without `--moe-cache-mib`, `LLAMA_MOE_CACHE_TRACE` is set, or the allocation failed. Read `after` in the response. |
@@ -241,7 +250,12 @@ Notes:
 - **Host memory pressure:** releasing the old cache reads its state back from the device into host memory (upstream behaviour). If the host is out of memory at that moment, the process can terminate.
 - **Speculative decoding:** only the main model's expert cache is resized. A draft or MTP context keeps its own allocation.
 - **The HIP graph mitigation** is an availability mitigation: it avoids the graph update call on one reproduced crash path. It does not prove HIP graphs reliable in general. If you see crashes in graph code, `GGML_CUDA_DISABLE_GRAPHS=1` is the conservative fallback.
-- Not included: automatic cache sizing, predictive prefetch, expert-residency policies and other research features. They were not qualified, so they are not in this release.
+- **Automatic sizing is sampled, not enforced.** `cie.ps1 -Auto` compares a sampled per-process GPU-memory counter with the budget, with a safety margin. Nothing stops the process from using more later (longer contexts, more slots, the driver).
+- **The working-set cap is not a system memory ceiling.** `-HostWsCapGiB` limits the resident pages of the server process only; it does not limit commit, other processes or the file cache.
+- **`--moe-cache-cpu-share` above 0 is numerically unqualified** (upstream feature, off by default). An earlier quality check of CPU-computed expert misses failed and has not been repeated with a passing result.
+- **Warm start across a resize and the seed file stay experimental and off by default**: correct in the tests, but their measured gains did not reach the bar set for them.
+- **HIP SDK and driver versions:** only the versions in [docs/cie/ENVIRONMENT.md](docs/cie/ENVIRONMENT.md) were tested. HIP SDK 7.x does not support RDNA2.
+- Not included: predictive prefetch, expert-residency policies and other research features. They were not qualified, so they are not in this release.
 
 ## Security
 
