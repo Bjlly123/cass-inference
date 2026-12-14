@@ -1155,6 +1155,7 @@ extern "C" {
     // Returns 1 = resized, 0 = nothing to do (same size), -1 = failed; no exception is thrown
     // On failure the previous size is restored if possible, otherwise the context runs without a cache
     // If not even that works, the context cannot decode or encode (they return an error) until a later resize succeeds, see "usable" in the info
+    // Must not run at the same time as llama_decode, llama_moe_cache_save_seed or another resize on the same context: the caller serializes them (the server does it through its task queue)
     LLAMA_API int32_t llama_moe_cache_resize(struct llama_context * ctx, size_t size);
 
     // [EXPERIMENTAL] JSON with the state of the MoE cache (usable, bytes allocated, requested, compute buffers, resize counters)
@@ -1164,7 +1165,8 @@ extern "C" {
 
     // [EXPERIMENTAL] writes the resident experts of the MoE cache, per layer best first, to a seed file (no expert bytes and no statistics, a few tens of KiB)
     // A context created with the environment variable LLAMA_MOE_CACHE_SEED_FILE set to such a file (made for the same model) fills its cache from it before the first decode
-    // Call between decodes. The file is created exclusively under a unique name in the same directory, checked at every step, and moved over path. Returns the bytes written, or -1 (no cache, or the write failed); no exception is thrown
+    // Call between decodes, and never at the same time as llama_moe_cache_resize or llama_decode on the same context (the caller serializes them; the server does it through its task queue)
+    // The file is created exclusively under a unique name in the same directory, checked at every step, and moved over path. Returns the bytes written, or -1 (no cache, or the write failed); no exception is thrown
     LLAMA_API int64_t llama_moe_cache_save_seed(struct llama_context * ctx, const char * path);
 
     // Token logits obtained from the last call to llama_decode()

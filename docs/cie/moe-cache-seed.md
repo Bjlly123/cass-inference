@@ -36,6 +36,14 @@ When a cache is smaller than the file, the experts with the lowest ranks across 
 
 The seed path must be plain ASCII (ASCII paths only): a name with other bytes is refused, for loading as well as saving (with a warning, or an error from the save), because Windows opens a narrow name in the process code page and the writer in UTF-8, which would be different files. The file is written to a new file with a short, fixed-pattern name in the same directory (`.moe-seed-<process id>-<random>.tmp`, not derived from the destination's name, so a long destination name cannot make it too long), created exclusively (it never opens an existing file or a link), written, flushed and closed with every step checked, and then moved over the destination (`MoveFileEx` with replace on Windows, `rename` elsewhere). On POSIX the file is created with mode 0666 and the process umask applies, as for any ordinary file. On any failure the new file is removed and the save reports an error. On Windows the replace is not guaranteed atomic, so a process that opens the destination during the replace can find no file and start with an empty cache, which is the safe fallback. The endpoint body is parsed as ordinary JSON, so a body that repeats a key is read with the last value.
 
+## Calling it from a program
+
+`llama_moe_cache_save_seed` and `llama_moe_cache_resize` must not run at the same time as each other or as `llama_decode` on the same context: the caller serializes them. A save that overlaps a resize can use a cache that the resize is releasing. The server does this through its task queue, so `POST /moe-cache` is safe.
+
+## Where the file goes
+
+Point `LLAMA_MOE_CACHE_SEED_FILE` at a directory that only the server's account writes to and owns. On Windows, if the account may create files in the directory but not delete them, a save whose final replace fails cannot remove its temporary file and leaves a `.moe-seed-*.tmp` file behind; each failed save can leave another.
+
 ## Limits
 
 - Not measured yet: the effect on the first request and the longer start are to be measured on the target machine.
