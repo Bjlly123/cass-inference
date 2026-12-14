@@ -48,7 +48,7 @@ llama_moe_resize_result llama_moe_resize_run(const llama_moe_resize_ops & ops, s
 // the new cache is filled with them from the host copy of the model before the first decode
 // the selection and the slot assignment are free of any device so that they can be tested without one
 
-// LLAMA_MOE_RESIZE_KEEP: on unless it is "0" (unset or empty = on)
+// LLAMA_MOE_RESIZE_KEEP: off (the cache restarts empty) unless it is set to a nonzero number
 bool llama_moe_resize_keep_enabled(const char * env);
 
 // the value of an expert: its combined recency and frequency count (crf) decayed by the tokens since its last use, with the half-life of the cache

@@ -2973,7 +2973,7 @@ void llama_context::output_reorder() {
 // rebuild the MoE cache at a new size on the live context
 // the cache is released and built again with the KV cache and the model kept, between two decodes
 // the order is: graph results, scheduler, then the cache, so that nothing refers to a tensor of the released cache
-// the old and the new device buffers never exist together; the new cache starts with the most valuable experts of the old one, taken from the host copy of the model (LLAMA_MOE_RESIZE_KEEP=0: empty)
+// the old and the new device buffers never exist together; the new cache starts empty, or with the most valuable experts of the old one, taken from the host copy of the model, if LLAMA_MOE_RESIZE_KEEP=1 (experimental, off by default)
 // not thread-safe with decode: the caller runs it between two decodes
 // no exception leaves this function: if the state after an exception is unknown the context is marked unusable
 int32_t llama_context::moe_cache_resize(size_t size) {
@@ -3013,7 +3013,7 @@ int32_t llama_context::moe_cache_resize(size_t size) {
         const size_t old_req = cparams.moe_cache_size;
         const int64_t t0 = ggml_time_us();
 
-        // the experts the new cache starts with: LLAMA_MOE_RESIZE_KEEP=0 gives an empty cache, LLAMA_MOE_RESIZE_VERIFY=1 compares the bytes of the kept experts
+        // the experts the new cache starts with: LLAMA_MOE_RESIZE_KEEP=1 (off by default) fills it from the old one, LLAMA_MOE_RESIZE_VERIFY=1 compares the bytes of the kept experts
         // taken before the release (which can run up to three times) from the cache that is still installed, a failure here only means a cold cache
         const bool keep   = llama_moe_resize_keep_enabled(std::getenv("LLAMA_MOE_RESIZE_KEEP"));
         const char * ver  = std::getenv("LLAMA_MOE_RESIZE_VERIFY");

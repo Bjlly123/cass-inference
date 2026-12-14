@@ -252,11 +252,13 @@ static llama_moe_keep_candidate cand(int32_t group, int32_t layer, int32_t exper
 }
 
 static void test_keep_switch_and_score() {
-    CHECK(llama_moe_resize_keep_enabled(nullptr));
-    CHECK(llama_moe_resize_keep_enabled(""));
+    // off unless asked for
+    CHECK(!llama_moe_resize_keep_enabled(nullptr));
+    CHECK(!llama_moe_resize_keep_enabled(""));
+    CHECK(!llama_moe_resize_keep_enabled("0"));
+    CHECK(!llama_moe_resize_keep_enabled("no"));
     CHECK(llama_moe_resize_keep_enabled("1"));
     CHECK(llama_moe_resize_keep_enabled("2"));
-    CHECK(!llama_moe_resize_keep_enabled("0"));
 
     CHECK(llama_moe_resize_score(4.0f, 0, 128.0f) == 4.0f);
     CHECK(llama_moe_resize_score(4.0f, -5, 128.0f) == 4.0f);              // a clock that went back does not boost

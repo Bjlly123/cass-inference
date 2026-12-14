@@ -105,7 +105,7 @@ llama_moe_resize_result llama_moe_resize_run(const llama_moe_resize_ops & ops, s
 }
 
 bool llama_moe_resize_keep_enabled(const char * env) {
-    return env == nullptr || *env == '\0' || std::atoi(env) != 0;
+    return env != nullptr && *env != '\0' && std::atoi(env) != 0;
 }
 
 float llama_moe_resize_score(float crf, int64_t age, float half_life) {
