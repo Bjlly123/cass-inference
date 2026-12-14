@@ -11,6 +11,10 @@
 # Device rule: a llama-server that is started on a machine with more than one visible GPU must be given exactly one device (-Device or
 # -dev in -ServerArgs), otherwise it splits the model over all of them and uses GPUs nobody reserved. cie.ps1 refuses (exit 2, nothing
 # started) in every mode. -Device with several names, or no device at all on purpose, needs -AllDevices (not with -Auto/-Elastic).
+# The device name is validated (against what "llama-server --list-devices" reports) and cie.ps1 passes exactly one "-dev <name>" to the
+# server itself: a device selector in -ServerArgs is moved out of there (two selectors, or one that differs from -Device, are refused).
+# Without a named device the launch needs an authoritative device count: the probe exited 0 and listed at most one GPU, or (dry run, or
+# the probe failed) Windows lists exactly one GPU adapter. A probe that fails, hangs or prints nothing parseable never lets a launch through.
 #
 # Raw llama-server arguments go in -ServerArgs "..." (one string). PowerShell 5.1 does not support a "--" separator for scripts.
 [CmdletBinding()]
@@ -99,6 +103,22 @@ function Get-CieArgValue {
     if ($Names -contains $Tokens[$i] -and ($i + 1) -lt $Tokens.Count) { return $Tokens[$i + 1] }
   }
   return $null
+}
+
+function Get-CieDeviceSelectors {
+  # Pulls every device selector out of the raw server arguments: "-dev X", "--device X", "-dev=X", "--device=X". Returns the remaining tokens
+  # and the selector values (an empty string for a selector without a value). cie.ps1 passes the one validated selector itself.
+  param([string[]]$Tokens)
+  $rest = New-Object System.Collections.Generic.List[string]
+  $vals = New-Object System.Collections.Generic.List[string]
+  for ($i = 0; $i -lt $Tokens.Count; $i++) {
+    $t = $Tokens[$i]
+    if ($t -eq '-dev' -or $t -eq '--device') {
+      if (($i + 1) -lt $Tokens.Count) { $vals.Add($Tokens[$i + 1]); $i++ } else { $vals.Add('') }
+    } elseif ($t -match '^(?:-dev|--device)=(.*)$') { $vals.Add($Matches[1]) }
+    else { $rest.Add($t) }
+  }
+  return @{ Rest = $rest.ToArray(); Values = $vals.ToArray() }
 }
 
 function Test-CieArgPresent {
@@ -399,6 +419,24 @@ function Get-CieAutoDecision {
   return @{ action = 'grow'; target = $t; reason = ('headroom {0:N0} MiB (budget {1:N0} - margin {2:N0} - peak {3:N0}); grow by {4:N0} MiB (gain {5}, k {6:N2})' -f $headroom, $S.budget, $S.margin, $S.peak, ($t - $S.cache_req), $S.gain, $S.k) }
 }
 
+function Get-CieMultiGpuMessage {
+  # $null when /moe-cache shows at most one GPU backend in use, else the INTERNAL ERROR text (used for -Auto and -Elastic)
+  param($St, [string]$Mode)
+  $gpus = @($St.devices | Where-Object { $_.backend -notmatch '^CPU' -and ([double]$_.cache_bytes -gt 0 -or [double]$_.compute_bytes -gt 0) })
+  if ($gpus.Count -le 1) { return $null }
+  return ('INTERNAL ERROR: the server uses {0} GPUs ({1}); {2} measures one adapter and needs exactly one. Start it with -Device <one device>.' -f $gpus.Count, (($gpus | ForEach-Object { $_.backend }) -join ', '), $Mode)
+}
+
+function Get-CieGpuCacheMib {
+  # The expert cache that sits on the GPU device(s): the per-device cache_bytes of /moe-cache. Its total (cache_mib) also counts staging and
+  # host buffers that are not in dedicated GPU memory, so it must not be subtracted from a dedicated-memory sample.
+  param($St)
+  $devs = @($St.devices | Where-Object { $_.backend -notmatch '^CPU' })
+  if ($devs.Count -eq 0) { return [double]$St.cache_mib }
+  $b = 0.0; foreach ($d in $devs) { $b += [double]$d.cache_bytes }
+  return $b / 1MB
+}
+
 function Invoke-CieAutoSize {
   # Cfg: Budget, Margin, Ceiling, MinGrow, MaxIter, Ubatch, NPredict, Parallel, SlotContext
   param($Ctx, $Cfg)
@@ -410,12 +448,8 @@ function Invoke-CieAutoSize {
     $res.message = 'the server reports no resizable expert cache (capable/usable false). The model needs MoE experts in host memory (--cpu-moe) and --moe-cache-mib > 0.'
     return $res
   }
-  $gpus = @($st.devices | Where-Object { $_.backend -notmatch '^CPU' -and ([double]$_.cache_bytes -gt 0 -or [double]$_.compute_bytes -gt 0) })
-  if ($gpus.Count -gt 1) {
-    $res.internal = $true
-    $res.message = ('INTERNAL ERROR: the server uses {0} GPUs ({1}); -Auto measures one adapter and needs exactly one. Start it with -Device <one device>.' -f $gpus.Count, (($gpus | ForEach-Object { $_.backend }) -join ', '))
-    return $res
-  }
+  $multi = Get-CieMultiGpuMessage $st '-Auto'
+  if ($multi) { $res.internal = $true; $res.message = $multi; return $res }
   $cacheReq = [int][math]::Floor($st.requested_bytes / 1MB)
   & $say ('[auto] launch: cache requested {0:N0} MiB, allocated {1:N0} MiB, ceiling {2:N0} MiB, budget {3:N0} MiB, margin {4:N0} MiB' -f $cacheReq, $st.cache_mib, $Cfg.Ceiling, $Cfg.Budget, $Cfg.Margin)
   $wu = Invoke-CieWarmup $Ctx $Cfg.Ubatch $Cfg.NPredict $Cfg.Parallel $Cfg.SlotContext
@@ -426,13 +460,14 @@ function Invoke-CieAutoSize {
   $ceil = $Cfg.Ceiling
   for ($it = 1; $it -le $limit; $it++) {
     $st = Get-CieCacheState $Ctx
-    $alloc = [double]$st.cache_mib
+    $alloc = Get-CieGpuCacheMib $st   # the GPU's share only (see Get-CieGpuCacheMib)
     $fixed = $peak - $alloc
     $adTot = 0.0; try { $adm = & $Ctx.ReadAdapter $Ctx.Luid; if ($null -ne $adm) { $adTot = [double]$adm.total_mib } } catch { }
     if ($fixed -lt 0 -or ($adTot -gt 0 -and $fixed -gt $adTot)) {
       # the measured peak is smaller than the cache the engine says it holds, or larger than the whole card: the measurement does not describe this server
       $res.internal = $true; $res.peak_mib = $peak; $res.cache_mib = $cacheReq; $res.fixed_mib = [math]::Round($fixed, 0)
-      $res.message = ('INTERNAL ERROR: implausible fixed cost {0:N0} MiB (sampled peak {1:N0} MiB minus allocated cache {2:N0} MiB; adapter size {3:N0} MiB). The sampled counter does not match the server (wrong adapter, or the server uses several GPUs). Not continuing.' -f $fixed, $peak, $alloc, $adTot)
+      if ($fixed -lt 0) { $res.message = ('INTERNAL ERROR: implausible fixed cost {0:N0} MiB: the sampled dedicated-memory peak ({1:N0} MiB) is smaller than the expert cache the server holds on the GPU ({2:N0} MiB). The cache does not appear resident in dedicated GPU memory (for example it spilled to shared memory under memory pressure), or the counter belongs to another adapter. Not continuing. Free VRAM, or use a smaller -VramBudgetMiB (a smaller cache), and run again.' -f $fixed, $peak, $alloc) }
+      else { $res.message = ('INTERNAL ERROR: implausible fixed cost {0:N0} MiB (sampled peak {1:N0} MiB minus allocated cache {2:N0} MiB; adapter size {3:N0} MiB). The sampled counter does not match the server (wrong adapter, or the server uses several GPUs). Not continuing.' -f $fixed, $peak, $alloc, $adTot) }
       return $res
     }
     $dec = Get-CieAutoDecision @{ budget = $Cfg.Budget; margin = $Cfg.Margin; peak = $peak; cache_req = $cacheReq; ceiling = $ceil; min_grow = $Cfg.MinGrow; k = $k; gain = 0.9 }
@@ -613,6 +648,10 @@ function Invoke-CieSession {
       if ($auto.cache_mib -lt 512) { & $say 'note: less than 512 MiB of expert cache fits this budget; expect slow decoding' }
       if ($auto.message) { & $say ('note: ' + $auto.message) }
     } else {
+      if ($Cfg.Elastic) {   # -Auto checks this itself; -Elastic alone must not read one adapter's counter for a server on several GPUs
+        $multi = Get-CieMultiGpuMessage (Get-CieCacheState $Ctx) '-Elastic'
+        if ($multi) { & $say ('[elastic] ' + $multi); $stopAtEnd = $true; $code = 3; return $code }
+      }
       $wu = Invoke-CieWarmup $Ctx $Cfg.AutoCfg.Ubatch $Cfg.AutoCfg.NPredict $Cfg.AutoCfg.Parallel $Cfg.AutoCfg.SlotContext
       $b = $Cfg.AutoCfg.Budget
       & $say ('[check] SAMPLED peak during warm-up: {0:N0} MiB (budget {1:N0} MiB, margin {2:N0} MiB) -> {3}' -f $wu.peak_mib, $b, $Cfg.AutoCfg.Margin, $(if ($b -gt 0 -and ($wu.peak_mib + $Cfg.AutoCfg.Margin) -gt $b) { 'OVER BUDGET' } else { 'within budget' }))
@@ -998,47 +1037,110 @@ function ConvertFrom-CieDeviceList {
   return $out
 }
 
+function Test-CieGpuDeviceName {
+  # "llama-server --list-devices" also lists CPU-type accelerators (BLAS, AMX, Accelerate, the CPU) and RPC endpoints: not local GPUs.
+  # Fail closed: any other name counts as a GPU.
+  param([string]$Name)
+  return ($Name -notmatch '^(?i:CPU|BLAS|Accelerate|AMX|RPC)')
+}
+
+function Stop-CieProbeTree {
+  # kills the probe's cmd.exe launcher AND everything below it (collected first, while the parent links still exist; a child must not be
+  # older than the launcher) and waits for the exits. Returns $true when everything is gone.
+  param([System.Diagnostics.Process]$Root)
+  $procs = @($Root)
+  try {
+    $rootStart = $Root.StartTime
+    foreach ($id in (Get-CieProcessTree $Root.Id)) {
+      if ($id -eq $Root.Id) { continue }
+      $gp = Get-Process -Id $id -ErrorAction SilentlyContinue
+      if ($null -ne $gp -and $gp.StartTime -ge $rootStart) { $procs += $gp }
+    }
+  } catch { }
+  $rep = Stop-CieProcesses ([System.Diagnostics.Process[]]$procs) $null 10 0
+  return [bool]$rep.all_exited
+}
+
+function Invoke-CieDeviceProbe {
+  # runs "llama-server --list-devices" (initializes the GPU backend, loads no model); a probe that outlives the timeout is killed with its whole tree
+  param([string]$Exe)
+  $timeout = 40; if ($env:CIE_TEST_PROBE_TIMEOUT_SEC) { $timeout = [int]$env:CIE_TEST_PROBE_TIMEOUT_SEC }   # the variable is a test hook
+  $res = @{ exit_code = $null; timed_out = $false; text = ''; leftover = $false; error = $null }
+  $tmp = Join-Path ([IO.Path]::GetTempPath()) ('cie-devs-' + [guid]::NewGuid().ToString('N'))
+  New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+  $p = $null
+  try {
+    $p = Start-CieServerProcess $Exe @('--list-devices') 'unused' (Join-Path $tmp 'o.txt') (Join-Path $tmp 'e.txt')
+    if ($p.WaitForExit($timeout * 1000)) { $res.exit_code = $p.ExitCode }
+    else { $res.timed_out = $true; if (-not (Stop-CieProbeTree $p)) { $res.leftover = $true } }
+    foreach ($f in @('o.txt', 'e.txt')) { $fp = Join-Path $tmp $f; if (Test-Path -LiteralPath $fp) { $res.text += (Get-Content -LiteralPath $fp -Raw -ErrorAction SilentlyContinue) + "`n" } }
+  } catch { $res.error = $_.Exception.Message }
+  finally {
+    try { if ($null -ne $p -and -not $p.HasExited) { if (-not (Stop-CieProbeTree $p)) { $res.leftover = $true } } } catch { }
+    Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+  }
+  return $res
+}
+
 function Get-CieGpuDevices {
-  # The devices that llama-server would use. Order of sources: the test hook, "llama-server --list-devices" (which initializes the
-  # GPU backend but loads no model; skipped with -NoServer, for example in a dry run), and last the GPU adapters that Windows lists.
+  # The devices that llama-server would use. Order of sources: the test hook, "llama-server --list-devices" (skipped with -NoServer, for
+  # example in a dry run), and last the GPU adapters that Windows lists. Returns source, devices (GPUs only), names (everything the
+  # server reported), authoritative (the count of GPUs can be trusted) and reason (why not / what failed).
+  #   authoritative: the probe exited 0 and printed its device list, or Windows lists exactly one GPU adapter (the adapter list can not name
+  #   the backends, and a count other than one is no proof of anything).
   param([string]$Exe, [switch]$NoServer)
   if ($env:CIE_TEST_FAKE_DEVICES) {   # test hook: "name:description;name:description"
     $d = @(); foreach ($x in ($env:CIE_TEST_FAKE_DEVICES -split ';' | Where-Object { $_ })) { $kv = $x -split ':', 2; $d += @{ name = $kv[0]; desc = $kv[1] } }
-    return @{ source = 'test'; devices = $d }
+    return @{ source = 'test'; devices = @($d | Where-Object { Test-CieGpuDeviceName $_.name }); names = @($d | ForEach-Object { $_.name }); authoritative = $true; reason = ''; leftover = $false }
   }
+  $reason = ''
   if (-not $NoServer -and $Exe -and (Test-Path -LiteralPath $Exe)) {
-    $tmp = Join-Path ([IO.Path]::GetTempPath()) ('cie-devs-' + [guid]::NewGuid().ToString('N'))
-    New-Item -ItemType Directory -Force -Path $tmp | Out-Null
-    try {
-      $p = Start-CieServerProcess $Exe @('--list-devices') 'unused' (Join-Path $tmp 'o.txt') (Join-Path $tmp 'e.txt')
-      if (-not $p.WaitForExit(40000)) { try { $p.Kill() } catch { }; $p.WaitForExit(10000) | Out-Null }
-      $txt = ''
-      foreach ($f in @('o.txt', 'e.txt')) { $fp = Join-Path $tmp $f; if (Test-Path -LiteralPath $fp) { $txt += (Get-Content -LiteralPath $fp -Raw -ErrorAction SilentlyContinue) + "`n" } }
-      $d = @(ConvertFrom-CieDeviceList $txt | Where-Object { $_.name -notmatch '^CPU' })
-      if ($d.Count -gt 0) { return @{ source = 'server'; devices = $d } }
-    } catch { } finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
-  }
-  $d = @()
-  try { foreach ($a in (Get-CieAdapters)) { if ($a.vendor -ne '1414' -and $a.total_mib -ge 1024) { $d += @{ name = ('luid 0x' + $a.luid); desc = ('{0} ({1:N0} MiB dedicated)' -f $a.name, $a.total_mib) } } } } catch { }
-  return @{ source = 'adapters'; devices = $d }
+    $pr = Invoke-CieDeviceProbe $Exe
+    if ($pr.leftover) { return @{ source = 'server'; devices = @(); names = @(); authoritative = $false; reason = 'the device probe did not stop; a llama-server it started may still be running'; leftover = $true } }
+    $all = @(ConvertFrom-CieDeviceList $pr.text)
+    if ($pr.error) { $reason = 'the device probe could not run: ' + $pr.error }
+    elseif ($pr.timed_out) { $reason = 'llama-server --list-devices did not finish in time and was stopped' }
+    elseif ($pr.exit_code -ne 0) { $reason = ('llama-server --list-devices exited with code {0}' -f $pr.exit_code) }
+    elseif ($pr.text -notmatch 'Available devices') { $reason = 'llama-server --list-devices printed no device list' }
+    else { return @{ source = 'server'; devices = @($all | Where-Object { Test-CieGpuDeviceName $_.name }); names = @($all | ForEach-Object { $_.name }); authoritative = $true; reason = ''; leftover = $false } }
+  } elseif ($NoServer) { $reason = 'a dry run does not start the server to ask it' }
+  elseif (-not $Exe) { $reason = 'no llama-server.exe was found to ask' }
+  $d = @(); $ok = $true
+  try { foreach ($a in (Get-CieAdapters)) { if ($a.vendor -ne '1414' -and $a.total_mib -ge 1024) { $d += @{ name = ('luid 0x' + $a.luid); desc = ('{0} ({1:N0} MiB dedicated)' -f $a.name, $a.total_mib) } } } } catch { $ok = $false; $reason += '; the Windows adapter list could not be read' }
+  return @{ source = 'adapters'; devices = $d; names = @(); authoritative = ($ok -and $d.Count -eq 1); reason = $reason; leftover = $false }
 }
 
 function Test-CieSingleGpu {
   # The gate that runs before anything is started (the only thing it may start is the "--list-devices" probe, which loads no model).
   # Every mode needs one named device when several GPUs are visible; -AllDevices is the explicit opt-in to split a plain run over
-  # several. -Auto and -Elastic measure one adapter, so they never accept several. Returns $null when fine, else the refusal text.
+  # several. -Auto and -Elastic measure one adapter, so they never accept several. A named device must be a name the probe reported
+  # (or, when the server was not asked, look like a device name). With no device named the launch needs an authoritative device count.
+  # Returns $null when fine, else the refusal text.
   param([hashtable]$P, [hashtable]$Plan, [string]$Exe)
+  if ($Plan.DeviceError) { return ($Plan.DeviceError + ' Nothing was started.') }
   $measured = [bool]($P.Auto -or $P.Elastic)
   if ($P.AllDevices -and $measured) { return '-AllDevices splits the model over several GPUs and cannot be combined with -Auto or -Elastic, which budget and measure exactly one GPU. Name one device with -Device, or drop -Auto/-Elastic. Nothing was started.' }
   if ($Plan.Device) {
-    if ($Plan.Device -notmatch ',') { return $null }
-    if ($measured) { return ("-Auto and -Elastic need exactly one GPU per server instance, but -Device names several ({0}). Name one device, for example -Device ROCm1." -f $Plan.Device) }
-    if ($P.AllDevices) { return $null }
-    return ("-Device names several GPUs ({0}), so the model is split over all of them. Name one device, for example -Device ROCm1, or pass -AllDevices to use several on purpose. Nothing was started." -f $Plan.Device)
+    if ($Plan.Device -match ',') {
+      if ($measured) { return ("-Auto and -Elastic need exactly one GPU per server instance, but -Device names several ({0}). Name one device, for example -Device ROCm1." -f $Plan.Device) }
+      if (-not $P.AllDevices) { return ("-Device names several GPUs ({0}), so the model is split over all of them. Name one device, for example -Device ROCm1, or pass -AllDevices to use several on purpose. Nothing was started." -f $Plan.Device) }
+    }
+    $info = Get-CieGpuDevices $Exe -NoServer:([bool]$P.DryRun)
+    if ($info.leftover) { return ('Not starting: ' + $info.reason + '. Nothing was started.') }
+    foreach ($n in ($Plan.Device -split ',')) {
+      if ($info.authoritative -and $info.names.Count -gt 0) {
+        if ($info.names -notcontains $n) { return ("The device '{0}' is not one that llama-server reports ({1}). Use one of those names with -Device. Nothing was started." -f $n, ($info.names -join ', ')) }
+      } elseif ($n -notmatch '^[A-Za-z]+[0-9]+$') { return ("The device '{0}' does not look like a device name (expected something like ROCm1; llama-server --list-devices lists them). Nothing was started." -f $n) }
+    }
+    return $null
   }
   if ($P.AllDevices) { return $null }
   $info = Get-CieGpuDevices $Exe -NoServer:([bool]$P.DryRun)
-  if ($info.devices.Count -le 1) { return $null }
+  if ($info.leftover) { return ('Not starting: ' + $info.reason + '. Nothing was started.') }
+  if ($info.devices.Count -le 1 -and $info.authoritative) { return $null }
+  if ($info.devices.Count -le 1) {
+    return ("Cannot tell how many GPUs this machine has ({0}; Windows lists {1} GPU adapter(s)), so a server without -Device might split the model over several. Pass -Device <name> (llama-server --list-devices lists the names, for example -Device ROCm1)$(if (-not $measured) { ', or -AllDevices to use all of them on purpose' }). Nothing was started." -f $info.reason.TrimStart('; '), $info.devices.Count)
+  }
   $names = ($info.devices | ForEach-Object { '{0}: {1}' -f $_.name, $_.desc }) -join '; '
   $what = switch ($info.source) { 'server' { 'devices that llama-server reports (--list-devices)' } 'test' { 'devices (test)' } default { 'GPU adapters that Windows lists (a dry run does not start the server to ask it; its device names are ROCm0, ROCm1, ... in the order of --list-devices)' } }
   $eg = $(if ($info.source -eq 'server' -or $info.source -eq 'test') { $info.devices[-1].name } else { 'ROCm1' })
@@ -1058,7 +1160,16 @@ function Get-CieRunPlan {
   $npV = Get-CieArgValue $extra @('-np', '--parallel'); $np = $P.Parallel; if ($npV) { $np = [int]$npV }
   $ubV = Get-CieArgValue $extra @('-ub', '--ubatch-size'); $ub = $P.UBatch; if ($ubV) { $ub = [int]$ubV }
   if ($ub -le 0) { $ub = 512 }   # the server default
-  $devV = Get-CieArgValue $extra @('-dev', '--device'); $dev = $P.Device; if ($devV) { $dev = $devV }
+  $sel = Get-CieDeviceSelectors $extra
+  $extra = @($sel.Rest)
+  $dev = ([string]$P.Device).Trim(); $devErr = $null
+  if ($sel.Values.Count -gt 1) { $devErr = ('-ServerArgs holds {0} device selectors (-dev/--device: {1}); llama-server would use the last one. Give exactly one device.' -f $sel.Values.Count, ($sel.Values -join ' | ')) }
+  elseif ($sel.Values.Count -eq 1) {
+    $sv = ([string]$sel.Values[0]).Trim()
+    if (-not $sv) { $devErr = '-ServerArgs holds a -dev/--device without a value.' }
+    elseif ($dev -and $dev -ne $sv) { $devErr = ('-Device {0} and the -dev/--device {1} in -ServerArgs name different devices. Give one of them.' -f $dev, $sv) }
+    else { $dev = $sv }
+  }
   $budget = $P.VramBudgetMiB
   $margin = $P.MarginMiB
   $ceiling = $P.CacheMaxMiB
@@ -1072,14 +1183,14 @@ function Get-CieRunPlan {
   if (-not (Test-CieArgPresent $extra @('-c', '--ctx-size'))) { $al.AddRange([string[]]@('-c', [string]$ctx)) }
   if (-not (Test-CieArgPresent $extra @('-np', '--parallel'))) { $al.AddRange([string[]]@('-np', [string]$np)) }
   if ($P.UBatch -gt 0 -and -not (Test-CieArgPresent $extra @('-ub', '--ubatch-size'))) { $al.AddRange([string[]]@('-ub', [string]$P.UBatch)) }
-  if ($dev -and -not (Test-CieArgPresent $extra @('-dev', '--device'))) { $al.AddRange([string[]]@('-dev', $dev)) }
+  if ($dev) { $al.AddRange([string[]]@('-dev', $dev)) }   # the one selector the server gets; the gate validates it before any launch
   if ($P.CacheRamMiB -ge 0) {
     if (Test-CieArgPresent $extra @('--cache-ram', '-cram')) { throw 'give the prompt-cache size either with -CacheRamMiB or in -ServerArgs, not both' }
     $al.AddRange([string[]]@('--cache-ram', [string]$P.CacheRamMiB))
   }
   if ($P.Mtp -and -not (Test-CieArgPresent $extra @('--spec-type'))) { $al.AddRange([string[]]@('--spec-type', 'draft-mtp', '--spec-draft-n-max', '1')) }
   if ($extra.Count -gt 0) { $al.AddRange([string[]]$extra) }
-  return @{ Args = $al.ToArray(); Device = $dev; Context = $ctx; Parallel = $np; Ubatch = $ub; Initial = $initial; Ceiling = $ceiling; Budget = $budget; Margin = $margin }
+  return @{ Args = $al.ToArray(); Device = $dev; DeviceError = $devErr; Context = $ctx; Parallel = $np; Ubatch = $ub; Initial = $initial; Ceiling = $ceiling; Budget = $budget; Margin = $margin }
 }
 
 function Invoke-CieRun {
@@ -1219,6 +1330,8 @@ cie.ps1 - automatic memory configuration and elastic control for a CIE llama-ser
       -DryRun   print the command and the plan, start nothing
     GPUs: with more than one visible GPU, run starts nothing (exit 2) unless one device is named with -Device ROCm1 or -dev in -ServerArgs.
           -Device "ROCm0,ROCm1" or no device on purpose needs -AllDevices (plain run only; refused with -Auto/-Elastic).
+          The device must be a name that llama-server --list-devices reports; at most one -dev/--device in -ServerArgs (it is passed on once).
+          When the GPU count cannot be established (probe failed, no list), run starts nothing and asks for -Device.
     options: -Context 8192 -Port 8080 -Device ROCm1 -AllDevices -UBatch 2048 -Parallel 1 -Mtp -ServerArgs "raw llama-server args" -HostWsCapGiB 16 -CacheRamMiB 0
              -InitialCacheMiB 1024 -CacheMaxMiB N -MarginMiB 768 -MinGrowMiB 128 -MaxIterations 6 -WarmupDecode 48
              -AdapterLuid 0x14837 -Server <exe> -LogDir <dir> -StartTimeoutSec 900 -Detach -OnExit stop|leave -StopFile <path>

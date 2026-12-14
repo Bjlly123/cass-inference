@@ -5,10 +5,18 @@
 $a = @($args)
 function Arg-Val($n, $d) { $i = [array]::IndexOf($a, $n); if ($i -ge 0 -and $i + 1 -lt $a.Count) { return $a[$i + 1] }; return $d }
 if ($a -contains '--list-devices') {
+  # test hooks: CIE_MOCK_LIST_HANG (write the pid to probe-pid.txt and never return), CIE_MOCK_LIST_DEVICES ("name:desc;name:desc"),
+  # CIE_MOCK_LIST_GARBAGE (no device list), CIE_MOCK_LIST_EXIT (exit code)
+  if ($env:CIE_MOCK_LIST_HANG -and $env:CIE_MOCK_OUT) { Set-Content -LiteralPath (Join-Path $env:CIE_MOCK_OUT 'probe-pid.txt') -Value $PID; while ($true) { Start-Sleep -Seconds 1 } }
+  $code = 0; if ($env:CIE_MOCK_LIST_EXIT) { $code = [int]$env:CIE_MOCK_LIST_EXIT }
+  if ($env:CIE_MOCK_LIST_GARBAGE) { 'something went wrong'; exit $code }
   'Available devices:'
-  '  ROCm0: Mock GPU A (16368 MiB, 15000 MiB free)'
-  '  ROCm1: Mock GPU B (16368 MiB, 16000 MiB free)'
-  exit 0
+  if ($env:CIE_MOCK_LIST_DEVICES) { foreach ($x in ($env:CIE_MOCK_LIST_DEVICES -split ';' | Where-Object { $_ })) { $kv = $x -split ':', 2; ('  {0}: {1} (16368 MiB, 15000 MiB free)' -f $kv[0], $kv[1]) } }
+  else {
+    '  ROCm0: Mock GPU A (16368 MiB, 15000 MiB free)'
+    '  ROCm1: Mock GPU B (16368 MiB, 16000 MiB free)'
+  }
+  exit $code
 }
 $port = [int](Arg-Val '--port' 8080)
 $init = [int](Arg-Val '--moe-cache-mib' 1024)
