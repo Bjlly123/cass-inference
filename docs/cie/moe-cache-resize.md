@@ -15,7 +15,22 @@ CIE adds `llama_moe_cache_resize(ctx, bytes)`. It rebuilds that cache at a new s
 
 Generation is paused while this runs. If step 3 fails (for example, the allocation fails), CIE releases again and rebuilds the **previous** size. If that also fails, it tries to run **without** a cache; the graph then reads experts from host memory, which upstream already supports. If even that fails, the context reports `usable: false` and cannot decode until a later resize succeeds. The library returns `-1` on failure, and the HTTP error includes the resulting `after` snapshot when available: check `requested_bytes`, `cache_bytes` and `usable` to see the resulting state. Restoration is best effort.
 
-The new cache starts empty. Expect slower tokens immediately after a resize while it refills.
+The new cache starts with the most valuable experts of the old one (warm start, see below). With `LLAMA_MOE_RESIZE_KEEP=0` it starts empty, and the first tokens after a resize are slower while it refills.
+
+### Warm start
+
+A cache slot holds the exact bytes of one expert of one layer, copied from the model's host copy. A resize therefore keeps the identity of the experts and the statistics that rank them, not their bytes:
+
+1. Before the release, the engine records which experts are in the cache and, for every expert, its combined recency and frequency count and last use (about 13 bytes per expert, no expert bytes).
+2. After the new cache is allocated, for each device group it picks the experts with the highest decayed count, as many as the new slots, uploads them from the host copy with the same code that uploads a miss, and restores the statistics and the recency order. Shrinking keeps the best experts, growing keeps all of them and leaves the extra slots empty (they fill on demand). A resize to 0 keeps the record for the next resize.
+3. The old and the new device buffers still never exist together. Extra host memory is the record only. The upload moves refill work from the first decodes into the resize: the resize takes longer (`last_us` in `/moe-cache`) and the first tokens are faster. Both are to be measured on your setup.
+
+If the fill fails, the cache starts empty and the resize still succeeds.
+
+| Variable | Meaning |
+|---|---|
+| `LLAMA_MOE_RESIZE_KEEP` | `0` turns the warm start off (empty cache). Unset or any other value: on. Read at each resize. |
+| `LLAMA_MOE_RESIZE_VERIFY` | `1`: debug check. Hashes the old cache bytes on the device before the release (slow), then reads each kept expert back from the new cache and compares it with the host bytes and with that hash. Logs `seed check: kept=N tensors checked=N mismatches=M`. |
 
 A cache is only allocated for experts that are held in host memory. With a model that has none, a resize allocates no cache, although rebuilding the scheduler can still allocate compute buffers.
 
@@ -92,4 +107,4 @@ These are known and are not fixed in this release. For live resizing, use a stan
 
 - No automatic policy. CIE never resizes by itself: an operator or a controller decides.
 - No coordination with an external resource manager. The ceiling is fixed at launch.
-- No warm-start of the rebuilt cache.
+- No prefetch of experts that were not in the cache: growing leaves the added slots empty.
