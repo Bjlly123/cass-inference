@@ -1,0 +1,989 @@
+# cie.ps1 - automatic memory configuration and elastic control for a CIE llama-server (Windows PowerShell 5.1, no admin).
+#
+#   powershell -NoProfile -ExecutionPolicy Bypass -File tools\cie\cie.ps1 doctor [-Model <gguf>] [-Server <llama-server.exe>]
+#   powershell -NoProfile -ExecutionPolicy Bypass -File tools\cie\cie.ps1 run -Model <gguf> -VramBudgetMiB 12288 -Auto [-Elastic] [-DryRun]
+#
+# The closed loop: start with a small expert cache, MEASURE the server process's dedicated VRAM while a warm-up exercises the
+# peak, then grow the cache with POST /moe-cache by (budget - measured peak - margin), warm up and measure again, and shrink
+# if the measurement is over budget. The budget is a measured, sampled target. It is NOT an enforced limit: the driver and
+# other processes can still change what the GPU holds. See docs/cie/auto-config.md.
+#
+# Raw llama-server arguments go in -ServerArgs "..." (one string). PowerShell 5.1 does not support a "--" separator for scripts.
+[CmdletBinding()]
+param(
+  [Parameter(Position = 0)][ValidateSet('help', 'doctor', 'run')][string]$Action = 'help',
+  [string]$Model = '',
+  [string]$Server = '',
+  [int]$VramBudgetMiB = 0,
+  [int]$Context = 8192,
+  [int]$Port = 8080,
+  [switch]$Auto,
+  [switch]$Elastic,
+  [switch]$DryRun,
+  [string]$Device = '',
+  [int]$UBatch = 0,
+  [int]$Parallel = 1,
+  [switch]$Mtp,
+  [string]$ServerArgs = '',
+  [int]$CacheMiB = 0,
+  [int]$InitialCacheMiB = 1024,
+  [int]$CacheMaxMiB = 0,
+  [int]$MarginMiB = 768,
+  [int]$MinGrowMiB = 128,
+  [int]$MaxIterations = 6,
+  [int]$WarmupDecode = 48,
+  [string]$AdapterLuid = '',
+  [int]$StartTimeoutSec = 900,
+  [string]$LogDir = '',
+  [switch]$Detach,
+  [ValidateSet('stop', 'leave')][string]$OnExit = 'stop',
+  [string]$StopFile = '',
+  [int]$LowWaterMiB = 1024,
+  [int]$HighWaterMiB = 3072,
+  [int]$DwellSec = 60,
+  [int]$MinIntervalSec = 30,
+  [int]$ShrinkIntervalSec = 5,
+  [int]$MaxStepMiB = 2048,
+  [int]$ShrinkPadMiB = 256,
+  [int]$ElasticMinGrowMiB = 256,
+  [int]$PollSec = 2,
+  [int]$MaxRunSec = 0,
+  [switch]$NoMain,
+  [Parameter(ValueFromRemainingArguments = $true)][string[]]$Rest
+)
+
+Set-StrictMode -Version 2
+$ErrorActionPreference = 'Stop'
+
+# ---------------------------------------------------------------------------------------------------------------------
+# small helpers
+# ---------------------------------------------------------------------------------------------------------------------
+
+function ConvertTo-CieArgString {
+  # joins arguments for a process command line (CommandLineToArgvW rules); PS 5.1 Start-Process does not quote for us
+  param([string[]]$Items)
+  $out = New-Object System.Collections.Generic.List[string]
+  foreach ($a in $Items) {
+    if ($a -eq '') { $out.Add('""'); continue }
+    if ($a -notmatch '[\s"]') { $out.Add($a); continue }
+    $q = $a -replace '(\\*)"', '$1$1\"'
+    $q = $q -replace '(\\+)$', '$1$1'
+    $out.Add('"' + $q + '"')
+  }
+  return ($out -join ' ')
+}
+
+function Split-CieArgString {
+  # splits "-ub 2048 --spec-type draft-mtp" into tokens; double quotes group
+  param([string]$Text)
+  $tokens = New-Object System.Collections.Generic.List[string]
+  if ([string]::IsNullOrWhiteSpace($Text)) { return @() }
+  $m = [regex]::Matches($Text, '"([^"]*)"|(\S+)')
+  foreach ($x in $m) {
+    if ($x.Groups[1].Success) { $tokens.Add($x.Groups[1].Value) } else { $tokens.Add($x.Groups[2].Value) }
+  }
+  return $tokens.ToArray()
+}
+
+function Get-CieArgValue {
+  param([string[]]$Tokens, [string[]]$Names)
+  for ($i = 0; $i -lt $Tokens.Count; $i++) {
+    if ($Names -contains $Tokens[$i] -and ($i + 1) -lt $Tokens.Count) { return $Tokens[$i + 1] }
+  }
+  return $null
+}
+
+function Test-CieArgPresent {
+  param([string[]]$Tokens, [string[]]$Names)
+  foreach ($t in $Tokens) { if ($Names -contains $t) { return $true } }
+  return $false
+}
+
+function New-CieToken {
+  $b = New-Object byte[] 24
+  $r = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+  $r.GetBytes($b)
+  $r.Dispose()
+  return (($b | ForEach-Object { $_.ToString('x2') }) -join '')
+}
+
+function ConvertTo-CieLuidKey {
+  # "0x00000000_0x000115B4" parts, or "0x115b4" / "115b4" -> lower-case hex of the 64-bit value without leading zeros
+  param([string]$Text)
+  if ($Text -match 'luid_0x([0-9a-fA-F]{8})_0x([0-9a-fA-F]{8})') {
+    $v = ([Convert]::ToInt64($Matches[1], 16) -shl 32) -bor [Convert]::ToInt64($Matches[2], 16)
+    return $v.ToString('x')
+  }
+  $t = ($Text -replace '^0x', '').Trim()
+  if ($t -notmatch '^[0-9a-fA-F]{1,16}$') { throw "not a LUID: '$Text' (expected hex such as 0x14837)" }
+  return ([Convert]::ToInt64($t, 16)).ToString('x')
+}
+
+# ---------------------------------------------------------------------------------------------------------------------
+# GPU readers (WDDM performance counters and the DirectX registry key). Everything below is SAMPLED, not enforced.
+# ---------------------------------------------------------------------------------------------------------------------
+
+function Get-CieAdapters {
+  # adapters that have a counter instance now, with the dedicated size from HKLM\SOFTWARE\Microsoft\DirectX (matched by LUID)
+  $reg = @{}
+  try {
+    foreach ($k in Get-ChildItem 'HKLM:\SOFTWARE\Microsoft\DirectX' -ErrorAction Stop) {
+      $p = Get-ItemProperty $k.PSPath -ErrorAction SilentlyContinue
+      if ($null -eq $p -or -not ($p.PSObject.Properties.Name -contains 'Description')) { continue }
+      if (-not ($p.PSObject.Properties.Name -contains 'AdapterLuid')) { continue }
+      $luid = [int64]$p.AdapterLuid
+      if ($luid -eq 0) { continue }
+      $ded = 0.0
+      if ($p.PSObject.Properties.Name -contains 'DedicatedVideoMemory') { $ded = [double]$p.DedicatedVideoMemory }
+      $reg[$luid.ToString('x')] = @{ name = [string]$p.Description; dedicated_bytes = $ded; vendor = ('{0:x4}' -f [int]$p.VendorId) }
+    }
+  } catch { }
+  $list = @()
+  $cat = New-Object System.Diagnostics.PerformanceCounterCategory('GPU Adapter Memory')
+  foreach ($inst in $cat.GetInstanceNames()) {
+    $key = ConvertTo-CieLuidKey $inst
+    $used = 0.0
+    try {
+      $pc = New-Object System.Diagnostics.PerformanceCounter('GPU Adapter Memory', 'Dedicated Usage', $inst, $true)
+      $used = [double]$pc.NextValue()
+      $pc.Dispose()
+    } catch { }
+    $name = '(unknown adapter)'; $tot = 0.0; $vendor = ''
+    if ($reg.ContainsKey($key)) { $name = $reg[$key].name; $tot = $reg[$key].dedicated_bytes; $vendor = $reg[$key].vendor }
+    $list += [pscustomobject]@{ luid = $key; instance = $inst; name = $name; vendor = $vendor; total_mib = [math]::Round($tot / 1MB, 0); used_mib = [math]::Round($used / 1MB, 0) }
+  }
+  return $list
+}
+
+$script:CieProcCounters = @{}
+$script:CieProcInstanceStamp = [datetime]::MinValue
+
+function Read-CieOwnVram {
+  # dedicated VRAM of the given PIDs per adapter LUID, MiB. Instance names are re-listed at most every 3 s (listing is slow),
+  # the counter reads themselves take a few milliseconds.
+  param([int[]]$Pids, [switch]$ForceRelist)
+  if ($ForceRelist -or ((Get-Date) - $script:CieProcInstanceStamp).TotalSeconds -gt 3) {
+    $cat = New-Object System.Diagnostics.PerformanceCounterCategory('GPU Process Memory')
+    $names = $cat.GetInstanceNames()
+    $script:CieProcInstanceStamp = Get-Date
+    foreach ($n in $names) {
+      if ($script:CieProcCounters.ContainsKey($n)) { continue }
+      if ($n -notmatch '^pid_(\d+)_') { continue }
+      if ($Pids -notcontains [int]$Matches[1]) { continue }
+      try { $script:CieProcCounters[$n] = New-Object System.Diagnostics.PerformanceCounter('GPU Process Memory', 'Dedicated Usage', $n, $true) } catch { }
+    }
+  }
+  $by = @{}; $total = 0.0
+  foreach ($n in @($script:CieProcCounters.Keys)) {
+    if ($n -notmatch '^pid_(\d+)_') { continue }
+    if ($Pids -notcontains [int]$Matches[1]) { continue }
+    try { $v = [double]$script:CieProcCounters[$n].NextValue() } catch { $script:CieProcCounters.Remove($n); continue }
+    $key = ConvertTo-CieLuidKey $n
+    if (-not $by.ContainsKey($key)) { $by[$key] = 0.0 }
+    $by[$key] += $v / 1MB
+    $total += $v / 1MB
+  }
+  return @{ total = $total; byLuid = $by }
+}
+
+function Read-CieAdapter {
+  param([string]$LuidKey)
+  foreach ($a in (Get-CieAdapters)) {
+    if ($a.luid -eq $LuidKey) { return @{ used_mib = [double]$a.used_mib; total_mib = [double]$a.total_mib; name = $a.name } }
+  }
+  return $null
+}
+
+function Get-CieProcessTree {
+  param([int]$RootPid)
+  $all = @($RootPid)
+  try {
+    $procs = @(Get-CimInstance Win32_Process -Property ProcessId, ParentProcessId -ErrorAction Stop)
+    $queue = New-Object System.Collections.Queue; $queue.Enqueue($RootPid)
+    while ($queue.Count -gt 0) {
+      $p = $queue.Dequeue()
+      foreach ($c in $procs) { if ([int]$c.ParentProcessId -eq $p -and $all -notcontains [int]$c.ProcessId) { $all += [int]$c.ProcessId; $queue.Enqueue([int]$c.ProcessId) } }
+    }
+  } catch { }
+  return $all
+}
+
+# ---------------------------------------------------------------------------------------------------------------------
+# HTTP (System.Net.Http; 4xx/5xx do not throw)
+# ---------------------------------------------------------------------------------------------------------------------
+
+function New-CieHttpClient {
+  param([int]$TimeoutSec)
+  Add-Type -AssemblyName System.Net.Http
+  $h = New-Object System.Net.Http.HttpClientHandler
+  $h.AllowAutoRedirect = $false
+  $h.UseProxy = $false
+  $c = New-Object System.Net.Http.HttpClient($h)
+  $c.Timeout = [TimeSpan]::FromSeconds($TimeoutSec)
+  return $c
+}
+
+function Send-CieHttp {
+  param($Client, [string]$Method, [string]$Url, [string]$Body = $null, [hashtable]$Headers = @{})
+  $req = New-Object System.Net.Http.HttpRequestMessage((New-Object System.Net.Http.HttpMethod($Method)), $Url)
+  foreach ($k in $Headers.Keys) { [void]$req.Headers.TryAddWithoutValidation($k, [string]$Headers[$k]) }
+  if ($null -ne $Body) { $req.Content = New-Object System.Net.Http.StringContent($Body, [Text.Encoding]::UTF8, 'application/json') }
+  return $Client.SendAsync($req)
+}
+
+function Receive-CieHttp {
+  param($Task)
+  $r = @{ status = 0; body = ''; json = $null; error = $null }
+  try {
+    $resp = $Task.Result
+    $r.status = [int]$resp.StatusCode
+    $r.body = $resp.Content.ReadAsStringAsync().Result
+    if ($r.body) { try { $r.json = $r.body | ConvertFrom-Json } catch { } }
+  } catch {
+    $e = $_.Exception
+    while ($null -ne $e.InnerException) { $e = $e.InnerException }
+    $r.error = $e.Message
+  }
+  return $r
+}
+
+function Invoke-CieHttp {
+  param($Ctx, [string]$Method, [string]$Path, [string]$Body = $null, [hashtable]$Headers = @{})
+  return Receive-CieHttp (Send-CieHttp $Ctx.Http $Method ($Ctx.Url + $Path) $Body $Headers)
+}
+
+function Get-CieCacheState {
+  param($Ctx)
+  $r = Invoke-CieHttp $Ctx 'GET' '/moe-cache'
+  if ($r.status -ne 200 -or $null -eq $r.json -or -not ($r.json.PSObject.Properties.Name -contains 'moe_cache')) {
+    throw ('GET /moe-cache failed: HTTP {0} {1} {2}' -f $r.status, $r.error, $r.body)
+  }
+  return $r.json.moe_cache
+}
+
+function Set-CieCache {
+  # POST /moe-cache {"mib": N}. After any failure the state is read again with GET (a resize can be applied yet reported as failed).
+  param($Ctx, [int]$Mib)
+  $r = Invoke-CieHttp $Ctx 'POST' '/moe-cache' ('{"mib":' + $Mib + '}') @{ 'X-Moe-Cache-Token' = $Ctx.Token }
+  $res = @{ ok = ($r.status -eq 200); http = $r.status; error = $null; status = $null; after = $null }
+  if ($r.status -eq 200 -and $null -ne $r.json) { $res.status = [int]$r.json.status; $res.after = $r.json.after }
+  else { $res.error = ('HTTP {0} {1} {2}' -f $r.status, $r.error, $r.body) }
+  if (-not $res.ok) { try { $res.after = Get-CieCacheState $Ctx } catch { } }
+  return $res
+}
+
+# ---------------------------------------------------------------------------------------------------------------------
+# warm-up with sampling
+# ---------------------------------------------------------------------------------------------------------------------
+
+function New-CieWarmupPrompt {
+  # a prompt of about $Tokens tokens, counted with POST /tokenize when the server answers it
+  param($Ctx, [int]$Tokens)
+  $words = @('lantern', 'harbor', 'quartz', 'meadow', 'copper', 'violet', 'anchor', 'ember', 'falcon', 'glacier', 'hollow', 'island', 'jasmine', 'kettle', 'marble', 'nectar')
+  $n = [int]($Tokens * 0.9)
+  for ($try = 0; $try -lt 4; $try++) {
+    $sb = New-Object System.Text.StringBuilder
+    for ($i = 0; $i -lt $n; $i++) { [void]$sb.Append($words[$i % $words.Count]).Append($i % 97).Append(' ') }
+    $text = $sb.ToString()
+    $t = Invoke-CieHttp $Ctx 'POST' '/tokenize' ((@{ content = $text } | ConvertTo-Json -Compress))
+    if ($t.status -ne 200 -or $null -eq $t.json -or -not ($t.json.PSObject.Properties.Name -contains 'tokens')) { return @{ text = $text; tokens = $null } }
+    $have = @($t.json.tokens).Count
+    if ($have -ge $Tokens -and $have -le $Tokens * 1.25) { return @{ text = $text; tokens = $have } }
+    $n = [int][math]::Ceiling($n * ($Tokens * 1.08) / [math]::Max(1, $have))
+  }
+  return @{ text = $text; tokens = $have }
+}
+
+function Invoke-CieWarmup {
+  # Sends $Concurrency prompt(s) of at least one full ubatch (cache_prompt false, so each warm-up really reprocesses it) followed by
+  # $NPredict decoded tokens with whatever speculative settings the server was started with, and samples the VRAM of the server
+  # process while they run. The sampled maximum is a LOWER bound of the true peak: transients shorter than the sampling interval are invisible.
+  param($Ctx, [int]$Ubatch, [int]$NPredict, [int]$Concurrency = 1, [int]$SlotContext = 0)
+  $want = $Ubatch + 64
+  if ($SlotContext -gt 0 -and $want -gt ($SlotContext - $NPredict - 16)) { $want = $SlotContext - $NPredict - 16 }
+  if ($want -lt 32) { $want = 32 }
+  $p = New-CieWarmupPrompt $Ctx $want
+  $tasks = @()
+  $t0 = & $Ctx.Now
+  for ($i = 0; $i -lt $Concurrency; $i++) {
+    # a different first word per request so that parallel slots do not share a prefix
+    $text = ('r' + $i + ' ') + $p.text
+    $body = @{ prompt = $text; n_predict = $NPredict; temperature = 0; cache_prompt = $false } | ConvertTo-Json -Compress
+    $tasks += , (Send-CieHttp $Ctx.HttpLong 'POST' ($Ctx.Url + '/completion') $body)
+  }
+  $series = New-Object System.Collections.Generic.List[double]
+  $perLuid = @{}
+  $take = {
+    $s = & $Ctx.ReadOwn
+    foreach ($k in $s.byLuid.Keys) { if (-not $perLuid.ContainsKey($k) -or $s.byLuid[$k] -gt $perLuid[$k]) { $perLuid[$k] = $s.byLuid[$k] } }
+    if ($Ctx.Luid -and $s.byLuid.ContainsKey($Ctx.Luid)) { $series.Add([double]$s.byLuid[$Ctx.Luid]) } else { $series.Add([double]$s.total) }
+  }
+  do {
+    & $take
+    $done = $true
+    foreach ($t in $tasks) { if (-not $t.IsCompleted) { $done = $false } }
+    if (-not $done) { Start-Sleep -Milliseconds $Ctx.SampleMs }
+  } while (-not $done)
+  & $take   # one reading after the requests finished
+  $resp = @()
+  foreach ($t in $tasks) { $resp += , (Receive-CieHttp $t) }
+  $secs = (& $Ctx.Now) - $t0
+  foreach ($r in $resp) {
+    if ($r.status -ne 200) { throw ('warm-up request failed: HTTP {0} {1} {2}' -f $r.status, $r.error, $r.body) }
+  }
+  # primary adapter: the one given, else the LUID where the process held the most
+  if (-not $Ctx.Luid) {
+    $best = $null
+    foreach ($k in $perLuid.Keys) { if ($null -eq $best -or $perLuid[$k] -gt $perLuid[$best]) { $best = $k } }
+    if ($null -eq $best) { throw 'no GPU memory counter found for the server process (is it running on a GPU? is the counter available on this Windows?)' }
+    $Ctx.Luid = $best
+  }
+  $peak = 0.0
+  if ($perLuid.ContainsKey($Ctx.Luid)) { $peak = $perLuid[$Ctx.Luid] }
+  $promptN = $null; $predN = $null; $tps = $null
+  $j = $resp[0].json
+  if ($null -ne $j) {
+    if ($j.PSObject.Properties.Name -contains 'tokens_evaluated') { $promptN = [int]$j.tokens_evaluated }
+    if ($j.PSObject.Properties.Name -contains 'tokens_predicted') { $predN = [int]$j.tokens_predicted }
+    if ($j.PSObject.Properties.Name -contains 'timings' -and $null -ne $j.timings -and $j.timings.PSObject.Properties.Name -contains 'predicted_per_second') { $tps = [double]$j.timings.predicted_per_second }
+  }
+  $full = ($null -ne $promptN -and $promptN -ge $Ubatch)
+  return @{ peak_mib = $peak; samples = $series.Count; sample_max_all = $perLuid; prompt_tokens = $promptN; predicted_tokens = $predN; full_ubatch = $full; decode_tps = $tps; seconds = $secs }
+}
+
+# ---------------------------------------------------------------------------------------------------------------------
+# auto-sizing (pure decision + closed loop)
+# ---------------------------------------------------------------------------------------------------------------------
+
+function Get-CieAutoDecision {
+  # S: budget, margin, peak (sampled, MiB), cache_req (MiB requested now), ceiling, min_grow, k (MiB of VRAM per MiB of cache, >= 1), gain
+  param([hashtable]$S)
+  $over = $S.peak + $S.margin - $S.budget
+  if ($over -gt 0) {
+    if ($S.cache_req -le 0) {
+      return @{ action = 'infeasible'; target = 0; reason = ('measured peak {0:N0} MiB + margin {1:N0} MiB exceeds the budget {2:N0} MiB with the expert cache already at 0' -f $S.peak, $S.margin, $S.budget) }
+    }
+    $cut = [int][math]::Ceiling($over + 64)
+    $t = [int][math]::Max(0, $S.cache_req - $cut)
+    return @{ action = 'shrink'; target = $t; reason = ('over budget by {0:N0} MiB (peak {1:N0} + margin {2:N0} > {3:N0}): cut {4:N0} MiB' -f $over, $S.peak, $S.margin, $S.budget, $cut) }
+  }
+  $headroom = $S.budget - $S.margin - $S.peak
+  if ($S.cache_req -ge $S.ceiling) {
+    return @{ action = 'done'; target = $S.cache_req; reason = ('cache is at the launch ceiling {0:N0} MiB; {1:N0} MiB of budget stay unused' -f $S.ceiling, $headroom) }
+  }
+  if ($headroom -lt $S.min_grow) {
+    return @{ action = 'done'; target = $S.cache_req; reason = ('headroom {0:N0} MiB is below the minimum growth step {1:N0} MiB' -f $headroom, $S.min_grow) }
+  }
+  $g = [int][math]::Floor($headroom * $S.gain / [math]::Max(1.0, $S.k))
+  $t = [int][math]::Min($S.ceiling, $S.cache_req + $g)
+  if ($t -le $S.cache_req) { return @{ action = 'done'; target = $S.cache_req; reason = 'growth would be zero' } }
+  return @{ action = 'grow'; target = $t; reason = ('headroom {0:N0} MiB (budget {1:N0} - margin {2:N0} - peak {3:N0}); grow by {4:N0} MiB (gain {5}, k {6:N2})' -f $headroom, $S.budget, $S.margin, $S.peak, ($t - $S.cache_req), $S.gain, $S.k) }
+}
+
+function Invoke-CieAutoSize {
+  # Cfg: Budget, Margin, Ceiling, MinGrow, MaxIter, Ubatch, NPredict, Parallel, SlotContext
+  param($Ctx, $Cfg)
+  $say = $Ctx.Say
+  $iters = @()
+  $res = @{ ok = $false; infeasible = $false; cache_mib = $null; peak_mib = $null; fixed_mib = $null; iterations = $iters; message = '' }
+  $st = Get-CieCacheState $Ctx
+  if (-not $st.capable -or -not $st.usable) {
+    $res.message = 'the server reports no resizable expert cache (capable/usable false). The model needs MoE experts in host memory (--cpu-moe) and --moe-cache-mib > 0.'
+    return $res
+  }
+  $cacheReq = [int][math]::Floor($st.requested_bytes / 1MB)
+  & $say ('[auto] launch: cache requested {0:N0} MiB, allocated {1:N0} MiB, ceiling {2:N0} MiB, budget {3:N0} MiB, margin {4:N0} MiB' -f $cacheReq, $st.cache_mib, $Cfg.Ceiling, $Cfg.Budget, $Cfg.Margin)
+  $wu = Invoke-CieWarmup $Ctx $Cfg.Ubatch $Cfg.NPredict $Cfg.Parallel $Cfg.SlotContext
+  if (-not $wu.full_ubatch) { & $say ('[auto] WARNING: the warm-up processed {0} prompt tokens, fewer than the ubatch {1}; the compute-buffer peak may be under-measured. Raise -Context or lower -UBatch.' -f $wu.prompt_tokens, $Cfg.Ubatch) }
+  $peak = $wu.peak_mib
+  $prevPeak = $null; $prevReq = $null; $k = 1.0
+  $limit = $Cfg.MaxIter + 4
+  for ($it = 1; $it -le $limit; $it++) {
+    $st = Get-CieCacheState $Ctx
+    $alloc = [double]$st.cache_mib
+    $fixed = $peak - $alloc
+    $dec = Get-CieAutoDecision @{ budget = $Cfg.Budget; margin = $Cfg.Margin; peak = $peak; cache_req = $cacheReq; ceiling = $Cfg.Ceiling; min_grow = $Cfg.MinGrow; k = $k; gain = 0.9 }
+    $over = ($peak + $Cfg.Margin) -gt $Cfg.Budget
+    $rec = [ordered]@{ iter = $it; cache_requested_mib = $cacheReq; cache_allocated_mib = $alloc; sampled_peak_mib = [math]::Round($peak, 0); fixed_cost_mib = [math]::Round($fixed, 0); decode_tps = $wu.decode_tps; decision = $dec.action; target_mib = $dec.target; reason = $dec.reason }
+    $iters += , $rec
+    & $say ('[auto] #{0}: cache {1:N0} MiB (allocated {2:N0}), SAMPLED peak {3:N0} MiB, fixed cost ~{4:N0} MiB -> {5}: {6}' -f $it, $cacheReq, $alloc, $peak, $fixed, $dec.action, $dec.reason)
+    $res.iterations = $iters
+    $res.fixed_mib = [math]::Round($fixed, 0)
+    if ($dec.action -eq 'infeasible') {
+      $res.infeasible = $true; $res.peak_mib = $peak; $res.cache_mib = $cacheReq
+      $res.message = ('INFEASIBLE: with the expert cache at 0 the server process holds a SAMPLED peak of {0:N0} MiB (model weights that are not experts, KV cache, compute buffers, runtime) and the budget is {1:N0} MiB with a margin of {2:N0} MiB. Lower -Context or -UBatch, drop -Mtp, or raise the budget.' -f $peak, $Cfg.Budget, $Cfg.Margin)
+      return $res
+    }
+    if ($dec.action -eq 'done') {
+      $res.ok = $true; $res.cache_mib = $cacheReq; $res.peak_mib = $peak
+      return $res
+    }
+    if ($it -gt $Cfg.MaxIter -and -not $over -and $dec.action -eq 'grow') {
+      # iteration budget used up while under budget: stop growing, keep the measured state
+      $res.ok = $true; $res.cache_mib = $cacheReq; $res.peak_mib = $peak
+      $res.message = 'stopped growing after the iteration limit'
+      return $res
+    }
+    $r = Set-CieCache $Ctx ([int]$dec.target)
+    if (-not $r.ok) {
+      $res.message = 'resize to {0} MiB failed: {1}' -f $dec.target, $r.error
+      return $res
+    }
+    $prevPeak = $peak; $prevReq = $cacheReq
+    $cacheReq = [int]$dec.target
+    $wu = Invoke-CieWarmup $Ctx $Cfg.Ubatch $Cfg.NPredict $Cfg.Parallel $Cfg.SlotContext
+    $peak = $wu.peak_mib
+    if ($cacheReq -ne $prevReq) {
+      $kk = ($peak - $prevPeak) / ($cacheReq - $prevReq)
+      $k = [math]::Min(1.6, [math]::Max(1.0, $kk))
+    }
+  }
+  $res.message = ('did not converge within {0} iterations; the last SAMPLED peak was {1:N0} MiB for a budget of {2:N0} MiB' -f $limit, $peak, $Cfg.Budget)
+  $res.peak_mib = $peak; $res.cache_mib = $cacheReq
+  return $res
+}
+
+# ---------------------------------------------------------------------------------------------------------------------
+# elastic controller (pure decision + loop)
+# ---------------------------------------------------------------------------------------------------------------------
+
+function Get-CieElasticDecision {
+  # C: low, high, dwell, min_interval, shrink_interval, max_step, shrink_pad, min_grow, ceiling, budget (0 = none), margin
+  # S: now, free_mib, own_mib, cache_req, last_resize_at ($null), above_since ($null)
+  param([hashtable]$C, [hashtable]$S)
+  $d = @{ action = 'none'; target = $S.cache_req; reason = ''; above_since = $S.above_since }
+  if ($S.free_mib -lt $C.low) {
+    $d.above_since = $null
+    if ($S.cache_req -le 0) { $d.reason = ('free {0:N0} MiB is below low-water {1:N0} MiB but the cache is already 0: nothing of ours left to release' -f $S.free_mib, $C.low); return $d }
+    if ($null -ne $S.last_resize_at -and ($S.now - $S.last_resize_at) -lt $C.shrink_interval) { $d.reason = 'below low-water, shrink rate-limited'; return $d }
+    $deficit = $C.low - $S.free_mib
+    $step = [int][math]::Min($C.max_step, [math]::Ceiling($deficit + $C.shrink_pad))
+    $d.action = 'shrink'
+    $d.target = [int][math]::Max(0, $S.cache_req - $step)
+    $d.reason = ('free {0:N0} MiB < low-water {1:N0} MiB: shrink by {2:N0} MiB (deficit {3:N0} + pad {4:N0}, max step {5:N0})' -f $S.free_mib, $C.low, ($S.cache_req - $d.target), $deficit, $C.shrink_pad, $C.max_step)
+    return $d
+  }
+  if ($S.free_mib -ge $C.high) {
+    if ($null -eq $S.above_since) { $d.above_since = $S.now }
+    $held = $S.now - $d.above_since
+    if ($held -lt $C.dwell) { $d.reason = ('free above high-water for {0:N0}s of {1}s dwell' -f $held, $C.dwell); return $d }
+    if ($null -ne $S.last_resize_at -and ($S.now - $S.last_resize_at) -lt $C.min_interval) { $d.reason = 'above high-water, grow rate-limited'; return $d }
+    $room = $S.free_mib - $C.high   # a grow that leaves free at high-water, so our own growth does not push it under low-water
+    $cap = $C.ceiling - $S.cache_req
+    if ($C.budget -gt 0) { $bh = $C.budget - $C.margin - $S.own_mib; $cap = [math]::Min($cap, $bh) }
+    $g = [math]::Min([math]::Min($C.max_step, $room), $cap)
+    if ($cap -le 0) { $d.reason = 'at the ceiling or the configured budget'; return $d }
+    if ($g -lt $C.min_grow) { $d.reason = ('room to grow {0:N0} MiB is below the minimum grow {1:N0} MiB' -f $g, $C.min_grow); return $d }
+    $d.action = 'grow'
+    $d.target = [int]($S.cache_req + [math]::Floor($g))
+    $d.reason = ('free {0:N0} MiB >= high-water {1:N0} MiB for {2:N0}s: grow by {3:N0} MiB (room {4:N0}, ceiling room {5:N0}, max step {6:N0})' -f $S.free_mib, $C.high, $held, [math]::Floor($g), $room, $cap, $C.max_step)
+    return $d
+  }
+  $d.above_since = $null
+  $d.reason = 'inside the low/high band'
+  return $d
+}
+
+function Write-CieJsonLine {
+  param($Ctx, [hashtable]$Obj)
+  $Obj['t'] = (Get-Date).ToString('o')
+  $line = ($Obj | ConvertTo-Json -Compress -Depth 5)
+  if ($Ctx.JsonLog) { try { Add-Content -LiteralPath $Ctx.JsonLog -Value $line -Encoding ASCII } catch { } }
+}
+
+function Invoke-CieElastic {
+  # runs until the stop file exists, the server exits, MaxRunSec elapses (0 = never) or Ctrl+C
+  param($Ctx, $Cfg)
+  $say = $Ctx.Say
+  $c = @{ low = $Cfg.Low; high = $Cfg.High; dwell = $Cfg.Dwell; min_interval = $Cfg.MinInterval; shrink_interval = $Cfg.ShrinkInterval; max_step = $Cfg.MaxStep; shrink_pad = $Cfg.ShrinkPad; min_grow = $Cfg.MinGrow; ceiling = $Cfg.Ceiling; budget = $Cfg.Budget; margin = $Cfg.Margin }
+  $lastAt = $null; $above = $null
+  $start = & $Ctx.Now
+  $n = 0; $resizes = 0
+  & $say ('[elastic] low-water {0:N0} MiB, high-water {1:N0} MiB, dwell {2}s, ceiling {3:N0} MiB, poll {4}s' -f $c.low, $c.high, $c.dwell, $c.ceiling, $Cfg.Poll)
+  while ($true) {
+    if ($Cfg.StopFile -and (Test-Path -LiteralPath $Cfg.StopFile)) { & $say '[elastic] stop file found, leaving the loop'; break }
+    if (-not (& $Ctx.Alive)) { & $say '[elastic] the server process is gone, leaving the loop'; break }
+    $now = & $Ctx.Now
+    if ($Cfg.MaxRun -gt 0 -and ($now - $start) -ge $Cfg.MaxRun) { & $say '[elastic] -MaxRunSec reached'; break }
+    $n++
+    $own = (& $Ctx.ReadOwn)
+    $ownMib = 0.0; if ($own.byLuid.ContainsKey($Ctx.Luid)) { $ownMib = [double]$own.byLuid[$Ctx.Luid] }
+    $ad = & $Ctx.ReadAdapter $Ctx.Luid
+    if ($null -eq $ad -or $ad.total_mib -le 0) { & $say '[elastic] adapter total unknown, cannot compute free VRAM; leaving the loop'; Write-CieJsonLine $Ctx @{ event = 'error'; reason = 'adapter total unknown' }; break }
+    $free = $ad.total_mib - $ad.used_mib
+    $cs = Get-CieCacheState $Ctx
+    $req = [int][math]::Floor($cs.requested_bytes / 1MB)
+    $d = Get-CieElasticDecision $c @{ now = $now; free_mib = $free; own_mib = $ownMib; cache_req = $req; last_resize_at = $lastAt; above_since = $above }
+    $above = $d.above_since
+    $line = @{ event = 'poll'; action = $d.action; reason = $d.reason; free_mib = [math]::Round($free, 0); adapter_used_mib = [math]::Round($ad.used_mib, 0); own_mib = [math]::Round($ownMib, 0); other_mib = [math]::Round($ad.used_mib - $ownMib, 0); cache_requested_mib = $req; target_mib = $d.target }
+    if ($d.action -ne 'none') {
+      $r = Set-CieCache $Ctx ([int]$d.target)
+      $lastAt = & $Ctx.Now
+      $line['event'] = 'resize'; $line['ok'] = $r.ok; $line['http'] = $r.http
+      if ($r.ok) { $resizes++; $line['status'] = $r.status; $line['cache_allocated_mib'] = $r.after.cache_mib } else { $line['error'] = $r.error }
+      & $say ('[elastic] {0} {1} -> {2} MiB ({3}): {4}' -f $d.action, $req, $d.target, $(if ($r.ok) { 'ok' } else { 'FAILED' }), $d.reason)
+      $above = $null
+    } elseif (($n % 15) -eq 1) {
+      & $say ('[elastic] free {0:N0} MiB, own {1:N0} MiB, other {2:N0} MiB, cache {3:N0} MiB: {4}' -f $free, $ownMib, ($ad.used_mib - $ownMib), $req, $d.reason)
+    }
+    Write-CieJsonLine $Ctx $line
+    & $Ctx.Sleep $Cfg.Poll
+  }
+  return @{ polls = $n; resizes = $resizes }
+}
+
+# ---------------------------------------------------------------------------------------------------------------------
+# session: auto-size, elastic or supervise, then exit policy
+# ---------------------------------------------------------------------------------------------------------------------
+
+function Invoke-CieSession {
+  param($Ctx, $Cfg)
+  $say = $Ctx.Say
+  $code = 0
+  $stopAtEnd = ($Cfg.OnExit -eq 'stop') -and (-not $Cfg.Detach)
+  try {
+    if ($Cfg.Auto) {
+      $auto = Invoke-CieAutoSize $Ctx $Cfg.AutoCfg
+      if ($Ctx.JsonLog) { Write-CieJsonLine $Ctx @{ event = 'auto-size'; ok = $auto.ok; infeasible = $auto.infeasible; cache_mib = $auto.cache_mib; peak_mib = $auto.peak_mib; fixed_mib = $auto.fixed_mib; iterations = $auto.iterations } }
+      if (-not $auto.ok) {
+        & $say ('[auto] FAILED: ' + $auto.message)
+        $stopAtEnd = $true
+        $code = 2
+        return $code
+      }
+      $Ctx.Auto = $auto
+      & $say ''
+      & $say '=== automatic configuration (all VRAM figures are SAMPLED from the WDDM per-process counter, not enforced) ==='
+      & $say ('measured fixed cost (non-expert weights, KV, compute buffers, runtime): ~{0:N0} MiB' -f $auto.fixed_mib)
+      & $say ('chosen expert cache: {0:N0} MiB' -f $auto.cache_mib)
+      & $say ('sampled peak at that cache: {0:N0} MiB; budget {1:N0} MiB; safety margin {2:N0} MiB; unused budget {3:N0} MiB' -f $auto.peak_mib, $Cfg.AutoCfg.Budget, $Cfg.AutoCfg.Margin, ($Cfg.AutoCfg.Budget - $auto.peak_mib - $Cfg.AutoCfg.Margin))
+      if ($auto.cache_mib -lt 512) { & $say 'note: less than 512 MiB of expert cache fits this budget; expect slow decoding' }
+      if ($auto.message) { & $say ('note: ' + $auto.message) }
+    } else {
+      $wu = Invoke-CieWarmup $Ctx $Cfg.AutoCfg.Ubatch $Cfg.AutoCfg.NPredict $Cfg.AutoCfg.Parallel $Cfg.AutoCfg.SlotContext
+      $b = $Cfg.AutoCfg.Budget
+      & $say ('[check] SAMPLED peak during warm-up: {0:N0} MiB (budget {1:N0} MiB, margin {2:N0} MiB) -> {3}' -f $wu.peak_mib, $b, $Cfg.AutoCfg.Margin, $(if ($b -gt 0 -and ($wu.peak_mib + $Cfg.AutoCfg.Margin) -gt $b) { 'OVER BUDGET' } else { 'within budget' }))
+    }
+    if ($Cfg.Elastic) {
+      $null = Invoke-CieElastic $Ctx $Cfg.ElasticCfg
+    } elseif (-not $Cfg.Detach) {
+      & $say ('server pid {0} on {1}; press Ctrl+C or create the stop file to {2} it' -f $Ctx.RootPid, $Ctx.Url, $Cfg.OnExit)
+      $start = & $Ctx.Now
+      while ($true) {
+        if ($Cfg.ElasticCfg.StopFile -and (Test-Path -LiteralPath $Cfg.ElasticCfg.StopFile)) { break }
+        if (-not (& $Ctx.Alive)) { break }
+        if ($Cfg.ElasticCfg.MaxRun -gt 0 -and ((& $Ctx.Now) - $start) -ge $Cfg.ElasticCfg.MaxRun) { break }
+        & $Ctx.Sleep 2
+      }
+    } else {
+      & $say ('detached: server pid {0} on {1}; the control token is in {2}' -f $Ctx.RootPid, $Ctx.Url, $Ctx.TokenFile)
+    }
+  } catch {
+    & $say ('[error] ' + $_.Exception.Message)
+    $stopAtEnd = $true
+    $code = 3
+  } finally {
+    if ($stopAtEnd) { & $Ctx.StopServer }
+  }
+  return $code
+}
+
+# ---------------------------------------------------------------------------------------------------------------------
+# launching (real) and doctor
+# ---------------------------------------------------------------------------------------------------------------------
+
+function Find-CieServer {
+  param([string]$Explicit)
+  if ($Explicit) { if (Test-Path -LiteralPath $Explicit) { return (Resolve-Path -LiteralPath $Explicit).Path }; return $null }
+  if ($env:CIE_SERVER -and (Test-Path -LiteralPath $env:CIE_SERVER)) { return (Resolve-Path -LiteralPath $env:CIE_SERVER).Path }
+  $root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+  foreach ($c in @((Join-Path $root 'build-hip\bin\llama-server.exe'), (Join-Path $root 'build\bin\llama-server.exe'), (Join-Path $root 'build\bin\Release\llama-server.exe'))) {
+    if (Test-Path -LiteralPath $c) { return $c }
+  }
+  $g = Get-Command llama-server.exe -ErrorAction SilentlyContinue
+  if ($null -ne $g) { return $g.Source }
+  return $null
+}
+
+function Get-CieHipBinDirs {
+  $dirs = @()
+  if ($env:HIP_PATH) { $b = Join-Path $env:HIP_PATH 'bin'; if (Test-Path -LiteralPath $b) { $dirs += $b } }
+  foreach ($d in (Get-ChildItem -Path 'C:\Program Files\AMD\ROCm' -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending)) {
+    $b = Join-Path $d.FullName 'bin'
+    if ((Test-Path -LiteralPath $b) -and ($dirs -notcontains $b)) { $dirs += $b }
+  }
+  return $dirs
+}
+
+function Get-CiePeImports {
+  # names of the DLLs a PE file imports (import table and delay-import table); reads headers only, no extra tools
+  param([string]$Path)
+  $fs = [System.IO.File]::Open($Path, 'Open', 'Read', 'ReadWrite')
+  try {
+    $br = New-Object System.IO.BinaryReader($fs)
+    $fs.Position = 0x3C; $pe = $br.ReadInt32()
+    $fs.Position = $pe
+    if ($br.ReadUInt32() -ne 0x00004550) { throw 'not a PE file' }
+    $fs.Position = $pe + 6;  $nsec = $br.ReadUInt16()
+    $fs.Position = $pe + 20; $optSize = $br.ReadUInt16()
+    $opt = $pe + 24
+    $fs.Position = $opt; $magic = $br.ReadUInt16()
+    $dd = if ($magic -eq 0x20B) { $opt + 112 } else { $opt + 96 }
+    $fs.Position = $dd + 8;       $impRva = $br.ReadUInt32()
+    $fs.Position = $dd + 13 * 8;  $delRva = $br.ReadUInt32()
+    $secs = @()
+    $fs.Position = $opt + $optSize
+    for ($i = 0; $i -lt $nsec; $i++) {
+      $s = $fs.Position
+      $fs.Position = $s + 8
+      $vs = $br.ReadUInt32(); $va = $br.ReadUInt32(); $rs = $br.ReadUInt32(); $rp = $br.ReadUInt32()
+      $secs += , @($va, [math]::Max($vs, $rs), $rp)
+      $fs.Position = $s + 40
+    }
+    $toOff = { param([uint32]$rva) foreach ($s in $secs) { if ($rva -ge $s[0] -and $rva -lt ($s[0] + $s[1])) { return [int64]($rva - $s[0] + $s[2]) } } return [int64]-1 }
+    $readStr = {
+      param([int64]$off)
+      $fs.Position = $off; $sb = New-Object System.Text.StringBuilder
+      while ($true) { $b = $br.ReadByte(); if ($b -eq 0) { break }; [void]$sb.Append([char]$b); if ($sb.Length -gt 260) { break } }
+      return $sb.ToString()
+    }
+    $names = New-Object System.Collections.Generic.List[string]
+    if ($impRva -ne 0) {
+      $off = & $toOff $impRva
+      while ($off -ge 0) {
+        $fs.Position = $off + 12; $nameRva = $br.ReadUInt32()
+        if ($nameRva -eq 0) { break }
+        $no = & $toOff $nameRva
+        if ($no -ge 0) { $names.Add((& $readStr $no)) }
+        $off += 20
+      }
+    }
+    if ($delRva -ne 0) {
+      $off = & $toOff $delRva
+      while ($off -ge 0) {
+        $fs.Position = $off; $attr = $br.ReadUInt32(); $nameRva = $br.ReadUInt32()
+        if ($nameRva -eq 0) { break }
+        $no = & $toOff $nameRva
+        if ($no -ge 0) { $names.Add((& $readStr $no)) }
+        $off += 32
+      }
+    }
+    return $names.ToArray()
+  } finally { $fs.Dispose() }
+}
+
+function Find-CieDll {
+  param([string]$Name, [string[]]$SearchDirs)
+  foreach ($d in $SearchDirs) { if ($d) { $p = Join-Path $d $Name; if (Test-Path -LiteralPath $p) { return $p } } }
+  return $null
+}
+
+function Invoke-CieDoctor {
+  param([string]$ServerPath, [string]$ModelPath)
+  $problems = 0
+  Write-Host '== CIE doctor =='
+  Write-Host ('PowerShell {0}; OS {1}' -f $PSVersionTable.PSVersion, [Environment]::OSVersion.VersionString)
+  try {
+    $cpu = @(Get-CimInstance Win32_Processor)[0]
+    Write-Host ('CPU: {0}; {1} cores / {2} threads' -f $cpu.Name.Trim(), $cpu.NumberOfCores, $cpu.NumberOfLogicalProcessors)
+    $os = Get-CimInstance Win32_OperatingSystem
+    Write-Host ('RAM: {0:N1} GiB total, {1:N1} GiB free' -f ($os.TotalVisibleMemorySize / 1MB), ($os.FreePhysicalMemory / 1MB))
+  } catch { Write-Host 'CPU/RAM: could not be read' }
+  Write-Host ''
+  Write-Host 'GPUs (dedicated VRAM from the DirectX registry key; usage from the WDDM adapter counter, SAMPLED now):'
+  $ads = @(Get-CieAdapters | Where-Object { $_.vendor -ne '1414' })
+  if ($ads.Count -eq 0) { Write-Host '  none found (no "GPU Adapter Memory" counter instances). Is a GPU driver installed? Run on a Windows 10 2004+ machine.'; $problems++ }
+  foreach ($a in $ads) {
+    Write-Host ('  luid 0x{0}  {1}  dedicated {2:N0} MiB, in use now {3:N0} MiB, free {4:N0} MiB' -f $a.luid, $a.name, $a.total_mib, $a.used_mib, ($a.total_mib - $a.used_mib))
+  }
+  if ($ads.Count -gt 1) { Write-Host '  note: with several GPUs pass -AdapterLuid to run, or let it choose the adapter where the server holds the most memory. The mapping from the backend name (ROCm0, ROCm1) to a LUID is not exposed by Windows; llama-server --list-devices lists the backends.' }
+  Write-Host ''
+  Write-Host 'HIP runtime:'
+  $hipDirs = @(Get-CieHipBinDirs)
+  if ($env:HIP_PATH) { Write-Host ('  HIP_PATH = {0}' -f $env:HIP_PATH) } else { Write-Host '  HIP_PATH is not set' }
+  if ($hipDirs.Count -gt 0) { Write-Host ('  HIP bin directories found: {0}' -f ($hipDirs -join '; ')) } else { Write-Host '  no HIP SDK bin directory found under HIP_PATH or C:\Program Files\AMD\ROCm' }
+  $sys = [Environment]::GetFolderPath('System')
+  $pathDirs = @($env:PATH -split ';' | Where-Object { $_ })
+  $server = $ServerPath
+  if (-not $server) { $server = Find-CieServer '' }
+  if ($server -and (Test-Path -LiteralPath $server)) {
+    $sdir = Split-Path -Parent $server
+    Write-Host ('  server: {0}' -f $server)
+    $needed = New-Object System.Collections.Generic.HashSet[string]([StringComparer]::OrdinalIgnoreCase)
+    $scanned = @()
+    foreach ($f in (Get-ChildItem -LiteralPath $sdir -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in '.dll', '.exe' })) {
+      try { foreach ($n in (Get-CiePeImports $f.FullName)) { [void]$needed.Add($n) }; $scanned += $f.Name } catch { }
+    }
+    Write-Host ('  scanned {0} files in the server directory for imported DLLs' -f $scanned.Count)
+    $search = @($sdir, $sys) + $hipDirs + $pathDirs
+    $missing = @()
+    foreach ($n in ($needed | Sort-Object)) {
+      if ($n -like 'api-ms-win-*' -or $n -like 'ext-ms-*') { continue }
+      $where = Find-CieDll $n $search
+      if ($null -eq $where) { $missing += $n }
+      elseif ($n -match '^(hipblas|rocblas|amdhip64|hipblaslt|hiprtc|rocsolver)') {
+        $inPath = ($pathDirs -contains (Split-Path -Parent $where)) -or ((Split-Path -Parent $where) -eq $sdir)
+        Write-Host ('  {0}: {1}{2}' -f $n, $where, $(if ($inPath) { '' } else { '  (found, but not on PATH: run will add its directory to the child PATH)' }))
+      }
+    }
+    # second level: the HIP libraries import each other (hipblas -> rocblas); rocblas also needs its kernel library directory
+    $seen = @{}
+    foreach ($n in @($needed | Where-Object { $_ -match '^(hipblas|amdhip64)' })) {
+      $w = Find-CieDll $n $search
+      if ($null -eq $w) { continue }
+      try {
+        foreach ($m in (Get-CiePeImports $w)) {
+          if ($m -notmatch '^(rocblas|hipblaslt|rocsolver|hiprtc|amdhip64|hipblas)' -or $seen.ContainsKey($m)) { continue }
+          $seen[$m] = $true
+          $w2 = Find-CieDll $m $search
+          if ($null -eq $w2) { $missing += $m; continue }
+          Write-Host ('  {0} (needed by {1}): {2}' -f $m, $n, $w2)
+          if ($m -like 'rocblas*') {
+            $lib = Join-Path (Split-Path -Parent $w2) 'rocblas\library'
+            if (Test-Path -LiteralPath $lib) { Write-Host ('    rocblas kernel library: {0} ({1} files, {2} for gfx1030)' -f $lib, @(Get-ChildItem -LiteralPath $lib -File).Count, @(Get-ChildItem -LiteralPath $lib -File -Filter '*gfx1030*').Count) }
+            else { Write-Host ('    warning: no rocblas\library directory next to rocblas.dll; GPU kernels for your card may be missing') }
+          }
+        }
+      } catch { }
+    }
+    if ($missing.Count -gt 0) {
+      $problems++
+      Write-Host ('  MISSING DLLs: {0}' -f ($missing -join ', '))
+      if ($missing | Where-Object { $_ -match 'hip|rocblas|amdhip' }) {
+        Write-Host '  remedy: install the AMD HIP SDK (6.4 for this build) from AMD, then open a new shell. A llama-server that exits at start with code 0xC0000135 (-1073741515) means a DLL such as hipblas.dll is not on PATH; add <HIP SDK>\bin to PATH or set HIP_PATH.'
+      }
+    } else { Write-Host '  all imported DLLs were found (server directory, System32, HIP bin or PATH)' }
+  } else {
+    Write-Host '  no llama-server.exe found (pass -Server or set CIE_SERVER); the DLL check was skipped. A HIP build imports hipblas.dll, rocblas.dll and amdhip64*.dll (HIP SDK bin directory).'
+    foreach ($n in @('hipblas.dll', 'rocblas.dll')) {
+      $w = Find-CieDll $n (@($sys) + $hipDirs + $pathDirs)
+      Write-Host ('  {0}: {1}' -f $n, $(if ($w) { $w } else { 'not found' }))
+    }
+  }
+  if ($ModelPath) {
+    Write-Host ''
+    if (Test-Path -LiteralPath $ModelPath) {
+      $len = (Get-Item -LiteralPath $ModelPath).Length
+      $shards = 1
+      if ($ModelPath -match '-0*1-of-0*(\d+)\.gguf$') {
+        $tot = [int]$Matches[1]; $len = 0
+        $miss = @()
+        for ($i = 1; $i -le $tot; $i++) {
+          $sp = $ModelPath -replace '-0*1-of-(0*\d+)\.gguf$', ('-{0:D5}-of-$1.gguf' -f $i)
+          if (Test-Path -LiteralPath $sp) { $len += (Get-Item -LiteralPath $sp).Length } else { $miss += $sp }
+        }
+        $shards = $tot
+        if ($miss.Count -gt 0) { Write-Host ('  model: missing shard(s): {0}' -f ($miss -join '; ')); $problems++ }
+      }
+      Write-Host ('  model: {0:N1} GiB in {1} file(s)' -f ($len / 1GB), $shards)
+      try { $os = Get-CimInstance Win32_OperatingSystem; if (($os.TotalVisibleMemorySize * 1KB) -lt $len * 1.1) { Write-Host '  warning: RAM is smaller than the model; with --cpu-moe the experts live in host memory and the OS will page.'; } } catch { }
+    } else { Write-Host ('  model not found: {0}' -f $ModelPath); $problems++ }
+  }
+  Write-Host ''
+  if ($problems -eq 0) { Write-Host 'doctor: no blocking problem found' } else { Write-Host ('doctor: {0} problem(s) found' -f $problems) }
+  return $problems
+}
+
+function New-CieContext {
+  param([string]$Url, [string]$Token, [int[]]$Pids, [string]$Luid, [scriptblock]$Say)
+  $ctx = @{
+    Url = $Url; Token = $Token; Pids = $Pids; RootPid = $Pids[0]; Luid = $Luid; Auto = $null; JsonLog = $null; TokenFile = $null
+    Http = (New-CieHttpClient 60); HttpLong = (New-CieHttpClient 1800)
+    SampleMs = 250
+    Say = $Say
+  }
+  $sw = [System.Diagnostics.Stopwatch]::StartNew()
+  $ctx.Now = { $sw.Elapsed.TotalSeconds }.GetNewClosure()
+  $ctx.Sleep = { param([double]$s) Start-Sleep -Milliseconds ([int]($s * 1000)) }
+  $ctx.ReadOwn = { Read-CieOwnVram $ctx.Pids }.GetNewClosure()
+  $ctx.ReadAdapter = { param($luid) Read-CieAdapter $luid }
+  return $ctx
+}
+
+function Start-CieServerProcess {
+  param([string]$Exe, [string[]]$ServerArgs, [string]$Token, [string]$OutFile, [string]$ErrFile)
+  $oldPath = $env:PATH; $oldTok = $env:LLAMA_MOE_CACHE_TOKEN
+  try {
+    $hip = @(Get-CieHipBinDirs)
+    if ($hip.Count -gt 0) { $env:PATH = ($hip -join ';') + ';' + $env:PATH }   # only this process and its children
+    $env:LLAMA_MOE_CACHE_TOKEN = $Token
+    $p = Start-Process -FilePath $Exe -ArgumentList (ConvertTo-CieArgString $ServerArgs) -WorkingDirectory (Split-Path -Parent $Exe) -RedirectStandardOutput $OutFile -RedirectStandardError $ErrFile -WindowStyle Hidden -PassThru
+    $null = $p.Handle   # keeps the exit code readable in PS 5.1
+    return $p
+  } finally {
+    $env:PATH = $oldPath
+    if ($null -eq $oldTok) { Remove-Item Env:\LLAMA_MOE_CACHE_TOKEN -ErrorAction SilentlyContinue } else { $env:LLAMA_MOE_CACHE_TOKEN = $oldTok }
+  }
+}
+
+function Get-CieRunPlan {
+  # builds the server command line and the configuration of the run from the parameters (no side effects)
+  param([hashtable]$P)
+  $extra = @(Split-CieArgString $P.ServerArgs)
+  foreach ($bad in @('--port', '--host', '--moe-cache-mib', '--moe-cache-max-mib', '--endpoint-moe-cache', '-m', '--model', '--sleep-idle-seconds', '--cpu-moe', '-cmoe')) {
+    if (Test-CieArgPresent $extra @($bad)) { throw ("do not pass $bad in -ServerArgs: cie.ps1 sets it (see docs/cie/auto-config.md)") }
+  }
+  $ctxV = Get-CieArgValue $extra @('-c', '--ctx-size'); $ctx = $P.Context; if ($ctxV) { $ctx = [int]$ctxV }
+  $npV = Get-CieArgValue $extra @('-np', '--parallel'); $np = $P.Parallel; if ($npV) { $np = [int]$npV }
+  $ubV = Get-CieArgValue $extra @('-ub', '--ubatch-size'); $ub = $P.UBatch; if ($ubV) { $ub = [int]$ubV }
+  if ($ub -le 0) { $ub = 512 }   # the server default
+  $devV = Get-CieArgValue $extra @('-dev', '--device'); $dev = $P.Device; if ($devV) { $dev = $devV }
+  $budget = $P.VramBudgetMiB
+  $margin = $P.MarginMiB
+  $ceiling = $P.CacheMaxMiB
+  if ($ceiling -le 0) { $ceiling = [math]::Max(0, $budget - $margin) }
+  $initial = if ($P.Auto) { $P.InitialCacheMiB } else { $P.CacheMiB }
+  if ($initial -gt $ceiling) { $initial = $ceiling }
+  if ($initial -lt 64) { $initial = 64 }
+  if ($ceiling -lt $initial) { $ceiling = $initial }
+  $al = New-Object System.Collections.Generic.List[string]
+  $al.AddRange([string[]]@('-m', $P.Model, '-ngl', '99', '--cpu-moe', '--moe-cache-mib', [string]$initial, '--moe-cache-max-mib', [string]$ceiling, '--endpoint-moe-cache', '--host', '127.0.0.1', '--port', [string]$P.Port, '--no-webui'))
+  if (-not (Test-CieArgPresent $extra @('-c', '--ctx-size'))) { $al.AddRange([string[]]@('-c', [string]$ctx)) }
+  if (-not (Test-CieArgPresent $extra @('-np', '--parallel'))) { $al.AddRange([string[]]@('-np', [string]$np)) }
+  if ($P.UBatch -gt 0 -and -not (Test-CieArgPresent $extra @('-ub', '--ubatch-size'))) { $al.AddRange([string[]]@('-ub', [string]$P.UBatch)) }
+  if ($dev -and -not (Test-CieArgPresent $extra @('-dev', '--device'))) { $al.AddRange([string[]]@('-dev', $dev)) }
+  if ($P.Mtp -and -not (Test-CieArgPresent $extra @('--spec-type'))) { $al.AddRange([string[]]@('--spec-type', 'draft-mtp', '--spec-draft-n-max', '1')) }
+  if ($extra.Count -gt 0) { $al.AddRange([string[]]$extra) }
+  return @{ Args = $al.ToArray(); Context = $ctx; Parallel = $np; Ubatch = $ub; Initial = $initial; Ceiling = $ceiling; Budget = $budget; Margin = $margin }
+}
+
+function Invoke-CieRun {
+  param([hashtable]$P)
+  if (-not $P.Model) { throw '-Model is required' }
+  if ($P.VramBudgetMiB -le 0) { throw '-VramBudgetMiB is required (for example 12288)' }
+  if (-not $P.Auto -and $P.CacheMiB -le 0) { throw 'without -Auto, give the fixed cache size with -CacheMiB' }
+  if ($P.Elastic -and $P.Detach) { throw '-Elastic needs the script to stay attached; do not combine it with -Detach' }
+  $plan = Get-CieRunPlan $P
+  $exe = Find-CieServer $P.Server
+  if ($plan.Budget -lt ($plan.Margin + 64)) { throw ("the budget {0} MiB is not larger than the margin {1} MiB" -f $plan.Budget, $plan.Margin) }
+  if ($P.DryRun) {
+    Write-Host '== dry run: nothing is started =='
+    Write-Host ('server:  {0}' -f $(if ($exe) { $exe } else { '<llama-server.exe not found: pass -Server or set CIE_SERVER>' }))
+    Write-Host ('command: llama-server {0}' -f (ConvertTo-CieArgString $plan.Args))
+    Write-Host 'env:     LLAMA_MOE_CACHE_TOKEN=<random per-launch token, 48 hex chars>; HIP SDK bin directory prepended to PATH for the child only'
+    Write-Host ('plan:    budget {0:N0} MiB, margin {1:N0} MiB, initial cache {2:N0} MiB, ceiling {3:N0} MiB, ubatch {4}, parallel {5}, context {6}' -f $plan.Budget, $plan.Margin, $plan.Initial, $plan.Ceiling, $plan.Ubatch, $plan.Parallel, $plan.Context)
+    if ($P.Auto) { Write-Host ('         auto: warm-up of {0} prompt tokens + {1} decoded tokens per iteration; grow by (budget - sampled peak - margin) * 0.9, shrink when over; at most {2} iterations' -f ($plan.Ubatch + 64), $P.WarmupDecode, $P.MaxIterations) }
+    if ($P.Elastic) { Write-Host ('         elastic: low-water {0} MiB, high-water {1} MiB, dwell {2}s, min interval {3}s, shrink interval {4}s, max step {5} MiB, poll {6}s' -f $P.LowWaterMiB, $P.HighWaterMiB, $P.DwellSec, $P.MinIntervalSec, $P.ShrinkIntervalSec, $P.MaxStepMiB, $P.PollSec) }
+    return 0
+  }
+  if (-not $exe) { throw 'llama-server.exe not found: pass -Server or set CIE_SERVER' }
+  $listening = [System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners() | Where-Object { $_.Port -eq $P.Port }
+  if ($listening) { throw ("port {0} is already in use; pick another with -Port (measuring would otherwise attach to the wrong server)" -f $P.Port) }
+  $logDir = $P.LogDir
+  if (-not $logDir) { $logDir = Join-Path $env:LOCALAPPDATA ('cie\runs\' + (Get-Date -Format 'yyyyMMdd-HHmmss')) }
+  New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+  $token = New-CieToken
+  $say = { param($m) Write-Host $m }
+  $outF = Join-Path $logDir 'server.out.log'; $errF = Join-Path $logDir 'server.err.log'
+  Write-Host ('starting llama-server (logs in {0})' -f $logDir)
+  $proc = Start-CieServerProcess $exe $plan.Args $token $outF $errF
+  $ctx = $null
+  try {
+    $url = 'http://127.0.0.1:' + $P.Port
+    $luid = ''; if ($P.AdapterLuid) { $luid = ConvertTo-CieLuidKey $P.AdapterLuid }
+    $ctx = New-CieContext $url $token @($proc.Id) $luid $say
+    $ctx.JsonLog = Join-Path $logDir 'decisions.jsonl'
+    $ctx.Alive = { -not $proc.HasExited }.GetNewClosure()
+    $ctx.StopServer = {
+      $tree = @(Get-CieProcessTree $proc.Id)
+      foreach ($id in $tree) { try { Stop-Process -Id $id -Force -ErrorAction Stop } catch { } }
+      Write-Host ('stopped server process tree (pids {0})' -f ($tree -join ','))
+    }.GetNewClosure()
+    # wait for /health while watching the process
+    $deadline = (Get-Date).AddSeconds($P.StartTimeoutSec)
+    $ready = $false
+    while ((Get-Date) -lt $deadline) {
+      if ($proc.HasExited) { break }
+      $h = Invoke-CieHttp $ctx 'GET' '/health'
+      if ($h.status -eq 200) { $ready = $true; break }
+      Start-Sleep -Milliseconds 1000
+    }
+    if (-not $ready) {
+      $tail = ''
+      foreach ($f in @($errF, $outF)) { if (Test-Path -LiteralPath $f) { $tail += (Get-Content -LiteralPath $f -Tail 15 -ErrorAction SilentlyContinue) -join "`n" } }
+      if ($proc.HasExited) {
+        $ec = $proc.ExitCode
+        $hint = ''
+        if ($ec -eq -1073741515) { $hint = ' (0xC0000135, a DLL was not found: hipblas.dll or another HIP runtime DLL is not on PATH; run "cie.ps1 doctor")' }
+        elseif ($ec -eq -1073741701) { $hint = ' (0xC000007B, wrong-architecture or damaged DLL)' }
+        elseif ($tail -match 'out of memory|failed to allocate|hipMalloc') { $hint = ' (looks like an out-of-memory failure at load: the model, KV cache and compute buffers do not fit on the GPU even with the initial cache; lower -Context or -UBatch, or use a GPU with more memory)' }
+        throw ("llama-server exited during start with code {0}{1}`n--- last log lines ---`n{2}" -f $ec, $hint, $tail)
+      }
+      throw ("llama-server did not become healthy within {0}s`n--- last log lines ---`n{1}" -f $P.StartTimeoutSec, $tail)
+    }
+    $ctx.Pids = @(Get-CieProcessTree $proc.Id)
+    Write-Host ('server healthy (pids {0})' -f ($ctx.Pids -join ','))
+    $stopFile = $P.StopFile; if (-not $stopFile) { $stopFile = Join-Path $logDir 'stop' }
+    Write-Host ('stop file: {0}' -f $stopFile)
+    if ($P.Detach) { $tf = Join-Path $logDir 'token.txt'; Set-Content -LiteralPath $tf -Value $token -Encoding ASCII; $ctx.TokenFile = $tf }
+    $cfg = Get-CieSessionConfig $P $plan $stopFile
+    $code = Invoke-CieSession $ctx $cfg
+    return $code
+  } catch {
+    Write-Host ('[error] ' + $_.Exception.Message)
+    if ($null -ne $ctx -and $null -ne $ctx.StopServer) { & $ctx.StopServer } elseif ($proc -and -not $proc.HasExited) { try { Stop-Process -Id $proc.Id -Force } catch { } }
+    return 3
+  } finally {
+    foreach ($pc in $script:CieProcCounters.Values) { try { $pc.Dispose() } catch { } }
+    $script:CieProcCounters = @{}
+  }
+}
+
+function Get-CieSessionConfig {
+  param([hashtable]$P, [hashtable]$Plan, [string]$StopFile)
+  $slot = $Plan.Context
+  $auto = @{ Budget = $Plan.Budget; Margin = $Plan.Margin; Ceiling = $Plan.Ceiling; MinGrow = $P.MinGrowMiB; MaxIter = $P.MaxIterations; Ubatch = $Plan.Ubatch; NPredict = $P.WarmupDecode; Parallel = $Plan.Parallel; SlotContext = $slot }
+  $el = @{ Low = $P.LowWaterMiB; High = $P.HighWaterMiB; Dwell = $P.DwellSec; MinInterval = $P.MinIntervalSec; ShrinkInterval = $P.ShrinkIntervalSec; MaxStep = $P.MaxStepMiB; ShrinkPad = $P.ShrinkPadMiB; MinGrow = $P.ElasticMinGrowMiB; Ceiling = $Plan.Ceiling; Budget = $Plan.Budget; Margin = $Plan.Margin; Poll = $P.PollSec; StopFile = $StopFile; MaxRun = $P.MaxRunSec }
+  return @{ Auto = [bool]$P.Auto; Elastic = [bool]$P.Elastic; Detach = [bool]$P.Detach; OnExit = $P.OnExit; AutoCfg = $auto; ElasticCfg = $el }
+}
+
+# ---------------------------------------------------------------------------------------------------------------------
+# main
+# ---------------------------------------------------------------------------------------------------------------------
+
+function Show-CieHelp {
+  @'
+cie.ps1 - automatic memory configuration and elastic control for a CIE llama-server
+
+  doctor [-Model <gguf>] [-Server <llama-server.exe>]
+      GPUs, dedicated VRAM, HIP runtime DLLs, CPU, RAM, model size; prints remediation.
+
+  run -Model <gguf> -VramBudgetMiB N [-Auto] [-Elastic] [-DryRun] [options]
+      -Auto     closed loop: start small, measure the process VRAM during a warm-up, grow the cache to fit the budget
+      -Elastic  then watch free VRAM on the adapter and shrink/grow the cache when another workload moves
+      -DryRun   print the command and the plan, start nothing
+    options: -Context 8192 -Port 8080 -Device ROCm1 -UBatch 2048 -Parallel 1 -Mtp -ServerArgs "raw llama-server args"
+             -InitialCacheMiB 1024 -CacheMaxMiB N -MarginMiB 768 -MinGrowMiB 128 -MaxIterations 6 -WarmupDecode 48
+             -AdapterLuid 0x14837 -Server <exe> -LogDir <dir> -StartTimeoutSec 900 -Detach -OnExit stop|leave -StopFile <path>
+    elastic: -LowWaterMiB 1024 -HighWaterMiB 3072 -DwellSec 60 -MinIntervalSec 30 -ShrinkIntervalSec 5 -MaxStepMiB 2048
+             -ShrinkPadMiB 256 -ElasticMinGrowMiB 256 -PollSec 2 -MaxRunSec 0
+
+The budget is a measured, sampled target, not an enforced limit. Run with: powershell -NoProfile -ExecutionPolicy Bypass -File tools\cie\cie.ps1 ...
+'@ | Write-Host
+}
+
+if (-not $NoMain) {
+  $exit = 0
+  try {
+    switch ($Action) {
+      'doctor' { $n = Invoke-CieDoctor $Server $Model; $exit = if ($n -gt 0) { 1 } else { 0 } }
+      'run' {
+        $bound = @{}
+        foreach ($k in $PSBoundParameters.Keys) { $bound[$k] = $PSBoundParameters[$k] }
+        $pp = @{ Model = $Model; Server = $Server; VramBudgetMiB = $VramBudgetMiB; Context = $Context; Port = $Port; Auto = [bool]$Auto; Elastic = [bool]$Elastic; DryRun = [bool]$DryRun
+                 Device = $Device; UBatch = $UBatch; Parallel = $Parallel; Mtp = [bool]$Mtp; ServerArgs = $ServerArgs; CacheMiB = $CacheMiB; InitialCacheMiB = $InitialCacheMiB
+                 CacheMaxMiB = $CacheMaxMiB; MarginMiB = $MarginMiB; MinGrowMiB = $MinGrowMiB; MaxIterations = $MaxIterations; WarmupDecode = $WarmupDecode; AdapterLuid = $AdapterLuid
+                 StartTimeoutSec = $StartTimeoutSec; LogDir = $LogDir; Detach = [bool]$Detach; OnExit = $OnExit; StopFile = $StopFile; LowWaterMiB = $LowWaterMiB; HighWaterMiB = $HighWaterMiB
+                 DwellSec = $DwellSec; MinIntervalSec = $MinIntervalSec; ShrinkIntervalSec = $ShrinkIntervalSec; MaxStepMiB = $MaxStepMiB; ShrinkPadMiB = $ShrinkPadMiB
+                 ElasticMinGrowMiB = $ElasticMinGrowMiB; PollSec = $PollSec; MaxRunSec = $MaxRunSec }
+        if ($Rest -and $Rest.Count -gt 0) { throw ('unexpected arguments: {0}. Put raw llama-server arguments in -ServerArgs "..." (PowerShell 5.1 has no "--" separator).' -f ($Rest -join ' ')) }
+        $exit = Invoke-CieRun $pp
+      }
+      default { Show-CieHelp }
+    }
+  } catch {
+    Write-Host ('error: ' + $_.Exception.Message)
+    $exit = 1
+  }
+  exit $exit
+}
