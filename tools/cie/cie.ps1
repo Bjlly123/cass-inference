@@ -1240,8 +1240,8 @@ function Get-CieChildGpuEnv {
   $prefix = $Matches[1]; $phys = [string][int]$Matches[2]
   $envv = [ordered]@{ HIP_VISIBLE_DEVICES = $phys; CUDA_VISIBLE_DEVICES = $phys }
   # llama-server applies %PROGRAMDATA%\llama.cpp\config.ini and %APPDATA%\llama.cpp\config.ini at start (common/arg.cpp); such a file
-  # can name a model source or a router preset. The child gets both pointed at a new empty folder in this user's temp folder (which
-  # other accounts cannot write), so no config file is read whatever appears in the real locations after the launcher's check.
+  # can name a model source or a router preset. The child gets both pointed at a new empty folder in this user's temp folder, created
+  # with an access list for this user and SYSTEM only, so no config file is read whatever appears in the real locations later.
   # Windows may write caches there (Microsoft\Windows\Caches); the launcher deletes the folder after the server exits.
   # leftovers of earlier launches (a scanner can hold a cache file in the folder for a few seconds after the server exits, so the
   # removal at exit can fail): this launcher's own folders, older than one hour, are deleted here, best effort
@@ -1252,8 +1252,20 @@ function Get-CieChildGpuEnv {
   } catch { }
   try {
     $noCfg = Join-Path ([System.IO.Path]::GetTempPath()) ('cie-noconfig-' + [guid]::NewGuid().ToString('N'))
-    New-Item -ItemType Directory -Path $noCfg -ErrorAction Stop | Out-Null
-  } catch { return @{ ok = $false; error = ('the empty config folder for the server could not be created: ' + $_.Exception.Message) } }
+    # created with an explicit ACL that does not inherit from %TEMP% (which can be a shared folder): only this user and SYSTEM
+    $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+    $sys = New-Object System.Security.Principal.SecurityIdentifier([System.Security.Principal.WellKnownSidType]::LocalSystemSid, $null)
+    $acl = New-Object System.Security.AccessControl.DirectorySecurity
+    $acl.SetAccessRuleProtection($true, $false)
+    $inh = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
+    foreach ($sid in $me, $sys) { $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sid, 'FullControl', $inh, 'None', 'Allow'))) }
+    $acl.SetOwner($me)
+    $null = [System.IO.Directory]::CreateDirectory($noCfg, $acl)
+    # verify: no access rule for anyone else, and nothing inherited
+    $got = [System.IO.Directory]::GetAccessControl($noCfg)
+    $others = @($got.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | Where-Object { $_.IdentityReference -ne $me -and $_.IdentityReference -ne $sys })
+    if (-not $got.AreAccessRulesProtected -or $others.Count -gt 0) { throw ('its access list is not limited to this user (' + (($others | ForEach-Object { $_.IdentityReference.Value }) -join ', ') + ')') }
+  } catch { return @{ ok = $false; error = ('the empty config folder for the server could not be created with an access list limited to this user: ' + $_.Exception.Message) } }
   $envv['APPDATA'] = $noCfg; $envv['PROGRAMDATA'] = $noCfg
   return @{ ok = $true; child_name = ($prefix + '0'); env = $envv; physical = $phys }
 }

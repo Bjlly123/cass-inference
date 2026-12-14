@@ -569,7 +569,13 @@ try {
       $g = Get-GateText @{ Device = 'ROCm2' }
       $nc = $g.dev.Env['APPDATA']
       Assert-That ($nc -and $g.dev.Env['PROGRAMDATA'] -eq $nc -and $nc -ne $env:APPDATA -and (Test-Path -LiteralPath $nc -PathType Container) -and -not (Get-ChildItem -LiteralPath $nc -Force)) 'isolated child: APPDATA and PROGRAMDATA point at a new empty folder (no llama.cpp config file can be read)'
-      if ($nc) { Remove-Item -LiteralPath $nc -Force -ErrorAction SilentlyContinue }
+      if ($nc) {
+        $acl = [System.IO.Directory]::GetAccessControl($nc)
+        $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        $ids = @($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | ForEach-Object { $_.IdentityReference.Value } | Sort-Object -Unique)
+        Assert-That ($acl.AreAccessRulesProtected -and -not ($ids | Where-Object { $_ -ne $me -and $_ -ne 'S-1-5-18' })) ('the config folder does not inherit and only this user and SYSTEM have access (' + ($ids -join ', ') + ')')
+        try { [System.IO.Directory]::Delete($nc, $true) } catch { }
+      }
       Assert-That ($null -eq $g.text -and $g.dev.Env['HIP_VISIBLE_DEVICES'] -eq '2' -and $g.dev.Env['CUDA_VISIBLE_DEVICES'] -eq '2') 'no mask in the parent: the child mask is the probe index itself (ROCm2 -> 2)'
       # model sources and router options: refused with one isolated GPU (the model comes only from -Model)
       foreach ($mo in @('-m other.gguf', '--model other.gguf', '--model=other.gguf', '--models-dir models', '--models-dir=models', '--models-preset p.ini', '--models-max 4', '--models-autoload', '--no-models-autoload', '--models-memory-margin 1', '-hf user/repo', '--hf-repo=user/repo', '-hfr user/repo', '-hff f.gguf', '--hf-file f.gguf', '-mu remote-model.gguf', '--model-url remote-model.gguf', '-dr user/model', '--docker-repo user/model', '--service-sock x.sock')) {
