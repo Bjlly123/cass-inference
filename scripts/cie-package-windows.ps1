@@ -42,7 +42,12 @@
 .PARAMETER AllowRuntime / RedistEvidence
   See above. Do not use without a written redistribution permission.
 .PARAMETER AllowDirty, AllowPathLeaks, AllowSourceMismatch
-  Dry-test escapes. Each one is written to BUILD-INFO.json under "overrides".
+  Dry-test escapes. Each one is written to BUILD-INFO.json under "overrides". AllowSourceMismatch also lifts the check
+  below that the commit being packaged is the commit the binaries were built from.
+  Build binding: the build script records the source commit in <BuildDir>\TOOLCHAIN.txt ("source:") each time it runs.
+  The packager refuses (BUILD_COMMIT_MISMATCH) when that commit is not the commit being packaged, when the build was made
+  from a tree with uncommitted changes, or when the build recorded no commit. BUILD-INFO.json records both commits.
+  Limit: this trusts TOOLCHAIN.txt; a build made by hand with cmake/ninja instead of the build script has none and is refused.
 #>
 [CmdletBinding()]
 param(
@@ -271,6 +276,20 @@ $tc = @{}
 $tcFile = Join-Path $BuildDir 'TOOLCHAIN.txt'
 if (Test-Path -LiteralPath $tcFile) { foreach ($l in [System.IO.File]::ReadAllLines($tcFile)) { if ($l -match '^([^:]+):\s+(.*)$') { $tc[$Matches[1].Trim()] = $Matches[2].Trim() } } }
 function Get-Tc([string]$k) { if ($tc.ContainsKey($k)) { return $tc[$k] } else { return '' } }
+# the commit the binaries were built from, as the build script recorded it, must be the commit that is packaged
+$buildSrc = Get-Tc 'source'
+$buildCommit = ''; $buildDirty = $false
+if ($buildSrc -match '^([0-9a-f]{40})(\s|$)') { $buildCommit = $Matches[1]; $buildDirty = ($buildSrc -match 'uncommitted') }
+if (-not $buildCommit) {
+    if ($AllowSourceMismatch) { $null = $overrides.Add('AllowSourceMismatch:no-build-commit') }
+    else { Fail 'BUILD_COMMIT_UNKNOWN' "TOOLCHAIN.txt in the build directory records no source commit ('$buildSrc'); rebuild with scripts\build-hip-windows.ps1 from a git checkout." }
+} elseif ($buildCommit -ne $commit) {
+    if ($AllowSourceMismatch) { $null = $overrides.Add("AllowSourceMismatch:build=$buildCommit") }
+    else { Fail 'BUILD_COMMIT_MISMATCH' "the binaries were built from commit $buildCommit but the source tree being packaged is at $commit. Package the commit that was built, or rebuild." }
+} elseif ($buildDirty) {
+    if ($AllowDirty) { $null = $overrides.Add('AllowDirty:build') }
+    else { Fail 'BUILD_FROM_DIRTY_TREE' "the build of commit $buildCommit was made from a tree with uncommitted changes, so the binaries are not that commit." }
+}
 $rocmRoot = (Get-Cache 'CMAKE_CXX_COMPILER') -replace '/', '\'
 $rocmVer = ''
 if ($rocmRoot) { $rr = Split-Path -Parent (Split-Path -Parent $rocmRoot); if ($rr) { $rocmVer = Split-Path -Leaf $rr } }
@@ -287,7 +306,7 @@ $binInfo = @($selected | ForEach-Object { [ordered]@{ file = "bin/$($_.Name)"; b
 $info = [ordered]@{
     package   = [ordered]@{ name = $pkgName; version = $Version; createdUtc = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'); tool = 'scripts/cie-package-windows.ps1' }
     source    = [ordered]@{ commit = $commit; tree = $tree; identity = $srcKind; cleanTree = (-not $dirty) }
-    build     = [ordered]@{ flags = $flags; buildDate = (Get-Tc 'date'); builtTargets = (Get-Tc 'built targets'); cpuCodePortable = ((Get-Cache 'GGML_NATIVE') -eq 'OFF') }
+    build     = [ordered]@{ builtFromCommit = $buildCommit; builtFromCleanTree = (-not $buildDirty); commitBoundToPackage = ($buildCommit -eq $commit); flags = $flags; buildDate = (Get-Tc 'date'); builtTargets = (Get-Tc 'built targets'); cpuCodePortable = ((Get-Cache 'GGML_NATIVE') -eq 'OFF') }
     toolchain = [ordered]@{ rocm = $rocmVer; hipClang = $clangVer; msvc = (Get-Tc 'msvc cl'); visualStudio = $vsName; cmake = (Get-Tc 'cmake'); ninja = (Get-Tc 'ninja') }
     binaries  = $binInfo
     externalImports = $extList
@@ -301,6 +320,12 @@ $info = [ordered]@{
 Write-LfFile (Join-Path $stage 'BUILD-INFO.json') ($info | ConvertTo-Json -Depth 8)
 
 # ---- README-BINARY.md --------------------------------------------------------------------------------------------------------
+$openmpOn = ((Get-Cache 'GGML_OPENMP') -ne 'OFF')
+$libompNote = if ($openmpOn) { "`n   The programs also import libomp140.x86_64.dll (Microsoft's OpenMP runtime). Microsoft does not allow it to be shipped separately, so it is not in this ZIP; it is present on many PCs that have Visual C++ runtimes. check-deps.ps1 (step 2) tells you if yours lacks it." } else { '' }
+$openmpLimit = if ($openmpOn) { '- This build uses OpenMP (libomp140.x86_64.dll, see step 1).' } else { @"
+- OpenMP is OFF in this build (GGML_OPENMP=OFF), so that no Microsoft OpenMP runtime has to be installed. CPU work uses the engine's own thread pool. In single runs on one machine (one model, 64 generated tokens, n=1) the build with OpenMP off was within about 0-5 % of an OpenMP build when the process had no CPU affinity restriction, and 5-10 % slower at --moe-cache-cpu-share 0 under an 8-core mask. These are not guarantees.
+- Restricted CPU affinity with --moe-cache-cpu-share 1.0 collapses. When the process is limited to a subset of the CPUs (for example by a job object, by "start /affinity", or by a launcher that sets a mask) AND --moe-cache-cpu-share is 1.0, decoding fell to about 0.6-1.4 tokens/s in the same single runs, versus tens of tokens/s without the mask. Cause: not established; the thread pool and restricted process affinity do not work well together. Do not restrict the CPU affinity of the server when you use --moe-cache-cpu-share above 0. With the default share 0 and no restriction, it was fine.
+"@ }
 $readme = @"
 # Cassiopeia Inference Engine (CIE) $Version - Windows x64, AMD HIP ($gpu)
 
@@ -314,7 +339,7 @@ Built for: $gpu only (for example Radeon RX 6800 / 6800 XT / 6900 XT / 6950 XT a
 1. A current AMD Radeon (Adrenalin) driver. It provides amdhip64_6.dll.
 2. The AMD HIP SDK for Windows, version $rocmVer (https://www.amd.com/en/developer/resources/rocm-hub/hip-sdk.html). It provides hipblas.dll and the rocBLAS libraries.
 3. The Microsoft Visual C++ Redistributable 2015-2022 (x64), the latest: https://aka.ms/vs/17/release/vc_redist.x64.exe
-   The programs also import libomp140.x86_64.dll (Microsoft's OpenMP runtime). Microsoft does not allow it to be shipped separately, so it is not in this ZIP; it is present on many PCs that have Visual C++ runtimes. check-deps.ps1 (step 2) tells you if yours lacks it.
+$libompNote
 
 ## 2. Check the package, without a GPU or a model
     powershell -NoProfile -ExecutionPolicy Bypass -File .\check-deps.ps1
@@ -336,6 +361,17 @@ Web UI: $uiNote.
 
 ## 5. CIE launcher
 CIE launcher (doctor / run / auto): $cieSlot.
+If tools\cie\cie.ps1 is in this ZIP, it can start the server, size the expert cache from a measured GPU-memory sample and resize it (experimental, see docs\cie\auto-config.md if present):
+    powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\cie\cie.ps1 doctor -Server .\bin\llama-server.exe
+    powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\cie\cie.ps1 run -Server .\bin\llama-server.exe -Model C:\models\model.gguf -VramBudgetMiB 12288 -Auto
+
+## 6. Known limitations (read before you rely on this build)
+$openmpLimit
+- AMD only, one GPU family: built for $gpu with AMD HIP SDK $rocmVer. The HIP SDK (hipblas.dll, rocBLAS) and the Radeon driver are prerequisites that this ZIP does not contain (step 1); Windows stops the program at start-up if hipblas.dll is not on PATH (check-deps.ps1 shows it first). A different SDK version is not covered.
+- No web UI: opening http://127.0.0.1:8080/ in a browser returns a JSON 404. The server API (/health, /completion, /v1/..., /moe-cache) is unchanged and is the supported way to use this build.
+- --moe-cache-cpu-share is experimental: it is off by default (0). It computes part of the expert-cache misses on the CPU. It has been measured on one machine and one model only, it grows host memory use with the number of distinct prompts, and it interacts badly with a restricted CPU affinity (above).
+- The runtime expert-cache resize (POST /moe-cache, needs --endpoint-moe-cache and a token) and the launcher tools\cie\cie.ps1 are experimental. The VRAM budget that the launcher uses is a sampled measurement, not an enforced limit.
+- Not signed, no installer, nothing is installed system-wide. Not tested on another Windows version or on another machine than the build machine.
 
 ## What is in this ZIP
 bin\ (programs and DLLs), LICENSE, THIRD_PARTY_NOTICES.md, licenses\ (license texts of the third-party code compiled in), BUILD-INFO.json (source commit and tree, build flags, toolchain versions, external DLL imports), SHA256SUMS.txt, check-deps.ps1, docs\cie\.
