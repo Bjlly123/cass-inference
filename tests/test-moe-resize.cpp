@@ -746,6 +746,7 @@ static void test_wait_done() {
             }
         });
         bool caught = false;
+        int finished_at_catch = -1;
         try {
             struct guard {
                 std::mutex & m; std::condition_variable & c; const std::vector<uint8_t> & s; const size_t & r;
@@ -754,10 +755,12 @@ static void test_wait_done() {
             throw std::runtime_error("a log callback threw while three reads were in flight");
         } catch (const std::runtime_error &) {
             caught = true;
+            finished_at_catch = finished.load(); // read when the scope has been left, before the join: a drain that returned early sees fewer than 3
         }
         CHECK(caught);
         workers.join(); // asserted after the join: nothing is read while a worker is still running
-        CHECK(finished.load() == 3); // and all three reads had completed before the catch ran (the scope left only when all states were set)
+        CHECK(finished_at_catch == 3); // all three reads had completed before the catch ran (the scope left only when all states were set)
+        CHECK(finished.load() == 3);
         CHECK(state[3] == 0);
     }
     // a read that failed (state 2) counts as done
