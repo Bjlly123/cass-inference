@@ -2969,7 +2969,7 @@ void llama_context::output_reorder() {
 // rebuild the MoE cache at a new size on the live context
 // the cache is released and built again with the KV cache and the model kept, between two decodes
 // the order is: graph results, scheduler, then the cache, so that nothing refers to a tensor of the released cache
-// the old and the new device buffers never exist together; the new cache starts empty, so the first requests after a resize pay the misses again
+// the old and the new device buffers never exist together; the new cache starts with the most valuable experts of the old one, taken from the host copy of the model (LLAMA_MOE_RESIZE_KEEP=0: empty)
 // not thread-safe with decode: the caller runs it between two decodes
 // no exception leaves this function: if the state after an exception is unknown the context is marked unusable
 int32_t llama_context::moe_cache_resize(size_t size) {
@@ -3009,6 +3009,24 @@ int32_t llama_context::moe_cache_resize(size_t size) {
         const size_t old_req = cparams.moe_cache_size;
         const int64_t t0 = ggml_time_us();
 
+        // the experts the new cache starts with: LLAMA_MOE_RESIZE_KEEP=0 gives an empty cache, LLAMA_MOE_RESIZE_VERIFY=1 compares the bytes of the kept experts
+        // taken before the release (which can run up to three times) from the cache that is still installed, a failure here only means a cold cache
+        const bool keep   = llama_moe_resize_keep_enabled(std::getenv("LLAMA_MOE_RESIZE_KEEP"));
+        const char * ver  = std::getenv("LLAMA_MOE_RESIZE_VERIFY");
+        const bool verify = ver != nullptr && *ver != '\0' && std::atoi(ver) != 0;
+        if (!keep) {
+            moe_keep.reset();
+        } else if (moe_cache) {
+            try {
+                moe_keep = std::make_unique<llama_moe_cache_snapshot>(moe_cache->snapshot(verify));
+            } catch (const std::exception & e) {
+                LLAMA_LOG_WARN("%s: could not record the experts of the MoE cache (%s), the new cache starts empty\n", __func__, e.what());
+                moe_keep.reset();
+            } catch (...) {
+                moe_keep.reset();
+            }
+        }
+
         llama_moe_resize_ops ops;
         ops.release = [this, &teardown_started]() {
             teardown_started = true;
@@ -3022,10 +3040,20 @@ int32_t llama_context::moe_cache_resize(size_t size) {
             cparams.moe_cache_size = 0;
             sched_need_reserve = true;
         };
-        ops.build = [this](size_t sz) {
+        ops.build = [this, verify](size_t sz) {
             if (sz > 0) {
                 moe_cache = std::make_unique<llama_moe_cache>(model, false, backend_ptrs, backend_buft, sz, cparams.moe_cache_cpu_share);
                 cparams.moe_cache_size = sz;
+                if (moe_keep) {
+                    // a failure here must not fail the build (that would roll the resize back): the cache just stays empty
+                    try {
+                        moe_cache->seed(*moe_keep, verify);
+                    } catch (const std::exception & e) {
+                        LLAMA_LOG_WARN("%s: could not fill the new MoE cache with the kept experts (%s), it starts empty\n", __func__, e.what());
+                    } catch (...) {
+                        LLAMA_LOG_WARN("%s: could not fill the new MoE cache with the kept experts, it starts empty\n", __func__);
+                    }
+                }
             }
             sched_need_reserve = true;
             try {
@@ -3038,6 +3066,11 @@ int32_t llama_context::moe_cache_resize(size_t size) {
         };
         const auto res = llama_moe_resize_run(ops, old_req, size);
         run_done = true;
+
+        // the record serves one cache: it stays only across a resize to no cache, for the next one
+        if (res.installed > 0) {
+            moe_keep.reset();
+        }
 
         moe_cache_unusable     = res.unusable;
         moe_resize_last_us     = ggml_time_us() - t0;

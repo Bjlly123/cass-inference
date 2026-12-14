@@ -2,6 +2,7 @@
 
 #include "ggml-backend.h"
 
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <vector>
@@ -39,6 +40,30 @@ enum llama_moe_cache_scale {
     LLAMA_MOE_CACHE_SCALE_WEIGHT,
     LLAMA_MOE_CACHE_SCALE_INPUT,
     LLAMA_MOE_CACHE_SCALE_COUNT,
+};
+
+// what a resize keeps of a cache (see llama_moe_cache::snapshot and seed): per cached layer, which experts were resident and the statistics that rank them
+// no expert bytes, the host copy of the model has them
+struct llama_moe_cache_snapshot {
+    struct layer {
+        int32_t il    = -1;
+        int64_t clock = 0;
+        std::vector<float>    crf;      // [n_expert] combined recency and frequency count of every expert, resident or not
+        std::vector<int64_t>  last_use; // [n_expert] layer clock at the last use, -1 if not used
+        std::vector<uint8_t>  resident; // [n_expert] 1 if the expert was in the cache
+        std::vector<uint64_t> hash;     // [n_expert*n_tensors] hash of the bytes of each resident expert on the device (only if requested), for the check after the seed
+    };
+    std::vector<layer> layers;
+};
+
+struct llama_moe_cache_seed_result {
+    size_t  resident  = 0; // resident experts of the snapshot
+    size_t  kept      = 0; // uploaded to the new cache
+    size_t  bytes     = 0; // uploaded
+    bool    verified  = false; // the check ran
+    size_t  checked   = 0; // expert tensors compared
+    size_t  mismatch  = 0; // of which different from the host bytes, or from the hash of the old device bytes
+    int64_t us        = 0;
 };
 
 // keeps recently and repeatedly used experts of host-resident MoE layers in a device buffer
@@ -84,6 +109,13 @@ public:
     void flush_uploads(ggml_backend_t backend);
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
+
+    // resize support: call snapshot() on the old cache between decodes (it brings the state of the device to the host), then seed() the new cache, before its first decode
+    // seed() uploads the most valuable resident experts of the snapshot that fit, from the host copy of the model, and gives them the statistics of the snapshot
+    // hash_experts: also hash the bytes of the resident experts on the device (slow, for check = true of seed)
+    // seed throws on a failure before it changed the lookup state, the cache is then as empty as a new one
+    llama_moe_cache_snapshot snapshot(bool hash_experts);
+    llama_moe_cache_seed_result seed(const llama_moe_cache_snapshot & snap, bool check);
 
 private:
     struct impl;

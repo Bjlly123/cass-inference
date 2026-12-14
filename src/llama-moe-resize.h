@@ -1,8 +1,10 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <string>
+#include <vector>
 
 // resizing the MoE expert cache of a live context, see llama_moe_cache_resize
 // the decision and the release-then-build sequence are kept free of any device so that they can be tested without one
@@ -40,3 +42,42 @@ struct llama_moe_resize_result {
 // if that throws: release, then build the previous size; if that throws too: release, then build no cache
 // never throws: the failures are in the result (an allocation failure while composing the error text is swallowed)
 llama_moe_resize_result llama_moe_resize_run(const llama_moe_resize_ops & ops, size_t old_size, size_t requested);
+
+// keeping the most valuable experts across a resize
+// a slot of the cache holds the exact bytes of one expert of one layer, so what survives a resize is the identity of the experts and the statistics that rank them:
+// the new cache is filled with them from the host copy of the model before the first decode
+// the selection and the slot assignment are free of any device so that they can be tested without one
+
+// LLAMA_MOE_RESIZE_KEEP: on unless it is "0" (unset or empty = on)
+bool llama_moe_resize_keep_enabled(const char * env);
+
+// the value of an expert: its combined recency and frequency count (crf) decayed by the tokens since its last use, with the half-life of the cache
+// a crf that is not positive (unused, or NaN) scores 0, an age that is not positive does not decay
+float llama_moe_resize_score(float crf, int64_t age, float half_life);
+
+// a resident expert of the old cache
+struct llama_moe_keep_candidate {
+    int32_t group;    // group of the new cache that caches its layer, a negative group is dropped
+    int32_t layer;
+    int32_t expert;
+    float   score;    // see llama_moe_resize_score
+    int64_t last_use; // layer clock at its last use
+};
+
+// a kept expert and the slot it gets in its group
+struct llama_moe_keep_slot {
+    int32_t group;
+    int32_t layer;
+    int32_t expert;
+    int32_t slot;
+    int64_t last_use;
+};
+
+// the experts to keep, at most capacity[group] per group: the highest scores first, ties go to the later last use, then the lower layer, then the lower expert
+// a candidate of a group outside capacity (or with capacity <= 0), or a duplicate of an expert already seen, is dropped
+// the result is ordered by group, layer, expert, and the slots of a group are 0, 1, 2, ... in that order: consecutive experts of a layer get consecutive slots
+std::vector<llama_moe_keep_slot> llama_moe_resize_select(const std::vector<llama_moe_keep_candidate> & candidates, const std::vector<int32_t> & capacity);
+
+// the order in which the kept experts of a group are put in the recency lists: the least recently used first (ties by slot)
+// returns indices into kept, of the entries of this group only
+std::vector<size_t> llama_moe_resize_recency_order(const std::vector<llama_moe_keep_slot> & kept, int32_t group);

@@ -352,6 +352,8 @@ private:
 
     llama_memory_ptr memory;
     llama_moe_cache_ptr moe_cache;
+    // what a resize keeps of the cache it releases (identities and statistics, not bytes), kept across a resize to no cache for the next one, see moe_cache_resize
+    std::unique_ptr<llama_moe_cache_snapshot> moe_keep;
     bool    moe_cache_capable = false; // created with a MoE cache: the graph and scheduler settings were decided for it
     int64_t moe_resizes = 0;           // successful run-time resizes
     int64_t moe_resize_fails = 0;

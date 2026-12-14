@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cmath>
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
@@ -240,12 +241,167 @@ static void test_unusable_and_exceptions() {
     }
 }
 
+// ---- which experts a resize keeps, and where they go
+
+static llama_moe_keep_candidate cand(int32_t group, int32_t layer, int32_t expert, float score, int64_t last_use = 0) {
+    return { group, layer, expert, score, last_use };
+}
+
+static void test_keep_switch_and_score() {
+    CHECK(llama_moe_resize_keep_enabled(nullptr));
+    CHECK(llama_moe_resize_keep_enabled(""));
+    CHECK(llama_moe_resize_keep_enabled("1"));
+    CHECK(llama_moe_resize_keep_enabled("2"));
+    CHECK(!llama_moe_resize_keep_enabled("0"));
+
+    CHECK(llama_moe_resize_score(4.0f, 0, 128.0f) == 4.0f);
+    CHECK(llama_moe_resize_score(4.0f, -5, 128.0f) == 4.0f);              // a clock that went back does not boost
+    CHECK(std::fabs(llama_moe_resize_score(4.0f, 128, 128.0f) - 2.0f) < 1e-6f); // one half-life
+    CHECK(std::fabs(llama_moe_resize_score(4.0f, 256, 128.0f) - 1.0f) < 1e-6f);
+    CHECK(llama_moe_resize_score(0.0f, 10, 128.0f) == 0.0f);
+    CHECK(llama_moe_resize_score(-1.0f, 10, 128.0f) == 0.0f);
+    CHECK(llama_moe_resize_score(std::nanf(""), 10, 128.0f) == 0.0f);
+    CHECK(llama_moe_resize_score(3.0f, 1000000000, 128.0f) == 0.0f);      // fully decayed
+    // an expert used more recently with fewer uses can beat an old heavy one
+    CHECK(llama_moe_resize_score(2.0f, 0, 128.0f) > llama_moe_resize_score(8.0f, 512, 128.0f));
+}
+
+static void test_keep_shrink() {
+    std::vector<llama_moe_keep_candidate> c = {
+        cand(0, 0, 5, 1.0f), cand(0, 0, 6, 9.0f), cand(0, 1, 2, 5.0f), cand(0, 1, 3, 7.0f), cand(0, 2, 0, 0.5f), cand(0, 2, 9, 3.0f),
+    };
+    const auto k = llama_moe_resize_select(c, { 3 });
+    CHECK(k.size() == 3);
+    // the three best: (0,6) 9, (1,3) 7, (1,2) 5, in slot order = layer then expert
+    CHECK(k.size() == 3 && k[0].layer == 0 && k[0].expert == 6 && k[0].slot == 0);
+    CHECK(k.size() == 3 && k[1].layer == 1 && k[1].expert == 2 && k[1].slot == 1);
+    CHECK(k.size() == 3 && k[2].layer == 1 && k[2].expert == 3 && k[2].slot == 2);
+    // consecutive experts of a layer have consecutive slots (the upload of a miss coalesces them)
+    CHECK(k.size() == 3 && k[2].expert == k[1].expert + 1 && k[2].slot == k[1].slot + 1);
+}
+
+static void test_keep_grow_and_zero() {
+    std::vector<llama_moe_keep_candidate> c = { cand(0, 3, 7, 2.0f), cand(0, 3, 1, 4.0f), cand(0, 0, 0, 1.0f) };
+    // grow: everything resident survives, the extra capacity stays empty
+    auto k = llama_moe_resize_select(c, { 100 });
+    CHECK(k.size() == 3);
+    CHECK(k.size() == 3 && k[0].layer == 0 && k[0].slot == 0 && k[1].layer == 3 && k[1].expert == 1 && k[1].slot == 1 && k[2].expert == 7 && k[2].slot == 2);
+    // the same capacity as residents
+    CHECK(llama_moe_resize_select(c, { 3 }).size() == 3);
+    // shrink to zero, or a group that does not exist any more
+    CHECK(llama_moe_resize_select(c, { 0 }).empty());
+    CHECK(llama_moe_resize_select(c, { -4 }).empty());
+    CHECK(llama_moe_resize_select(c, {}).empty());
+    CHECK(llama_moe_resize_select({}, { 10 }).empty());
+    // grow after a zero: no candidates, nothing kept
+    CHECK(llama_moe_resize_select({}, { 10, 10 }).empty());
+    // a negative or unknown group (a layer the new cache does not cache) is dropped
+    std::vector<llama_moe_keep_candidate> d = { cand(-1, 0, 0, 9.0f), cand(5, 0, 1, 9.0f), cand(0, 0, 2, 1.0f) };
+    k = llama_moe_resize_select(d, { 8 });
+    CHECK(k.size() == 1 && k[0].expert == 2);
+}
+
+static void test_keep_ties_and_garbage() {
+    // equal scores: the later last use, then the lower layer, then the lower expert
+    std::vector<llama_moe_keep_candidate> c = {
+        cand(0, 0, 1, 2.0f, 10), cand(0, 0, 2, 2.0f, 30), cand(0, 1, 0, 2.0f, 30), cand(0, 0, 3, 2.0f, 30),
+    };
+    auto k = llama_moe_resize_select(c, { 2 });
+    CHECK(k.size() == 2 && k[0].layer == 0 && k[0].expert == 2 && k[1].layer == 0 && k[1].expert == 3 && k[1].last_use == 30);
+    k = llama_moe_resize_select(c, { 3 });
+    CHECK(k.size() == 3 && k[2].layer == 1 && k[2].expert == 0); // the last-use-10 expert is the one left out
+    // the result does not depend on the order of the input
+    std::vector<llama_moe_keep_candidate> r(c.rbegin(), c.rend());
+    const auto k2 = llama_moe_resize_select(r, { 3 });
+    CHECK(k2.size() == k.size());
+    for (size_t i = 0; i < k.size() && i < k2.size(); ++i) {
+        CHECK(k[i].layer == k2[i].layer && k[i].expert == k2[i].expert && k[i].slot == k2[i].slot);
+    }
+    // NaN and negative scores rank last but a free slot still takes them
+    std::vector<llama_moe_keep_candidate> g = { cand(0, 0, 0, std::nanf("")), cand(0, 0, 1, -3.0f), cand(0, 0, 2, 0.25f) };
+    k = llama_moe_resize_select(g, { 1 });
+    CHECK(k.size() == 1 && k[0].expert == 2);
+    CHECK(llama_moe_resize_select(g, { 3 }).size() == 3);
+    // a duplicate of an expert is kept once
+    std::vector<llama_moe_keep_candidate> dup = { cand(0, 2, 2, 5.0f), cand(0, 2, 2, 5.0f), cand(0, 2, 3, 1.0f) };
+    k = llama_moe_resize_select(dup, { 3 });
+    CHECK(k.size() == 2 && k[0].slot == 0 && k[1].slot == 1);
+}
+
+static void test_keep_groups_and_order() {
+    // two devices: each group has its own capacity and its own slots from 0
+    std::vector<llama_moe_keep_candidate> c = {
+        cand(1, 20, 3, 8.0f, 5), cand(0, 1, 1, 4.0f, 7), cand(1, 20, 4, 6.0f, 9), cand(0, 1, 2, 5.0f, 3), cand(1, 21, 0, 1.0f, 1), cand(0, 2, 0, 9.0f, 2),
+    };
+    const auto k = llama_moe_resize_select(c, { 2, 1 });
+    CHECK(k.size() == 3);
+    CHECK(k.size() == 3 && k[0].group == 0 && k[0].layer == 1 && k[0].expert == 2 && k[0].slot == 0);
+    CHECK(k.size() == 3 && k[1].group == 0 && k[1].layer == 2 && k[1].expert == 0 && k[1].slot == 1);
+    CHECK(k.size() == 3 && k[2].group == 1 && k[2].layer == 20 && k[2].expert == 3 && k[2].slot == 0);
+    // a group that lost its capacity (it is not cached any more) keeps nothing while the other keeps its experts
+    const auto k0 = llama_moe_resize_select(c, { 0, 5 });
+    CHECK(k0.size() == 3);
+    for (const auto & e : k0) {
+        CHECK(e.group == 1);
+    }
+
+    // the order to put them in the recency lists: least recently used first, ties by slot, one group
+    const auto order0 = llama_moe_resize_recency_order(k, 0);
+    CHECK(order0.size() == 2 && order0[0] == 1 && order0[1] == 0); // last use 2 before 3
+    const auto order1 = llama_moe_resize_recency_order(k, 1);
+    CHECK(order1.size() == 1 && order1[0] == 2);
+    CHECK(llama_moe_resize_recency_order(k, 2).empty());
+    std::vector<llama_moe_keep_slot> tie = { { 0, 0, 0, 0, 5 }, { 0, 0, 1, 1, 5 }, { 0, 0, 2, 2, 4 } };
+    const auto ot = llama_moe_resize_recency_order(tie, 0);
+    CHECK(ot.size() == 3 && ot[0] == 2 && ot[1] == 0 && ot[2] == 1);
+}
+
+static void test_keep_scale() {
+    // a model-sized selection: 40 layers x 256 experts of which 3000 are resident, shrunk to 1000 slots
+    std::vector<llama_moe_keep_candidate> c;
+    uint32_t x = 12345;
+    for (int32_t l = 0; l < 40; ++l) {
+        for (int32_t e = 0; e < 256 && (int) c.size() < 3000; e += 3) {
+            x = x*1664525u + 1013904223u;
+            c.push_back(cand(0, l, e, (float) (x >> 8) / 1000.0f, (int64_t) (x & 1023)));
+        }
+    }
+    const auto k = llama_moe_resize_select(c, { 1000 });
+    CHECK(k.size() == 1000);
+    float worst_kept = 1e30f;
+    for (const auto & e : k) {
+        for (const auto & s : c) {
+            if (s.layer == e.layer && s.expert == e.expert) {
+                worst_kept = std::min(worst_kept, s.score);
+            }
+        }
+    }
+    size_t better_left_out = 0;
+    for (const auto & s : c) {
+        bool in = false;
+        for (const auto & e : k) {
+            in = in || (s.layer == e.layer && s.expert == e.expert);
+        }
+        better_left_out += !in && s.score > worst_kept;
+    }
+    CHECK(better_left_out == 0); // nothing left out beats something kept
+    for (size_t i = 0; i < k.size(); ++i) {
+        CHECK(k[i].slot == (int32_t) i);
+    }
+}
+
 int main() {
     test_check();
     test_shrink_grow();
     test_release_precedes_build();
     test_failures();
     test_unusable_and_exceptions();
+    test_keep_switch_and_score();
+    test_keep_shrink();
+    test_keep_grow_and_zero();
+    test_keep_ties_and_garbage();
+    test_keep_groups_and_order();
+    test_keep_scale();
 
     if (n_failed > 0) {
         fprintf(stderr, "test-moe-resize: %d check(s) failed\n", n_failed);

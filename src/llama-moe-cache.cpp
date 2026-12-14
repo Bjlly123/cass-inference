@@ -5,6 +5,7 @@
 #include "llama-memory.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
+#include "llama-moe-resize.h"
 
 #include "ggml-cpp.h"
 
@@ -1807,6 +1808,237 @@ struct llama_moe_cache::impl {
         return n;
     }
 
+    // upload the experts of layer l to their slots, consecutive experts going to consecutive slots are uploaded together
+    // returns the bytes uploaded; with flush = false the reads through the direct I/O reader stay queued in uploads, see flush_uploads
+    size_t upload_fills(ggml_backend_t backend, const group & g, const layer & l, const std::vector<moe_cache_lru::fill> & fl, bool flush = true) {
+        size_t bytes = 0;
+        for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+            const ggml_tensor * w    = l.experts[ip];
+            ggml_tensor       * bank = g.banks[ip];
+            const size_t expert_size = w->nb[2];
+            const bool use_reader    = reader && !pins.has(w);
+            for (size_t i = 0; i < fl.size();) {
+                size_t n = 1;
+                while (i + n < fl.size() && fl[i + n].expert == fl[i].expert + (int32_t) n && fl[i + n].slot == fl[i].slot + (int32_t) n) {
+                    n++;
+                }
+                const uint8_t * src = (const uint8_t *) w->data + fl[i].expert*expert_size;
+                if (use_reader) {
+                    uploads.push_back({ bank, fl[i].slot*expert_size, src, n*expert_size });
+                } else {
+                    ggml_backend_tensor_set_async(backend, bank, src, fl[i].slot*expert_size, n*expert_size);
+                }
+                bytes += n*expert_size;
+                for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
+                    if (ggml_tensor * scale_bank = g.scale_banks[ip][k]) {
+                        const int64_t rows = g.scale_rows[ip][k];
+                        const size_t scale_size = rows*sizeof(float);
+                        ggml_backend_tensor_set_async(backend, scale_bank, l.scales[ip][k].data() + fl[i].expert*rows, fl[i].slot*scale_size, n*scale_size);
+                        bytes += n*scale_size;
+                    }
+                }
+                i += n;
+            }
+        }
+
+        if (flush && !uploads.empty()) {
+            reader->upload(backend, uploads);
+            uploads.clear();
+        }
+        return bytes;
+    }
+
+    static uint64_t hash_bytes(const uint8_t * p, size_t n, uint64_t h = 14695981039346656037ull) {
+        for (size_t i = 0; i < n; ++i) {
+            h = (h ^ p[i])*1099511628211ull;
+        }
+        return h;
+    }
+
+    // resize: what the cache holds, for seed() of the cache that replaces it
+    // the host has the state of the cache after download(), the bytes of the experts are not read unless they are hashed for the check
+    llama_moe_cache_snapshot snapshot(bool hash_experts) {
+        llama_moe_cache_snapshot res;
+        for (group & g : groups) {
+            if (g.n_slots == 0) {
+                continue; // not cached, and its LRU was never initialized
+            }
+            download(g);
+            ggml_backend_synchronize(devices[g.id].backend);
+            const moe_cache_lru & lru = g.lru;
+            const size_t n_ip = g.ref.size();
+            for (int32_t il : g.layers) {
+                const int32_t * slots = lru.slot_map[il];
+                if (slots == nullptr) {
+                    continue;
+                }
+                llama_moe_cache_snapshot::layer sl;
+                sl.il    = il;
+                sl.clock = lru.clock[il];
+                sl.crf.assign(lru.crf.begin() + (size_t) il*lru.n_expert, lru.crf.begin() + (size_t) (il + 1)*lru.n_expert);
+                sl.last_use.assign(lru.last_use.begin() + (size_t) il*lru.n_expert, lru.last_use.begin() + (size_t) (il + 1)*lru.n_expert);
+                sl.resident.assign(lru.n_expert, 0);
+                if (hash_experts) {
+                    sl.hash.assign((size_t) lru.n_expert*n_ip, 0);
+                }
+                std::vector<uint8_t> buf;
+                for (int32_t e = 0; e < lru.n_expert; ++e) {
+                    const int32_t s = slots[e];
+                    if (s < 0 || s >= g.n_slots) {
+                        continue;
+                    }
+                    sl.resident[e] = 1;
+                    if (hash_experts) {
+                        for (size_t ip = 0; ip < n_ip; ++ip) {
+                            const size_t size = g.ref[ip]->nb[2];
+                            buf.resize(size);
+                            ggml_backend_tensor_get(g.banks[ip], buf.data(), (size_t) s*size, size);
+                            sl.hash[(size_t) e*n_ip + ip] = hash_bytes(buf.data(), size);
+                        }
+                    }
+                }
+                res.layers.push_back(std::move(sl));
+            }
+        }
+        return res;
+    }
+
+    // resize: fill the new, empty cache with the most valuable experts of the old one, see llama_moe_cache::seed
+    // the experts are copied from the host, exactly as a miss would be, then the lookup state is set to what the cache would have if it had held them
+    // nothing of the lookup state changes before every upload has been issued, so a failure leaves the cache empty
+    llama_moe_cache_seed_result seed(const llama_moe_cache_snapshot & snap, bool check) {
+        llama_moe_cache_seed_result res;
+        const int64_t t0 = ggml_time_us();
+
+        std::vector<int32_t> capacity(groups.size(), 0);
+        for (size_t ig = 0; ig < groups.size(); ++ig) {
+            if (groups[ig].n_slots > 0 && groups[ig].lru.n_filled == 0) {
+                capacity[ig] = groups[ig].n_slots;
+            }
+        }
+        std::vector<int32_t> snap_of(layers.size(), -1); // layer -> index in snap.layers
+        std::vector<llama_moe_keep_candidate> cands;
+        for (size_t is = 0; is < snap.layers.size(); ++is) {
+            const auto & sl = snap.layers[is];
+            for (uint8_t r : sl.resident) {
+                res.resident += r != 0;
+            }
+            if (sl.il < 0 || sl.il >= (int32_t) layers.size() || layers[sl.il].ig < 0 || capacity[layers[sl.il].ig] == 0) {
+                continue;
+            }
+            const int32_t ig = layers[sl.il].ig;
+            const size_t  ne = groups[ig].lru.n_expert;
+            if (sl.crf.size() != ne || sl.last_use.size() != ne || sl.resident.size() != ne) {
+                continue;
+            }
+            snap_of[sl.il] = (int32_t) is;
+            for (int32_t e = 0; e < (int32_t) ne; ++e) {
+                if (sl.resident[e]) {
+                    cands.push_back({ ig, sl.il, e, llama_moe_resize_score(sl.crf[e], sl.clock - sl.last_use[e], moe_cache_lru::crf_half_life), sl.last_use[e] });
+                }
+            }
+        }
+        const std::vector<llama_moe_keep_slot> kept = llama_moe_resize_select(cands, capacity);
+
+        // the uploads: one group at a time, one layer at a time (the experts of a layer in expert order, in consecutive slots)
+        std::vector<bool> used(devices.size(), false);
+        try {
+            for (size_t i = 0; i < kept.size();) {
+                size_t j = i;
+                while (j < kept.size() && kept[j].group == kept[i].group) {
+                    size_t k = j;
+                    std::vector<moe_cache_lru::fill> fl;
+                    for (; k < kept.size() && kept[k].group == kept[i].group && kept[k].layer == kept[j].layer; ++k) {
+                        fl.push_back({ kept[k].expert, kept[k].slot });
+                    }
+                    const group & g = groups[kept[i].group];
+                    res.bytes += upload_fills(devices[g.id].backend, g, layers[kept[j].layer], fl, false);
+                    j = k;
+                }
+                const group & g = groups[kept[i].group];
+                if (!uploads.empty()) {
+                    reader->upload(devices[g.id].backend, uploads);
+                    uploads.clear();
+                }
+                used[g.id] = true;
+                i = j;
+            }
+            for (size_t id = 0; id < devices.size(); ++id) {
+                if (used[id]) {
+                    ggml_backend_synchronize(devices[id].backend);
+                }
+            }
+        } catch (...) {
+            uploads.clear(); // the queued reads must not go to a later miss
+            throw;
+        }
+        res.kept = kept.size();
+
+        // the lookup state: the statistics of every expert of the cached layers, then the kept experts
+        for (size_t ig = 0; ig < groups.size(); ++ig) {
+            group & g = groups[ig];
+            if (capacity[ig] == 0) {
+                continue;
+            }
+            moe_cache_lru & lru = g.lru;
+            for (int32_t il : g.layers) {
+                if (snap_of[il] < 0) {
+                    continue;
+                }
+                const auto & sl = snap.layers[snap_of[il]];
+                std::copy(sl.crf.begin(),      sl.crf.end(),      lru.crf.begin()      + (size_t) il*lru.n_expert);
+                std::copy(sl.last_use.begin(), sl.last_use.end(), lru.last_use.begin() + (size_t) il*lru.n_expert);
+                lru.clock[il] = sl.clock;
+            }
+            for (size_t idx : llama_moe_resize_recency_order(kept, (int32_t) ig)) {
+                const auto & k = kept[idx];
+                const int32_t key = lru.make_key(k.layer, k.expert);
+                lru.key_of[k.slot]            = key;
+                lru.slot_map[k.layer][k.expert] = k.slot;
+                lru.n_filled++;
+                // the class of the CRF as of its last use, which is its CRF now
+                lru.move(k.slot, moe_cache_lru::class_of_crf(std::max(lru.crf[key], 1.0f)));
+            }
+            g.dev.host_newer = true;
+        }
+
+        if (check) {
+            res.verified = true;
+            std::vector<uint8_t> buf;
+            for (const auto & k : kept) {
+                const group & g = groups[k.group];
+                const layer & l = layers[k.layer];
+                const auto * sl = snap_of[k.layer] >= 0 ? &snap.layers[snap_of[k.layer]] : nullptr;
+                for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                    const size_t size = l.experts[ip]->nb[2];
+                    buf.resize(size);
+                    ggml_backend_tensor_get(g.banks[ip], buf.data(), (size_t) k.slot*size, size);
+                    bool same = memcmp(buf.data(), (const uint8_t *) l.experts[ip]->data + (size_t) k.expert*size, size) == 0;
+                    if (sl != nullptr && !sl->hash.empty()) {
+                        same = same && sl->hash[(size_t) k.expert*l.experts.size() + ip] == hash_bytes(buf.data(), size);
+                    }
+                    for (int c = 0; c < LLAMA_MOE_CACHE_SCALE_COUNT; ++c) {
+                        if (ggml_tensor * scale_bank = g.scale_banks[ip][c]) {
+                            const int64_t rows = g.scale_rows[ip][c];
+                            std::vector<float> sc(rows);
+                            ggml_backend_tensor_get(scale_bank, sc.data(), (size_t) k.slot*rows*sizeof(float), rows*sizeof(float));
+                            same = same && memcmp(sc.data(), l.scales[ip][c].data() + (size_t) k.expert*rows, rows*sizeof(float)) == 0;
+                        }
+                    }
+                    res.checked++;
+                    res.mismatch += !same;
+                }
+            }
+        }
+        res.us = ggml_time_us() - t0;
+        LLAMA_LOG_INFO("llama_moe_cache: seed: kept %zu of %zu resident experts, %.2f MiB uploaded, %.1f ms\n", res.kept, res.resident, res.bytes/1024.0/1024.0, res.us/1000.0);
+        if (check) {
+            LLAMA_LOG_INFO("llama_moe_cache: seed check: kept=%zu tensors checked=%zu mismatches=%zu (host bytes%s)\n", res.kept, res.checked, res.mismatch,
+                std::any_of(snap.layers.begin(), snap.layers.end(), [](const auto & sl) { return !sl.hash.empty(); }) ? " and the old device bytes" : "");
+        }
+        return res;
+    }
+
     bool copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph) {
         const auto it = layer_of.find(src);
         if (it == layer_of.end()) {
@@ -1882,41 +2114,8 @@ struct llama_moe_cache::impl {
             }
         }
 
-        // upload the missing experts, consecutive experts going to consecutive slots are uploaded together
-        size_t bytes = 0;
-        for (size_t ip = 0; ip < l.experts.size(); ++ip) {
-            const ggml_tensor * w    = l.experts[ip];
-            ggml_tensor       * bank = g.banks[ip];
-            const size_t expert_size = w->nb[2];
-            const bool use_reader    = reader && !pins.has(w);
-            for (size_t i = 0; i < fills.size();) {
-                size_t n = 1;
-                while (i + n < fills.size() && fills[i + n].expert == fills[i].expert + (int32_t) n && fills[i + n].slot == fills[i].slot + (int32_t) n) {
-                    n++;
-                }
-                const uint8_t * src = (const uint8_t *) w->data + fills[i].expert*expert_size;
-                if (use_reader) {
-                    uploads.push_back({ bank, fills[i].slot*expert_size, src, n*expert_size });
-                } else {
-                    ggml_backend_tensor_set_async(backend, bank, src, fills[i].slot*expert_size, n*expert_size);
-                }
-                bytes += n*expert_size;
-                for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
-                    if (ggml_tensor * scale_bank = g.scale_banks[ip][k]) {
-                        const int64_t rows = g.scale_rows[ip][k];
-                        const size_t scale_size = rows*sizeof(float);
-                        ggml_backend_tensor_set_async(backend, scale_bank, l.scales[ip][k].data() + fills[i].expert*rows, fills[i].slot*scale_size, n*scale_size);
-                        bytes += n*scale_size;
-                    }
-                }
-                i += n;
-            }
-        }
-
-        if (!uploads.empty()) {
-            reader->upload(backend, uploads);
-            uploads.clear();
-        }
+        // upload the missing experts
+        const size_t bytes = upload_fills(backend, g, l, fills);
 
         stats & st = ids.size() <= (size_t) 8*n_expert_used ? stats_small : stats_large;
         st.hits   += n_hit;
@@ -2122,6 +2321,14 @@ void llama_moe_cache::flush_uploads(ggml_backend_t backend) {
         pimpl->reader->upload(backend, pimpl->uploads);
         pimpl->uploads.clear();
     }
+}
+
+llama_moe_cache_snapshot llama_moe_cache::snapshot(bool hash_experts) {
+    return pimpl->snapshot(hash_experts);
+}
+
+llama_moe_cache_seed_result llama_moe_cache::seed(const llama_moe_cache_snapshot & snap, bool check) {
+    return pimpl->seed(snap, check);
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown() const {
