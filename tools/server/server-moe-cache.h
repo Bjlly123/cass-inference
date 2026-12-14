@@ -59,20 +59,23 @@ struct server_moe_cache_request {
     bool       ok = false;
     error_type type = ERROR_TYPE_INVALID_REQUEST; // set when !ok
     std::string message;                          // set when !ok
-    int64_t    mib = 0;                           // the requested size, set when ok
+    int64_t    mib = 0;                           // the requested size, set when ok and not save_seed
+    bool       save_seed = false;                 // {"save_seed": true}: write the seed file named at startup (LLAMA_MOE_CACHE_SEED_FILE), set when ok
 };
 
 // checks a POST /moe-cache request, in this order:
 //   - the endpoint must be enabled (--endpoint-moe-cache)
 //   - the control token must be set in the environment of the server (env_token, fail closed) and equal the header
-//   - the body must be {"mib": N} with N an integer >= 0
+//   - the body must be {"mib": N} with N an integer >= 0, or {"save_seed": true} when the server has a seed file (seed_file, from the environment at startup)
+//     the body never names a path: a request cannot make the server write anywhere but the file its operator chose
 //   - N must not exceed the ceiling (ceiling_mib), the token is not a grant to grow the cache past it
 inline server_moe_cache_request server_moe_cache_check_post(
         bool endpoint_enabled,
         const std::string & env_token,
         const std::map<std::string, std::string> & headers,
         const std::string & body,
-        int64_t ceiling_mib) {
+        int64_t ceiling_mib,
+        const std::string & seed_file = "") {
     server_moe_cache_request out;
     auto fail = [&out](error_type type, const char * message) {
         out.ok      = false;
@@ -96,6 +99,17 @@ inline server_moe_cache_request server_moe_cache_check_post(
         parsed = json::parse(body);
     } catch (const std::exception &) {
         return fail(ERROR_TYPE_INVALID_REQUEST, "Request body must be a JSON object {\"mib\": N}");
+    }
+    if (parsed.is_object() && parsed.contains("save_seed")) {
+        if (parsed.contains("mib") || parsed.size() != 1 || !parsed.at("save_seed").is_boolean() || !parsed.at("save_seed").get<bool>()) {
+            return fail(ERROR_TYPE_INVALID_REQUEST, "Request body must be exactly {\"save_seed\": true}");
+        }
+        if (seed_file.empty()) {
+            return fail(ERROR_TYPE_NOT_SUPPORTED, "save_seed disabled: LLAMA_MOE_CACHE_SEED_FILE is not set in the environment of the server");
+        }
+        out.ok        = true;
+        out.save_seed = true;
+        return out;
     }
     if (!parsed.is_object() || !parsed.contains("mib") || !parsed.at("mib").is_number_integer() || parsed.at("mib").get<int64_t>() < 0) {
         return fail(ERROR_TYPE_INVALID_REQUEST, "\"mib\" must be a whole number of MiB, 0 removes the cache");

@@ -1162,6 +1162,11 @@ extern "C" {
     // The string is valid until the next call on the same context
     LLAMA_API const char * llama_moe_cache_info(struct llama_context * ctx);
 
+    // [EXPERIMENTAL] writes the resident experts of the MoE cache and the statistics that rank them to a seed file (no expert bytes, a few hundred KiB)
+    // A context created with the environment variable LLAMA_MOE_CACHE_SEED_FILE set to such a file (made for the same model) fills its cache from it before the first decode
+    // Call between decodes. The file is written next to its final name and renamed. Returns the bytes written, or -1 (no cache, or the write failed); no exception is thrown
+    LLAMA_API int64_t llama_moe_cache_save_seed(struct llama_context * ctx, const char * path);
+
     // Token logits obtained from the last call to llama_decode()
     // The logits for which llama_batch.logits[i] != 0 are stored contiguously
     // in the order they have appeared in the batch.

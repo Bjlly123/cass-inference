@@ -1185,6 +1185,20 @@ static void test_moe_cache_post(testing & t) {
         t.assert_equal("requested size", (int64_t) 2048, r.mib);
     }
     t.assert_true("header name is matched without regard to case", check(true, "s3cret", lower, body).ok);
+    {
+        // the seed file: only {"save_seed": true}, with the token, and only when the operator named a file at startup; the body never carries a path
+        auto seed = [&](const std::map<std::string, std::string> & headers, const std::string & b, const std::string & file) {
+            return server_moe_cache_check_post(true, "s3cret", headers, b, 4096, file);
+        };
+        const auto ok = seed(good, "{\"save_seed\": true}", "seed.bin");
+        t.assert_true("save_seed is accepted with a seed file", ok.ok && ok.save_seed);
+        t.assert_true("save_seed needs the token", !seed(none, "{\"save_seed\": true}", "seed.bin").ok && !seed(wrong, "{\"save_seed\": true}", "seed.bin").ok);
+        t.assert_true("save_seed without a seed file is refused", !seed(good, "{\"save_seed\": true}", "").ok);
+        t.assert_true("save_seed false is refused", !seed(good, "{\"save_seed\": false}", "seed.bin").ok);
+        t.assert_true("save_seed with a path is refused", !seed(good, "{\"save_seed\": \"C:/x.bin\"}", "seed.bin").ok && !seed(good, "{\"save_seed\": true, \"path\": \"x\"}", "seed.bin").ok);
+        t.assert_true("save_seed with mib is refused", !seed(good, "{\"save_seed\": true, \"mib\": 10}", "seed.bin").ok);
+        t.assert_true("a resize is not a seed save", !check(true, "s3cret", good, body).save_seed);
+    }
     t.assert_true("0 removes the cache", check(true, "s3cret", good, "{\"mib\":0}").ok);
     t.assert_true("exactly the ceiling is accepted", check(true, "s3cret", good, "{\"mib\":4096}").ok);
 

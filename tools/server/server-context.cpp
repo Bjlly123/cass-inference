@@ -3452,6 +3452,21 @@ private:
                             n_processing_slots++;
                         }
                     }
+                    if (task.moe_cache_save_seed) {
+                        // the file is the one the operator named at startup, the request carries no path
+                        const int64_t n_bytes = llama_moe_cache_save_seed(ctx_tgt, task.moe_cache_seed_path.c_str());
+                        auto res = std::make_unique<server_task_result_moe_cache>();
+                        res->id   = task.id;
+                        res->data = {
+                            { "status",           n_bytes > 0 ? 1 : -1 },
+                            { "save_seed",        true },
+                            { "seed_bytes",       n_bytes },
+                            { "slots_processing", n_processing_slots },
+                        };
+                        SRV_INF("MoE cache seed file written: %lld bytes\n", (long long) n_bytes);
+                        queue_results.send(std::move(res));
+                        break;
+                    }
                     json before = json::parse_no_throw(llama_moe_cache_info(ctx_tgt));
                     size_t bytes = 0;
                     if (!server_moe_cache_mib_to_bytes(task.moe_cache_mib, bytes)) {
@@ -6778,10 +6793,12 @@ void server_routes::init_routes() {
     // concurrent POSTs are serialized by the task queue
     const std::string moe_cache_token = []() { const char * v = std::getenv("LLAMA_MOE_CACHE_TOKEN"); return std::string(v ? v : ""); }();
     const size_t moe_cache_ceiling = params.moe_cache_max_size > 0 ? params.moe_cache_max_size : params.moe_cache_size;
-    this->post_moe_cache = [this, moe_cache_token, moe_cache_ceiling](const server_http_req & req) {
+    // the seed file of POST {"save_seed": true}: only the operator can name it, and the same variable seeds the cache at the next start
+    const std::string moe_cache_seed_file = []() { const char * v = std::getenv("LLAMA_MOE_CACHE_SEED_FILE"); return std::string(v ? v : ""); }();
+    this->post_moe_cache = [this, moe_cache_token, moe_cache_ceiling, moe_cache_seed_file](const server_http_req & req) {
         // never wakes a sleeping server: the endpoint cannot be combined with idle sleep, and a refused request must not load the model
         auto res = create_response(true);
-        const auto check = server_moe_cache_check_post(params.endpoint_moe_cache, moe_cache_token, req.headers, req.body, (int64_t) (moe_cache_ceiling/(1024*1024)));
+        const auto check = server_moe_cache_check_post(params.endpoint_moe_cache, moe_cache_token, req.headers, req.body, (int64_t) (moe_cache_ceiling/(1024*1024)), moe_cache_seed_file);
         if (!check.ok) {
             res->error(format_error_response(check.message, check.type));
             return res;
@@ -6791,6 +6808,8 @@ void server_routes::init_routes() {
             server_task task(SERVER_TASK_TYPE_MOE_CACHE);
             task.id = rd.get_new_id();
             task.moe_cache_mib = check.mib;
+            task.moe_cache_save_seed = check.save_seed;
+            task.moe_cache_seed_path = moe_cache_seed_file;
             rd.post_task(std::move(task)); // normal priority: resizes run in arrival order and never overtake one another
         }
         auto result = rd.next(req.should_stop);
@@ -6806,7 +6825,8 @@ void server_routes::init_routes() {
         json data = result->to_json();
         if (data.value("status", 0) < 0) {
             // the context was left with the previous cache or without one, the state is in the response
-            json err = format_error_response("MoE cache resize failed, see \"after\" for the state of the cache", ERROR_TYPE_SERVER);
+            json err = format_error_response(data.value("save_seed", false) ? "MoE cache seed file could not be written (no cache, or the file could not be written)" :
+                "MoE cache resize failed, see \"after\" for the state of the cache", ERROR_TYPE_SERVER);
             err["moe_cache"] = data;
             res->error(err);
             return res;

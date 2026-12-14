@@ -1872,6 +1872,71 @@ struct llama_moe_cache::impl {
         return h;
     }
 
+    // what a seed file must have been made for: the model's layers and the shape of the experts of the layers that are cached, whatever the size of the cache
+    std::vector<uint64_t> identity() const {
+        std::vector<uint64_t> res = { (uint64_t) layers.size(), (uint64_t) n_expert_used };
+        std::vector<std::pair<int32_t, const group *>> cached;
+        for (const group & g : groups) {
+            for (int32_t il : g.layers) {
+                cached.emplace_back(il, &g);
+            }
+        }
+        std::sort(cached.begin(), cached.end(), [](const auto & a, const auto & b) { return a.first < b.first; });
+        for (const auto & [il, g] : cached) {
+            res.push_back((uint64_t) il);
+            res.push_back((uint64_t) g->ref.size());
+            for (const ggml_tensor * t : g->ref) {
+                res.push_back((uint64_t) t->type);
+                res.push_back((uint64_t) t->ne[0]);
+                res.push_back((uint64_t) t->ne[1]);
+                res.push_back((uint64_t) t->ne[2]);
+                res.push_back((uint64_t) t->nb[2]);
+            }
+        }
+        return res;
+    }
+
+    std::vector<uint8_t> save_seed() {
+        const llama_moe_cache_snapshot snap = snapshot(false);
+        if (snap.layers.empty()) {
+            return {};
+        }
+        llama_moe_seed_file f;
+        f.identity = identity();
+        for (const auto & sl : snap.layers) {
+            llama_moe_seed_layer l;
+            l.il       = sl.il;
+            l.clock    = sl.clock;
+            l.crf      = sl.crf;
+            l.last_use = sl.last_use;
+            l.resident = sl.resident;
+            f.layers.push_back(std::move(l));
+        }
+        return llama_moe_seed_encode(f);
+    }
+
+    bool load_seed(const uint8_t * data, size_t size, bool check, std::string & error, llama_moe_cache_seed_result * result) {
+        llama_moe_seed_file f;
+        if (!llama_moe_seed_decode(data, size, identity(), f, error)) {
+            return false;
+        }
+        llama_moe_cache_snapshot snap;
+        for (auto & l : f.layers) {
+            llama_moe_cache_snapshot::layer sl;
+            sl.il       = l.il;
+            sl.clock    = l.clock;
+            sl.crf      = std::move(l.crf);
+            sl.last_use = std::move(l.last_use);
+            sl.resident = std::move(l.resident);
+            snap.layers.push_back(std::move(sl));
+        }
+        const auto r = seed(snap, check);
+        if (result != nullptr) {
+            *result = r;
+        }
+        return true;
+    }
+
     // resize: what the cache holds, for seed() of the cache that replaces it
     // the host has the state of the cache after download(), the bytes of the experts are not read unless they are hashed for the check
     llama_moe_cache_snapshot snapshot(bool hash_experts) {
@@ -2365,6 +2430,18 @@ llama_moe_cache_snapshot llama_moe_cache::snapshot(bool hash_experts) {
 
 llama_moe_cache_seed_result llama_moe_cache::seed(const llama_moe_cache_snapshot & snap, bool check) {
     return pimpl->seed(snap, check);
+}
+
+std::vector<uint64_t> llama_moe_cache::identity() const {
+    return pimpl->identity();
+}
+
+std::vector<uint8_t> llama_moe_cache::save_seed() {
+    return pimpl->save_seed();
+}
+
+bool llama_moe_cache::load_seed(const uint8_t * data, size_t size, bool check, std::string & error, llama_moe_cache_seed_result * result) {
+    return pimpl->load_seed(data, size, check, error, result);
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown() const {

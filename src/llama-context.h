@@ -63,6 +63,7 @@ struct llama_context {
     // rebuild the MoE cache at a new size on the live context, see llama_moe_cache_resize
     int32_t moe_cache_resize(size_t size);
     const char * moe_cache_info();
+    int64_t moe_cache_save_seed(const char * path);
 
     const llama_model   & get_model()   const;
     const llama_cparams & get_cparams() const;
@@ -352,6 +353,9 @@ private:
 
     llama_memory_ptr memory;
     llama_moe_cache_ptr moe_cache;
+    // fills the new cache from the file named by LLAMA_MOE_CACHE_SEED_FILE, if there is one; any problem leaves the cache empty
+    void moe_cache_load_seed();
+
     // what a resize keeps of the cache it releases (identities and statistics, not bytes), kept across a resize to no cache for the next one, see moe_cache_resize
     std::unique_ptr<llama_moe_cache_snapshot> moe_keep;
     bool    moe_cache_capable = false; // created with a MoE cache: the graph and scheduler settings were decided for it

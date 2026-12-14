@@ -1,0 +1,36 @@
+# MoE cache seed file (warm start at launch)
+
+Status: **experimental**, off unless an environment variable names a file. Builds on the warm start of a resize ([moe-cache-resize.md](moe-cache-resize.md)).
+
+## What it does
+
+The first requests after a start pay for an empty expert cache: every expert the model selects is a miss and is uploaded from host memory or disk. A **seed file** records which experts were in the cache of an earlier run and how often and how recently each was used. A new run that points at the file fills its cache with the best of them before the first decode, using the same upload code as a miss and the same prepare, upload, commit steps as the resize warm start.
+
+The file holds no expert bytes (a few hundred KiB, one record per cached layer), so seeding is lossless: the bytes always come from the model that is loading. A file made for a different model of the same shape cannot corrupt anything, it only seeds the wrong experts, which cost some upload time and are evicted as usual.
+
+## Use
+
+| What | How |
+|---|---|
+| Name the file | Set `LLAMA_MOE_CACHE_SEED_FILE=<path>` in the environment of `llama-server` (or any program using the library). Read when a context with a cache is created. |
+| Load | Automatic at creation, if the file exists. A missing file is not an error (first run). A file made for another model or cache layout, a truncated or damaged file, or an upload failure logs a warning and leaves the cache empty. Loading never fails the creation of the context. |
+| Save (server) | With `--endpoint-moe-cache` and the control token: `POST /moe-cache` with the body `{"save_seed": true}` writes the cache's current state to the file named in the environment. The request carries no path, so it cannot write anywhere else. Without `LLAMA_MOE_CACHE_SEED_FILE` the request is refused. The answer is `{"status": 1, "save_seed": true, "seed_bytes": N, ...}`; `status` -1 is an error response. |
+| Save (library) | `int64_t llama_moe_cache_save_seed(ctx, path)`: bytes written, or -1. Call between decodes. The file is written under a temporary name and renamed. |
+| Check | `LLAMA_MOE_RESIZE_VERIFY=1` also compares every seeded slot with the host bytes after the load and logs `seed check: kept=N tensors checked=N mismatches=M`. |
+
+The log line `MoE cache seeded from <file>: N experts, X MiB, T ms` reports what was loaded. The load happens before the first request, so it lengthens the start by T.
+
+## What a file is made for
+
+The file records the number of layers, the layers whose experts the cache holds and the type and shape of those experts, not the size of the cache. A file made with a 7168 MiB cache seeds a 6144 MiB cache (the best-ranked experts that fit are kept), and a bigger cache keeps all of them. A different quantization, expert count or layer count makes the identity differ and the file is refused. A different fine-tune of the same shape is not detected.
+
+## Format
+
+Little endian: `"CIES"`, u32 version (1), u32 `n_identity`, u64 identity words, u32 layers, then per layer `i32 il, i64 clock, u32 n_expert, f32 crf[n_expert], i64 last_use[n_expert], u8 resident[n_expert]`, then a u64 FNV-1a hash of everything before it. The reader checks the hash first, then every length against the bytes that remain, and refuses anything else; it never reads outside the file or allocates more than the file can hold. Files are not portable to a big-endian host (refused by the check).
+
+## Limits
+
+- Not measured yet: the effect on the first request and the longer start are to be measured on the target machine.
+- Only experts that were resident when the file was saved are seeded, ranked by their decayed use count at save time.
+- The saved state is what the cache holds when the request arrives, not a long-run average: save after a representative warm-up.
+- A seed file that was saved by one run is read by the next. Nothing updates it automatically; saving is an explicit request.

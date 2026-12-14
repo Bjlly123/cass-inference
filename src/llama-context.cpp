@@ -21,6 +21,8 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -610,6 +612,9 @@ llama_context::llama_context(
 
         if (cparams.moe_cache_size > 0) {
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
+            if (!model.no_alloc()) {
+                moe_cache_load_seed();
+            }
         }
 
         // a context created with a MoE cache can be resized later, one created without cannot (the scheduler and the graph settings differ)
@@ -3098,6 +3103,79 @@ int32_t llama_context::moe_cache_resize(size_t size) {
     }
 }
 
+// the file of LLAMA_MOE_CACHE_SEED_FILE seeds the cache of a new context, see llama_moe_cache_save_seed
+// never fails the creation of the context: a missing, foreign or damaged file, or a failed upload, leaves the cache empty
+void llama_context::moe_cache_load_seed() {
+    const char * path = std::getenv("LLAMA_MOE_CACHE_SEED_FILE");
+    if (path == nullptr || *path == '\0' || !moe_cache) {
+        return;
+    }
+    try {
+        std::ifstream f(path, std::ios::binary | std::ios::ate);
+        if (!f) {
+            LLAMA_LOG_INFO("%s: no MoE cache seed file at %s yet, the cache starts empty\n", __func__, path);
+            return;
+        }
+        const std::streamoff size = f.tellg();
+        if (size <= 0 || size > (std::streamoff) 64*1024*1024) {
+            LLAMA_LOG_WARN("%s: MoE cache seed file %s has an unreasonable size (%lld bytes), the cache starts empty\n", __func__, path, (long long) size);
+            return;
+        }
+        std::vector<uint8_t> bytes((size_t) size);
+        f.seekg(0);
+        if (!f.read((char *) bytes.data(), size)) {
+            LLAMA_LOG_WARN("%s: could not read the MoE cache seed file %s, the cache starts empty\n", __func__, path);
+            return;
+        }
+        const char * ver = std::getenv("LLAMA_MOE_RESIZE_VERIFY");
+        const bool verify = ver != nullptr && *ver != '\0' && std::atoi(ver) != 0;
+        std::string error;
+        llama_moe_cache_seed_result r;
+        if (!moe_cache->load_seed(bytes.data(), bytes.size(), verify, error, &r)) {
+            LLAMA_LOG_WARN("%s: MoE cache seed file %s refused (%s), the cache starts empty\n", __func__, path, error.c_str());
+            return;
+        }
+        LLAMA_LOG_INFO("%s: MoE cache seeded from %s: %zu experts, %.1f MiB, %.1f ms\n", __func__, path, r.kept, r.bytes/1048576.0, r.us/1000.0);
+    } catch (const std::exception & e) {
+        LLAMA_LOG_WARN("%s: could not seed the MoE cache from %s (%s), the cache starts empty\n", __func__, path, e.what());
+    } catch (...) {
+        LLAMA_LOG_WARN("%s: could not seed the MoE cache from %s, the cache starts empty\n", __func__, path);
+    }
+}
+
+// no exception leaves this function
+int64_t llama_context::moe_cache_save_seed(const char * path) {
+    try {
+        if (path == nullptr || *path == '\0' || !moe_cache || moe_cache_unusable) {
+            return -1;
+        }
+        synchronize();
+        const std::vector<uint8_t> bytes = moe_cache->save_seed();
+        if (bytes.empty()) {
+            return -1;
+        }
+        const std::string tmp = std::string(path) + ".tmp";
+        {
+            std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+            if (!f || !f.write((const char *) bytes.data(), (std::streamsize) bytes.size()) || !f.flush()) {
+                f.close();
+                std::error_code ec;
+                std::filesystem::remove(tmp, ec);
+                return -1;
+            }
+        }
+        std::error_code ec;
+        std::filesystem::rename(tmp, path, ec);
+        if (ec) {
+            std::filesystem::remove(tmp, ec);
+            return -1;
+        }
+        return (int64_t) bytes.size();
+    } catch (...) {
+        return -1;
+    }
+}
+
 // the JSON is built without printf-style formatting: no fixed buffers, no locale (integers only), backend names escaped
 static void llama_json_append_string(std::string & out, const char * s) {
     out += '"';
@@ -4977,6 +5055,10 @@ int32_t llama_moe_cache_resize(llama_context * ctx, size_t size) {
 
 const char * llama_moe_cache_info(llama_context * ctx) {
     return ctx->moe_cache_info();
+}
+
+int64_t llama_moe_cache_save_seed(llama_context * ctx, const char * path) {
+    return ctx->moe_cache_save_seed(path);
 }
 
 float * llama_get_logits(llama_context * ctx) {

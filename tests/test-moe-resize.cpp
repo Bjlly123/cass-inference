@@ -470,6 +470,194 @@ static void test_seed_run() {
     }
 }
 
+// ---- the seed file
+
+static llama_moe_seed_file make_seed_file() {
+    llama_moe_seed_file f;
+    f.identity = { 40, 8, 2, 4, 1, 3, 2048, 512, 1024, 262144 };
+    for (int32_t il : { 0, 1, 5 }) {
+        llama_moe_seed_layer l;
+        l.il    = il;
+        l.clock = 1000 + il;
+        for (int e = 0; e < 16; ++e) {
+            l.crf.push_back(e % 4 == 0 ? 0.0f : 1.0f + (float) ((e*7 + il) % 11));
+            l.last_use.push_back(e % 4 == 0 ? -1 : 900 + e + il);
+            l.resident.push_back(e % 3 == 0 ? 1 : 0);
+        }
+        f.layers.push_back(l);
+    }
+    return f;
+}
+
+static std::vector<uint8_t> with_hash(std::vector<uint8_t> b) {
+    const uint64_t h = llama_moe_seed_hash(b.data(), b.size());
+    for (int i = 0; i < 8; ++i) {
+        b.push_back((uint8_t) (h >> (8*i)));
+    }
+    return b;
+}
+
+static void test_seed_file_roundtrip() {
+    const auto f = make_seed_file();
+    const auto bytes = llama_moe_seed_encode(f);
+    llama_moe_seed_file g;
+    std::string err;
+    CHECK(llama_moe_seed_decode(bytes.data(), bytes.size(), f.identity, g, err));
+    CHECK(g.identity == f.identity && g.layers.size() == 3);
+    for (size_t i = 0; i < g.layers.size() && i < f.layers.size(); ++i) {
+        CHECK(g.layers[i].il == f.layers[i].il && g.layers[i].clock == f.layers[i].clock);
+        CHECK(g.layers[i].crf == f.layers[i].crf && g.layers[i].last_use == f.layers[i].last_use && g.layers[i].resident == f.layers[i].resident);
+    }
+    // an empty cache (no layers) is a valid file
+    llama_moe_seed_file e;
+    e.identity = f.identity;
+    const auto eb = llama_moe_seed_encode(e);
+    CHECK(llama_moe_seed_decode(eb.data(), eb.size(), f.identity, g, err) && g.layers.empty());
+}
+
+static void test_seed_file_wrong_model() {
+    const auto f = make_seed_file();
+    const auto bytes = llama_moe_seed_encode(f);
+    llama_moe_seed_file g;
+    std::string err;
+    auto other = f.identity;
+    other[3] += 1; // a different shape
+    CHECK(!llama_moe_seed_decode(bytes.data(), bytes.size(), other, g, err) && g.layers.empty() && err.find("different model") != std::string::npos);
+    other = f.identity;
+    other.push_back(1); // a different number of layers
+    CHECK(!llama_moe_seed_decode(bytes.data(), bytes.size(), other, g, err));
+    other = f.identity;
+    other.pop_back();
+    CHECK(!llama_moe_seed_decode(bytes.data(), bytes.size(), other, g, err));
+    CHECK(!llama_moe_seed_decode(bytes.data(), bytes.size(), {}, g, err));
+}
+
+static void test_seed_file_damaged() {
+    const auto f = make_seed_file();
+    const auto bytes = llama_moe_seed_encode(f);
+    llama_moe_seed_file g;
+    std::string err;
+    // every truncation is refused (including the empty one and a null pointer)
+    for (size_t n = 0; n < bytes.size(); ++n) {
+        CHECK(!llama_moe_seed_decode(bytes.data(), n, f.identity, g, err) && g.layers.empty());
+    }
+    CHECK(!llama_moe_seed_decode(nullptr, 100, f.identity, g, err));
+    // every single changed byte is refused
+    for (size_t i = 0; i < bytes.size(); ++i) {
+        auto b = bytes;
+        b[i] ^= 0x5a;
+        CHECK(!llama_moe_seed_decode(b.data(), b.size(), f.identity, g, err));
+    }
+    // extra bytes after the hash
+    auto longer = bytes;
+    longer.push_back(0);
+    CHECK(!llama_moe_seed_decode(longer.data(), longer.size(), f.identity, g, err));
+
+    // files with a VALID hash but bad content: the parser must refuse them without reading out of bounds or allocating what the bytes cannot hold
+    auto body = bytes;
+    body.resize(body.size() - 8); // without the hash
+    auto put32 = [](std::vector<uint8_t> & b, size_t at, uint32_t v) { for (int i = 0; i < 4; ++i) b[at + i] = (uint8_t) (v >> (8*i)); };
+    const size_t n_id = f.identity.size();
+    const size_t at_layers = 4 + 4 + 4 + 8*n_id;           // n_layers
+    const size_t at_ne     = at_layers + 4 + 4 + 8;       // n_expert of the first layer
+    {
+        auto b = body; b[0] = 'X';
+        CHECK(!llama_moe_seed_decode(with_hash(b).data(), b.size() + 8, f.identity, g, err) && err.find("not a seed file") != std::string::npos);
+    }
+    {
+        auto b = body; put32(b, 4, 2);
+        const auto h = with_hash(b);
+        CHECK(!llama_moe_seed_decode(h.data(), h.size(), f.identity, g, err) && err.find("version") != std::string::npos);
+    }
+    {
+        auto b = body; put32(b, 8, 0xffffffffu); // identity length
+        const auto h = with_hash(b);
+        CHECK(!llama_moe_seed_decode(h.data(), h.size(), f.identity, g, err));
+    }
+    {
+        auto b = body; put32(b, at_layers, 0xffffffffu); // layer count
+        const auto h = with_hash(b);
+        CHECK(!llama_moe_seed_decode(h.data(), h.size(), f.identity, g, err));
+    }
+    {
+        auto b = body; put32(b, at_layers, 4); // one layer more than the bytes hold
+        const auto h = with_hash(b);
+        CHECK(!llama_moe_seed_decode(h.data(), h.size(), f.identity, g, err));
+    }
+    {
+        auto b = body; put32(b, at_layers, 2); // one layer fewer: trailing bytes
+        const auto h = with_hash(b);
+        CHECK(!llama_moe_seed_decode(h.data(), h.size(), f.identity, g, err));
+    }
+    {
+        auto b = body; put32(b, at_ne, 0xffffffffu); // n_expert
+        const auto h = with_hash(b);
+        CHECK(!llama_moe_seed_decode(h.data(), h.size(), f.identity, g, err));
+    }
+    {
+        auto b = body; put32(b, at_ne, 1u << 16); // within the cap but more than the bytes hold
+        const auto h = with_hash(b);
+        CHECK(!llama_moe_seed_decode(h.data(), h.size(), f.identity, g, err));
+    }
+    {
+        auto b = body; put32(b, at_layers + 4, 0xffffffffu); // negative layer index
+        const auto h = with_hash(b);
+        CHECK(!llama_moe_seed_decode(h.data(), h.size(), f.identity, g, err));
+    }
+    {
+        auto b = body; b[at_ne + 4 + 3] = 0xff; // a NaN or huge negative crf: the sign bit and exponent of crf[0]
+        b[at_ne + 4 + 2] = 0xff;
+        const auto h = with_hash(b);
+        CHECK(!llama_moe_seed_decode(h.data(), h.size(), f.identity, g, err));
+    }
+    {
+        auto b = body; b[at_ne + 4 + 16*4 + 16*8] = 2; // resident flag that is not 0 or 1
+        const auto h = with_hash(b);
+        CHECK(!llama_moe_seed_decode(h.data(), h.size(), f.identity, g, err));
+    }
+}
+
+static void test_seed_file_capacity() {
+    // a file with more resident experts than the cache has slots: the best ranked are kept (what seed() does with the file's layers)
+    const auto f = make_seed_file();
+    const auto bytes = llama_moe_seed_encode(f);
+    llama_moe_seed_file g;
+    std::string err;
+    CHECK(llama_moe_seed_decode(bytes.data(), bytes.size(), f.identity, g, err));
+    std::vector<llama_moe_keep_candidate> c;
+    size_t resident = 0;
+    for (const auto & l : g.layers) {
+        for (size_t e = 0; e < l.resident.size(); ++e) {
+            if (l.resident[e]) {
+                resident++;
+                c.push_back({ 0, l.il, (int32_t) e, llama_moe_resize_score(l.crf[e], l.clock - l.last_use[e], 128.0f), l.last_use[e] });
+            }
+        }
+    }
+    CHECK(resident == 18); // 6 per layer
+    const auto k = llama_moe_resize_select(c, { 5 });
+    CHECK(k.size() == 5);
+    float worst = 1e30f;
+    for (const auto & e : k) {
+        for (const auto & s : c) {
+            if (s.layer == e.layer && s.expert == e.expert) {
+                worst = std::min(worst, s.score);
+            }
+        }
+    }
+    size_t better_out = 0;
+    for (const auto & s : c) {
+        bool in = false;
+        for (const auto & e : k) {
+            in = in || (s.layer == e.layer && s.expert == e.expert);
+        }
+        better_out += !in && s.score > worst;
+    }
+    CHECK(better_out == 0);
+    CHECK(llama_moe_resize_select(c, { 100 }).size() == resident); // a bigger cache keeps all
+    CHECK(llama_moe_resize_select(c, { 0 }).empty());
+}
+
 int main() {
     test_check();
     test_shrink_grow();
@@ -484,6 +672,10 @@ int main() {
     test_keep_scale();
     test_plan();
     test_seed_run();
+    test_seed_file_roundtrip();
+    test_seed_file_wrong_model();
+    test_seed_file_damaged();
+    test_seed_file_capacity();
 
     if (n_failed > 0) {
         fprintf(stderr, "test-moe-resize: %d check(s) failed\n", n_failed);

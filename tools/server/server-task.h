@@ -250,6 +250,8 @@ struct server_task {
 
     // used by SERVER_TASK_TYPE_MOE_CACHE
     int64_t moe_cache_mib = 0; // new size of the cache in MiB (0 = remove it)
+    bool moe_cache_save_seed = false;  // write the seed file instead of resizing
+    std::string moe_cache_seed_path;   // the file, from the environment of the server
 
     // used by SERVER_TASK_TYPE_SET_LORA
     std::map<int, float> set_lora; // mapping adapter ID -> scale

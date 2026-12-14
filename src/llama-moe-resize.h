@@ -114,3 +114,29 @@ struct llama_moe_seed_ops {
 // upload, then sync, then commit; on any failure (the sync always runs) reset, so the cache is either fully seeded or fully empty
 // returns true if committed; on false, error says why. never throws
 bool llama_moe_seed_run(const llama_moe_seed_ops & ops, std::string & error);
+
+// a seed file: the resident experts of a cache and the statistics that rank them, kept on disk to warm the next start
+// no expert bytes (the model has them), so a file made for another model of the same shape only seeds the wrong experts: the bytes always come from the model that loads it
+// layout, little endian: "CIES", u32 version, u32 n_identity, u64 identity[n_identity], u32 n_layers, then per layer:
+//   i32 il, i64 clock, u32 n_expert, f32 crf[n_expert], i64 last_use[n_expert], u8 resident[n_expert]; at the end u64 FNV-1a hash of all the bytes before it
+struct llama_moe_seed_layer {
+    int32_t il    = -1;
+    int64_t clock = 0;
+    std::vector<float>   crf;
+    std::vector<int64_t> last_use;
+    std::vector<uint8_t> resident;
+};
+
+struct llama_moe_seed_file {
+    std::vector<uint64_t> identity; // what the cache was built for: the layers and the shapes of their experts, see llama_moe_cache::identity
+    std::vector<llama_moe_seed_layer> layers;
+};
+
+std::vector<uint8_t> llama_moe_seed_encode(const llama_moe_seed_file & f);
+
+// parses and checks bytes, never reads outside them, never allocates more than the bytes can hold
+// false and error set if they are not a complete, intact seed file of this version, or if the identity is not exactly the one given (a different model)
+bool llama_moe_seed_decode(const uint8_t * data, size_t size, const std::vector<uint64_t> & identity, llama_moe_seed_file & out, std::string & error);
+
+// FNV-1a 64
+uint64_t llama_moe_seed_hash(const uint8_t * data, size_t size, uint64_t h = 14695981039346656037ull);

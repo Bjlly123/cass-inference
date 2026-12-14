@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <string>
 #include <vector>
 
 struct llama_model;
@@ -116,6 +117,15 @@ public:
     // seed throws on a failure before it changed the lookup state, the cache is then as empty as a new one
     llama_moe_cache_snapshot snapshot(bool hash_experts);
     llama_moe_cache_seed_result seed(const llama_moe_cache_snapshot & snap, bool check);
+
+    // a seed file (see llama_moe_seed_encode): the resident experts and their statistics, for the next start
+    // identity: what a seed file must have been made for (the cached layers and the shapes of their experts, not the size of the cache)
+    std::vector<uint64_t> identity() const;
+    // brings the state of the devices to the host and encodes it; empty if there is nothing to save
+    std::vector<uint8_t> save_seed();
+    // seeds the cache from the bytes of a seed file; false and error set (the cache is untouched, cold) if the bytes are not a seed file made for this cache layout
+    // throws like seed() if the upload fails (the cache is then empty)
+    bool load_seed(const uint8_t * data, size_t size, bool check, std::string & error, llama_moe_cache_seed_result * result);
 
 private:
     struct impl;

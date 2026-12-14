@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <set>
 #include <tuple>
@@ -199,4 +200,162 @@ bool llama_moe_seed_run(const llama_moe_seed_ops & ops, std::string & error) {
         }
     }
     return !failed;
+}
+
+uint64_t llama_moe_seed_hash(const uint8_t * data, size_t size, uint64_t h) {
+    for (size_t i = 0; i < size; ++i) {
+        h = (h ^ data[i])*1099511628211ull;
+    }
+    return h;
+}
+
+namespace {
+
+struct seed_writer {
+    std::vector<uint8_t> out;
+    template <typename T> void put(T v) {
+        uint8_t b[sizeof(T)];
+        memcpy(b, &v, sizeof(T)); // little endian hosts only: the file is not portable to a big endian machine and the check of the magic/version/hash refuses it there
+        out.insert(out.end(), b, b + sizeof(T));
+    }
+    void raw(const void * p, size_t n) {
+        const uint8_t * b = (const uint8_t *) p;
+        out.insert(out.end(), b, b + n);
+    }
+};
+
+struct seed_reader {
+    const uint8_t * p;
+    size_t n;
+    size_t pos = 0;
+    bool ok = true;
+    size_t left() const { return n - pos; }
+    template <typename T> T get() {
+        T v{};
+        if (!ok || left() < sizeof(T)) {
+            ok = false;
+            return v;
+        }
+        memcpy(&v, p + pos, sizeof(T));
+        pos += sizeof(T);
+        return v;
+    }
+    bool raw(void * dst, size_t bytes) {
+        if (!ok || left() < bytes) {
+            ok = false;
+            return false;
+        }
+        memcpy(dst, p + pos, bytes);
+        pos += bytes;
+        return true;
+    }
+};
+
+constexpr uint32_t seed_version  = 1;
+constexpr uint32_t seed_max_layers = 4096;
+constexpr uint32_t seed_max_expert = 1u << 16;
+constexpr uint32_t seed_max_identity = 1u << 20;
+
+} // namespace
+
+std::vector<uint8_t> llama_moe_seed_encode(const llama_moe_seed_file & f) {
+    seed_writer w;
+    w.raw("CIES", 4);
+    w.put<uint32_t>(seed_version);
+    w.put<uint32_t>((uint32_t) f.identity.size());
+    for (uint64_t v : f.identity) {
+        w.put<uint64_t>(v);
+    }
+    w.put<uint32_t>((uint32_t) f.layers.size());
+    for (const auto & l : f.layers) {
+        const uint32_t ne = (uint32_t) l.resident.size();
+        w.put<int32_t>(l.il);
+        w.put<int64_t>(l.clock);
+        w.put<uint32_t>(ne);
+        // the three arrays have n_expert entries each, whatever the caller gave
+        for (uint32_t e = 0; e < ne; ++e) w.put<float>(e < l.crf.size() ? l.crf[e] : 0.0f);
+        for (uint32_t e = 0; e < ne; ++e) w.put<int64_t>(e < l.last_use.size() ? l.last_use[e] : -1);
+        for (uint32_t e = 0; e < ne; ++e) w.put<uint8_t>(l.resident[e] ? 1 : 0);
+    }
+    w.put<uint64_t>(llama_moe_seed_hash(w.out.data(), w.out.size()));
+    return w.out;
+}
+
+bool llama_moe_seed_decode(const uint8_t * data, size_t size, const std::vector<uint64_t> & identity, llama_moe_seed_file & out, std::string & error) {
+    auto fail = [&](const char * what) {
+        llama_moe_resize_set_error(error, what, false);
+        out = {};
+        return false;
+    };
+    try {
+        out = {};
+        if (data == nullptr || size < 4 + 4 + 4 + 4 + 8) {
+            return fail("seed file: too short");
+        }
+        // the hash first: a truncated or corrupt file is refused before anything in it is trusted
+        uint64_t want;
+        memcpy(&want, data + size - 8, 8);
+        if (llama_moe_seed_hash(data, size - 8) != want) {
+            return fail("seed file: checksum mismatch (truncated or corrupt)");
+        }
+        seed_reader r{ data, size - 8 };
+        char magic[4] = {};
+        r.raw(magic, 4);
+        if (memcmp(magic, "CIES", 4) != 0) {
+            return fail("seed file: not a seed file");
+        }
+        if (r.get<uint32_t>() != seed_version) {
+            return fail("seed file: unknown version");
+        }
+        const uint32_t n_id = r.get<uint32_t>();
+        if (!r.ok || n_id > seed_max_identity || (size_t) n_id*8 > r.left()) {
+            return fail("seed file: bad identity length");
+        }
+        std::vector<uint64_t> id(n_id);
+        for (uint32_t i = 0; i < n_id; ++i) {
+            id[i] = r.get<uint64_t>();
+        }
+        if (id != identity) {
+            return fail("seed file: made for a different model or cache layout");
+        }
+        const uint32_t n_layers = r.get<uint32_t>();
+        if (!r.ok || n_layers > seed_max_layers) {
+            return fail("seed file: bad layer count");
+        }
+        llama_moe_seed_file res;
+        res.identity = std::move(id);
+        for (uint32_t i = 0; i < n_layers; ++i) {
+            llama_moe_seed_layer l;
+            l.il    = r.get<int32_t>();
+            l.clock = r.get<int64_t>();
+            const uint32_t ne = r.get<uint32_t>();
+            if (!r.ok || ne > seed_max_expert || (size_t) ne*(4 + 8 + 1) > r.left()) {
+                return fail("seed file: bad layer record");
+            }
+            l.crf.resize(ne);
+            l.last_use.resize(ne);
+            l.resident.resize(ne);
+            r.raw(l.crf.data(), (size_t) ne*4);
+            r.raw(l.last_use.data(), (size_t) ne*8);
+            r.raw(l.resident.data(), ne);
+            if (!r.ok || l.il < 0) {
+                return fail("seed file: bad layer record");
+            }
+            for (uint32_t e = 0; e < ne; ++e) {
+                if (l.resident[e] > 1 || !(l.crf[e] >= 0.0f)) { // also NaN
+                    return fail("seed file: bad value");
+                }
+            }
+            res.layers.push_back(std::move(l));
+        }
+        if (r.left() != 0) {
+            return fail("seed file: trailing bytes");
+        }
+        out = std::move(res);
+        return true;
+    } catch (...) {
+        out = {};
+        llama_moe_resize_set_error(error, "seed file: out of memory", false);
+        return false;
+    }
 }
