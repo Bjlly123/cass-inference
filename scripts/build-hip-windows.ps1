@@ -54,6 +54,11 @@
 .PARAMETER Native
   Build CPU code with -march=native (GGML_NATIVE=ON). Default: OFF (portable).
 
+.PARAMETER NoOpenMP
+  Build without OpenMP (GGML_OPENMP=OFF). The default OpenMP build links the Microsoft LLVM OpenMP runtime
+  (libomp140.x86_64.dll), which Microsoft does not allow to be redistributed; without OpenMP the CPU code uses
+  ggml's own thread pool only and the binaries do not import it.
+
 .PARAMETER Targets
   CMake targets to build. A requested target that does not exist in the source
   tree is skipped with a warning (for example a test target that is absent from
@@ -76,6 +81,7 @@ param(
     [string]$GpuTargets = 'gfx1030',
     [int]$Jobs          = [Math]::Max(1, [int]([Environment]::ProcessorCount / 2)),
     [switch]$Native,
+    [switch]$NoOpenMP,
     [switch]$PrebuiltUi,
     [string[]]$Targets  = @('llama-server', 'llama-cli', 'llama-bench', 'test-moe-resize'),
     [string[]]$ExtraDefs = @()
@@ -169,7 +175,7 @@ $cfg = @(
     '-DGGML_HIP_NO_VMM=ON',
     '-DGGML_HIP_GRAPHS=ON',
     "-DGGML_NATIVE=$nativeFlag",
-    '-DGGML_OPENMP=ON',
+    "-DGGML_OPENMP=$(if ($NoOpenMP) { 'OFF' } else { 'ON' })",
     '-DLLAMA_BUILD_TESTS=ON',
     '-DLLAMA_BUILD_SERVER=ON',
     '-DLLAMA_OPENSSL=OFF',
@@ -190,6 +196,7 @@ $toolchain = @(
     "msvc cl:     $clText",
     "gpu targets: $GpuTargets",
     "GGML_NATIVE: $nativeFlag",
+    "GGML_OPENMP: $(if ($NoOpenMP) { 'OFF' } else { 'ON' })",
     "jobs:        $Jobs",
     "targets:     $($Targets -join ', ')",
     "ccache:      $(if (Get-Command ccache -ErrorAction SilentlyContinue) { 'found on PATH (cmake may use it)' } else { 'not found' })"
