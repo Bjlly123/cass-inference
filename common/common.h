@@ -735,6 +735,7 @@ struct common_params {
     bool models_autoload = true;        // automatically load models when requested via the router server
     std::string models_preset_hf = "";  // show a warning about remote presets on router loaded (if not empty)
     std::string service_sock     = "";  // router: UNIX socket of the service API, empty = disabled
+    bool standalone = false;           // single model on one device: no config files, no router, no extra devices (CLI only)
 
     bool log_json = false;
 

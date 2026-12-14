@@ -9,7 +9,7 @@ AMD's own system-requirements pages list the Radeon RX 6800 XT (RDNA2, `gfx1030`
 - HIP SDK 6.4.2: https://rocm.docs.amd.com/projects/install-on-windows/en/docs-6.4.2/reference/system-requirements.html
 - HIP SDK 7.2: https://rocm.docs.amd.com/projects/install-on-windows/en/docs-7.2/reference/system-requirements.html
 
-CIE was built and tested only with a HIP SDK 6.4 installation (below). On an RDNA2 card, install the **HIP SDK 6.4.2 for Windows 10 & 11**. It is the row "Windows 10 & 11 | 6.4.2 | HIP SDK" on AMD's download page, https://www.amd.com/en/developer/resources/rocm-hub/hip-sdk.html, whose download link goes through AMD's license page for `AMD-Software-PRO-Edition-25.Q3-Win10-Win11-For-HIP.exe`. A newer SDK is not covered by any CIE test.
+CIE was built and tested only with the HIP SDK 6.4.2 installation below. On an RDNA2 card, install the **HIP SDK 6.4.2 for Windows 10 & 11**. It is the row "Windows 10 & 11 | 6.4.2 | HIP SDK" on AMD's download page, https://www.amd.com/en/developer/resources/rocm-hub/hip-sdk.html, whose download link goes through AMD's license page for `AMD-Software-PRO-Edition-25.Q3-Win10-Win11-For-HIP.exe`. A newer SDK is not covered by any CIE test.
 
 ## What the binaries were built and measured with
 
@@ -21,7 +21,7 @@ One machine. Values read on 2026-12-14.
 | GPU | AMD Radeon RX 6800 XT, `gfx1030` (the machine has two; every test used one, `-dev ROCm1`) | Device Manager, `--list-devices` |
 | AMD driver | 32.0.21045.29003 (AMD Software 26.11.2) | `Win32_VideoController.DriverVersion`, installed programs |
 | HIP SDK, installed | `C:\Program Files\AMD\ROCm\6.4`; the installer components report version 6.4.0, installed 2026-12-04 | installed programs ("HIP SDK Core" and others) |
-| HIP SDK, point release | **not established** from the installed files. The components report 6.4.0 and the headers report HIP 6.4.50101; neither names a point release. AMD's download page offers 6.4.2 as the only 6.4 release for Windows 10, so 6.4.2 is likely but not confirmed. | |
+| HIP SDK, point release | **6.4.2, by installer package identity.** The SDK was installed from AMD's signed installer "AMD Software: PRO Edition 25.Q3" (file version 25.10.16.01, SHA-256 `db474a0436edecbc2234a8d38402f1bae1cbf5a50c7e9b93eb6c0a7e0eb9c81a`), the package of the "Windows 10 & 11 \| 6.4.2" row on AMD's download page (`AMD-Software-PRO-Edition-25.Q3-Win10-Win11-For-HIP.exe`). The installed files do not name the point release themselves: the components report 6.4.0 and the headers HIP 6.4.50101. The installer was not hash-compared with AMD's current download. | installer file properties and Authenticode signature |
 | HIP compiler (build time) | `hipcc --version`: HIP version 6.4.50101-9a6572ae7; clang version 20.0.0git (llvm-project 33ab2c2f7838239f1e2e5c06432bbb8d887e8cb2) | `hip/hip_version.h`, `hipcc --version` |
 | HIP runtime (run time) | `C:\Windows\System32\amdhip64_6.dll`, file version 10.0.3652.0, SHA-256 `8a8890f3fc40b9776e326d37b4598359935e509200516c180079746a3663982d`, installed by the graphics driver | the module list of the running `llama-server.exe` |
 | Other HIP DLLs loaded | `amd_comgr_2.dll` from `System32` (driver; SHA-256 `4a2d21da…`); `hipblas.dll`, `rocblas.dll`, `hipblaslt.dll` from the SDK's `bin` folder | module list |

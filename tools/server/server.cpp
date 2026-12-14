@@ -573,6 +573,7 @@ static server_http_res_ptr server_moe_cache_not_in_router(const server_http_req 
 }
 
 static int server_run_router(common_params & params, int argc, char ** argv, const server_run_opts & opts) {
+    GGML_ASSERT(!params.standalone && "--standalone never reaches router mode");
     SRV_INF("%s", "starting server in router mode. models will be automatically loaded on-demand\n");
 
     // note: this is guaranteed to out-live ctx_http and tools
@@ -958,10 +959,81 @@ static int server_run_instance(common_params & params, server_role & role, commo
 // entry points
 //
 
+// --standalone: one model from a local path on one device. Checked on the parsed parameters (CLI, environment
+// and, without --standalone on the command line, config files), before any download, router or model load.
+static bool server_standalone_refuse(const char * why) {
+    SRV_ERR("--standalone: %s\n", why);
+    return false;
+}
+
+static bool server_standalone_inputs_ok(const common_params & params, server_role & role) {
+    if (role.is_managed_by_router()) {
+        return server_standalone_refuse("this process was started as a router child, refusing");
+    }
+    if (params.model.path.empty()) {
+        return server_standalone_refuse("a local model path (-m) is required");
+    }
+    if (!params.model.url.empty() || !params.model.hf_repo.empty() || !params.model.docker_repo.empty()) {
+        return server_standalone_refuse("remote models (-mu, -hf, -dr) are refused, the router could start from them");
+    }
+    if (!params.models_preset.empty() || !params.models_dir.empty() || !params.service_sock.empty()) {
+        return server_standalone_refuse("router options (--models-preset, --models-dir, --service-sock) are refused");
+    }
+    return true;
+}
+
+static bool server_standalone_devices_ok(const common_params & params) {
+    if (params.devices.size() != 1 || params.devices[0] == nullptr) {
+        return server_standalone_refuse("exactly one device is required (-dev NAME)");
+    }
+    ggml_backend_dev_t dev = params.devices[0];
+    const auto type = ggml_backend_dev_type(dev);
+    if (type != GGML_BACKEND_DEVICE_TYPE_GPU && type != GGML_BACKEND_DEVICE_TYPE_IGPU) {
+        return server_standalone_refuse("the device must be a GPU");
+    }
+    // RPC devices are registered globally by --rpc, a model could be split onto them
+    for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_dev_get(i));
+        if (reg != nullptr && std::string(ggml_backend_reg_name(reg)) == "RPC") {
+            return server_standalone_refuse("RPC devices are refused");
+        }
+    }
+    for (ggml_backend_dev_t d : params.speculative.draft.devices) {
+        if (d != dev) {
+            return server_standalone_refuse("the draft model must use the same device (-devd)");
+        }
+    }
+    if (params.mmproj_device != nullptr && params.mmproj_device != dev) {
+        return server_standalone_refuse("the multimodal projector must use the same device (-mmdev)");
+    }
+    // a tensor override may name the buffer type of the device, a CPU or host buffer, nothing else
+    auto overrides_ok = [&](const std::vector<llama_model_tensor_buft_override> & ovs) {
+        for (const auto & ov : ovs) {
+            if (ov.buft == nullptr || ggml_backend_buft_is_host(ov.buft)) {
+                continue;
+            }
+            ggml_backend_dev_t od = ggml_backend_buft_get_device(ov.buft);
+            if (od != dev && (od == nullptr || ggml_backend_dev_type(od) != GGML_BACKEND_DEVICE_TYPE_CPU)) {
+                return false;
+            }
+        }
+        return true;
+    };
+    if (!overrides_ok(params.tensor_buft_overrides) || !overrides_ok(params.speculative.draft.tensor_buft_overrides)) {
+        return server_standalone_refuse("a tensor override (-ot) names a buffer type of another device");
+    }
+    SRV_INF("--standalone: one model on device %s, router mode disabled\n", ggml_backend_dev_name(dev));
+    return true;
+}
+
 static int server_run(common_params & params, int argc, char ** argv, server_role & role, const server_run_opts & opts) {
     // a resize changes the context that idle sleep destroys and creates again
     if (params.endpoint_moe_cache && params.sleep_idle_seconds >= 0) {
         SRV_ERR("%s", "--endpoint-moe-cache cannot be combined with --sleep-idle-seconds\n");
+        return 1;
+    }
+
+    if (params.standalone && (!server_standalone_inputs_ok(params, role) || !server_standalone_devices_ok(params))) {
         return 1;
     }
 
@@ -982,6 +1054,11 @@ static int server_run(common_params & params, int argc, char ** argv, server_rol
     }
 
     const server_role_type role_type = server_role_detect(params, role);
+
+    if (params.standalone && role_type != SERVER_ROLE_INSTANCE) {
+        SRV_ERR("%s", "--standalone: the server would not start as a single model instance, refusing\n");
+        return 1;
+    }
 
     // only an instance loads a model; the others must not touch the GPU, so skip the
     // device enumeration for them and the CUDA primary context stays uncreated

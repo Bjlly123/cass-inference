@@ -1224,10 +1224,8 @@ function Get-CieParentMaskText {
   $argEnv = @([Environment]::GetEnvironmentVariables('Process').Keys | ForEach-Object { [string]$_ } |
     Where-Object { $_ -match '(?i)^LLAMA_ARG_' -and $_ -match '(?i)DEVICE|OVERRIDE_TENSOR|RPC|_HF_|HF_REPO|HF_FILE|DOCKER|MODEL|SERVICE' -and [Environment]::GetEnvironmentVariable($_, 'Process') } | Sort-Object)
   if ($argEnv.Count -gt 0) { return ('{0} is set in the environment. llama-server would read it as a device, model or router option, which the launcher does not allow when it isolates one GPU. Unset it (the model comes only from -Model, the GPU only from -Device).' -f ($argEnv -join ', ')) }
-  # llama-server also applies config files on Windows: %PROGRAMDATA%\llama.cpp\config.ini and %APPDATA%\llama.cpp\config.ini
-  # (common/arg.cpp), which can name a model source or a preset that turns the server into a router
-  $ini = @(@($env:PROGRAMDATA, $env:APPDATA) | Where-Object { $_ } | ForEach-Object { Join-Path (Join-Path $_ 'llama.cpp') 'config.ini' } | Where-Object { Test-Path -LiteralPath $_ })
-  if ($ini.Count -gt 0) { return ('a llama.cpp config file exists ({0}). llama-server applies it at start and it can name a model or turn on router mode, which the launcher does not allow when it isolates one GPU. Move it away, or use -AllDevices.' -f ($ini -join ', ')) }
+  # config files (%PROGRAMDATA%\llama.cpp\config.ini, %APPDATA%\llama.cpp\config.ini) are not checked here: the isolated server is
+  # started with --standalone, which reads no config file and refuses router mode, remote models and a second device itself
   return $null
 }
 
@@ -1239,34 +1237,6 @@ function Get-CieChildGpuEnv {
   if ($Name -notmatch '^(ROCm|CUDA)(\d+)$') { return @{ ok = $false; error = ("the device '{0}' is not a HIP (ROCm<n>) or CUDA (CUDA<n>) GPU, the only backends this launcher can isolate" -f $Name) } }
   $prefix = $Matches[1]; $phys = [string][int]$Matches[2]
   $envv = [ordered]@{ HIP_VISIBLE_DEVICES = $phys; CUDA_VISIBLE_DEVICES = $phys }
-  # llama-server applies %PROGRAMDATA%\llama.cpp\config.ini and %APPDATA%\llama.cpp\config.ini at start (common/arg.cpp); such a file
-  # can name a model source or a router preset. The child gets both pointed at a new empty folder in this user's temp folder, created
-  # with an access list for this user and SYSTEM only, so no config file is read whatever appears in the real locations later.
-  # Windows may write caches there (Microsoft\Windows\Caches); the launcher deletes the folder after the server exits.
-  # leftovers of earlier launches (a scanner can hold a cache file in the folder for a few seconds after the server exits, so the
-  # removal at exit can fail): this launcher's own folders, older than one hour, are deleted here, best effort
-  try {
-    Get-ChildItem -LiteralPath ([System.IO.Path]::GetTempPath()) -Directory -Filter 'cie-noconfig-*' -ErrorAction SilentlyContinue |
-      Where-Object { $_.Name -match '^cie-noconfig-[0-9a-f]{32}$' -and $_.CreationTime -lt (Get-Date).AddHours(-1) } |
-      ForEach-Object { try { [System.IO.Directory]::Delete($_.FullName, $true) } catch { } }
-  } catch { }
-  try {
-    $noCfg = Join-Path ([System.IO.Path]::GetTempPath()) ('cie-noconfig-' + [guid]::NewGuid().ToString('N'))
-    # created with an explicit ACL that does not inherit from %TEMP% (which can be a shared folder): only this user and SYSTEM
-    $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
-    $sys = New-Object System.Security.Principal.SecurityIdentifier([System.Security.Principal.WellKnownSidType]::LocalSystemSid, $null)
-    $acl = New-Object System.Security.AccessControl.DirectorySecurity
-    $acl.SetAccessRuleProtection($true, $false)
-    $inh = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
-    foreach ($sid in $me, $sys) { $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sid, 'FullControl', $inh, 'None', 'Allow'))) }
-    $acl.SetOwner($me)
-    $null = [System.IO.Directory]::CreateDirectory($noCfg, $acl)
-    # verify: no access rule for anyone else, and nothing inherited
-    $got = [System.IO.Directory]::GetAccessControl($noCfg)
-    $others = @($got.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | Where-Object { $_.IdentityReference -ne $me -and $_.IdentityReference -ne $sys })
-    if (-not $got.AreAccessRulesProtected -or $others.Count -gt 0) { throw ('its access list is not limited to this user (' + (($others | ForEach-Object { $_.IdentityReference.Value }) -join ', ') + ')') }
-  } catch { return @{ ok = $false; error = ('the empty config folder for the server could not be created with an access list limited to this user: ' + $_.Exception.Message) } }
-  $envv['APPDATA'] = $noCfg; $envv['PROGRAMDATA'] = $noCfg
   return @{ ok = $true; child_name = ($prefix + '0'); env = $envv; physical = $phys }
 }
 
@@ -1376,7 +1346,14 @@ function Get-CieRunPlan {
   if (-not (Test-CieArgPresent $extra @('-c', '--ctx-size'))) { $al.AddRange([string[]]@('-c', [string]$ctx)) }
   if (-not (Test-CieArgPresent $extra @('-np', '--parallel'))) { $al.AddRange([string[]]@('-np', [string]$np)) }
   if ($P.UBatch -gt 0 -and -not (Test-CieArgPresent $extra @('-ub', '--ubatch-size'))) { $al.AddRange([string[]]@('-ub', [string]$P.UBatch)) }
-  if ($ChildDevice) { $al.AddRange([string[]]@('-dev', $ChildDevice)) }   # the one selector the server gets (-ServerArgs holds none)
+  if ($ChildDevice) {
+    $al.AddRange([string[]]@('-dev', $ChildDevice))
+  }
+  if ($ChildDevice -and -not $P.AllDevices) {
+    # the one selector the server gets (-ServerArgs holds none); --standalone makes the server itself refuse router mode, remote models,
+    # presets, RPC and a second device, and read no config file, before it loads anything (tools/server/server.cpp)
+    $al.Add('--standalone')
+  }
   if ($P.CacheRamMiB -ge 0) {
     if (Test-CieArgPresent $extra @('--cache-ram', '-cram')) { throw 'give the prompt-cache size either with -CacheRamMiB or in -ServerArgs, not both' }
     $al.AddRange([string[]]@('--cache-ram', [string]$P.CacheRamMiB))
@@ -1488,6 +1465,13 @@ function Invoke-CieRun {
     if ($P.HostWsCapGiB -gt 0) {   # a server process that appeared after the first pass (for example after the model started loading) gets the cap too
       foreach ($l in (Set-CieWorkingSetCapOnTree $proc $P.HostWsCapGiB 1 $wsDone)) { if ($l -notmatch 'NOT applied') { Write-Host $l } }
     }
+    if (-not $P.AllDevices -and $dev -and $dev.Env -and $dev.Env.Count -gt 0) {
+      # second check after start (the first is --standalone in the server): an isolated server must be a single model instance, not a router
+      $pr = Invoke-CieHttp $ctx 'GET' '/props'
+      $role = if ($pr.json -and $pr.json.PSObject.Properties['role']) { [string]$pr.json.role } else { '' }
+      $nSrv = @($ctx.Pids | ForEach-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue } | Where-Object { $_.ProcessName -eq 'llama-server' }).Count
+      if ($pr.status -ne 200 -or $role -eq 'router' -or $nSrv -gt 1) { throw ('the isolated server is not a single model instance (/props status {0}, role "{1}", {2} llama-server processes); stopped' -f $pr.status, $role, $nSrv) }
+    }
     Write-Host ('server healthy (pids {0})' -f ($ctx.Pids -join ','))
     $stopFile = $P.StopFile; if (-not $stopFile) { $stopFile = Join-Path $logDir 'stop' }
     Write-Host ('stop file: {0}' -f $stopFile)
@@ -1502,16 +1486,6 @@ function Invoke-CieRun {
   } finally {
     foreach ($pc in $script:CieProcCounters.Values) { try { $pc.Dispose() } catch { } }
     $script:CieProcCounters = @{}
-    # the launcher's own config folder (unique name, made for this server) once the server is no longer running; a detached server
-    # keeps it. [IO.Directory]::Delete never prompts (Remove-Item on a folder with content asks for confirmation in PowerShell 5.1)
-    # (retried for a few seconds; a file Windows writes there can be held by a scanner just after the server exits)
-    try {
-      if ($dev -and $dev.Env -and $dev.Env.Contains('APPDATA') -and "$($dev.Env['APPDATA'])" -match '\\cie-noconfig-[0-9a-f]{32}$' -and (-not $proc -or $proc.WaitForExit(5000))) {
-        $why = ''
-        for ($i = 0; $i -lt 20 -and [System.IO.Directory]::Exists([string]$dev.Env['APPDATA']); $i++) { try { [System.IO.Directory]::Delete([string]$dev.Env['APPDATA'], $true) } catch { $why = $_.Exception.Message; Start-Sleep -Milliseconds 300 } }
-        if ([System.IO.Directory]::Exists([string]$dev.Env['APPDATA'])) { Write-Host ('note: the server''s empty config folder {0} could not be removed yet ({1}); the next launch removes it after an hour, or delete it by hand' -f $dev.Env['APPDATA'], $why) }
-      }
-    } catch { }
   }
 }
 

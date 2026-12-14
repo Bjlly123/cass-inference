@@ -793,8 +793,21 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     // setup log directly from params.verbosity: see tools/cli/cli.cpp
     common_log_set_verbosity_thold(params.verbosity);
 
-    // config file applies first, so env variables and CLI arguments override it
-    common_params_apply_system_config(params, ctx_arg.ex);
+    // config file applies first, so env variables and CLI arguments override it;
+    // a server started with --standalone reads no config file at all
+    bool standalone = false;
+    if (ctx_arg.ex == LLAMA_EXAMPLE_SERVER) {
+        for (int i = 1; i < argc; i++) {
+            if (std::string(argv[i]) == "--standalone") {
+                standalone = true;
+            }
+        }
+    }
+    if (standalone) {
+        LOG_INF("%s", "--standalone: system and user config files are not read\n");
+    } else {
+        common_params_apply_system_config(params, ctx_arg.ex);
+    }
 
     std::unordered_map<std::string, std::pair<common_arg *, bool>> arg_to_options;
     for (auto & opt : ctx_arg.options) {
@@ -3751,6 +3764,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.models_preset = value;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MODELS_PRESET"));
+    add_opt(common_arg(
+        {"--standalone"},
+        "serve exactly one model (-m PATH) on exactly one device (-dev NAME): system and user config files are not read,\n"
+        "and the server refuses to start as a router, with remote models, presets, RPC devices or a second device\n"
+        "(command line only, no environment variable or config key)",
+        [](common_params & params) {
+            params.standalone = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"--models-max"}, "N",
         string_format("for router server, maximum number of models to load simultaneously (default: %d, 0 = unlimited)", params.models_max),

@@ -546,7 +546,8 @@ try {
           Assert-That ($null -eq $g.text) ($ev + ' in the parent with -AllDevices: allowed (no isolation)')
         } finally { Remove-Item -Path ('Env:\' + $ev) -ErrorAction SilentlyContinue }
       }
-      # llama.cpp config files: refused with one isolated GPU, allowed with -AllDevices (PROGRAMDATA/APPDATA pointed at temp dirs)
+      # llama.cpp config files: not the launcher's concern any more; the isolated server gets --standalone and reads none (the server refuses
+      # router mode itself, see tools/server/server.cpp). With -AllDevices the server is started without --standalone, as upstream.
       $savedPd = $env:PROGRAMDATA; $savedAd = $env:APPDATA
       $cfgRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('cie-cfg-' + [guid]::NewGuid().ToString('N'))
       try {
@@ -554,28 +555,20 @@ try {
           $pd = Join-Path $cfgRoot "$which-pd"; $ad = Join-Path $cfgRoot "$which-ad"
           New-Item -ItemType Directory -Force -Path (Join-Path $pd 'llama.cpp'), (Join-Path $ad 'llama.cpp') | Out-Null
           $env:PROGRAMDATA = $pd; $env:APPDATA = $ad
-          $g = Get-GateText @{ Device = 'ROCm1' }
-          Assert-That ($null -eq $g.text) "no config.ini under $which : allowed"
           $cfg = Join-Path (Join-Path $(if ($which -eq 'PROGRAMDATA') { $pd } else { $ad }) 'llama.cpp') 'config.ini'
           Set-Content -LiteralPath $cfg -Value "[*]`nhf-repo = user/preset" -Encoding ASCII
           $g = Get-GateText @{ Device = 'ROCm1' }
-          Assert-That ($null -ne $g.text -and $g.code -eq 2 -and $g.text -match 'llama.cpp config file exists') "a config.ini under %$which%\llama.cpp: refused (exit 2) with one isolated GPU"
+          $pl = $g.plan
+          Assert-That ($null -eq $g.text -and @($pl.Args | Where-Object { $_ -eq '--standalone' }).Count -eq 1) "a config.ini under %$which%\llama.cpp with one isolated GPU: started with --standalone (the server reads no config file)"
           $g = Get-GateText @{ Device = 'ROCm1'; AllDevices = $true }
-          Assert-That ($null -eq $g.text) "a config.ini under %$which% with -AllDevices: allowed (no isolation)"
+          $pl = $g.plan
+          Assert-That ($null -eq $g.text -and @($pl.Args | Where-Object { $_ -eq '--standalone' }).Count -eq 0) "a config.ini under %$which% with -AllDevices: no --standalone (upstream behaviour)"
         }
       } finally { $env:PROGRAMDATA = $savedPd; $env:APPDATA = $savedAd; Remove-Item -LiteralPath $cfgRoot -Recurse -Force -ErrorAction SilentlyContinue }
       $env:LLAMA_ARG_CTX_SIZE = '4096'
       try { $g = Get-GateText @{ Device = 'ROCm1' }; Assert-That ($null -eq $g.text) 'an unrelated LLAMA_ARG_ variable (LLAMA_ARG_CTX_SIZE) does not block the launch' } finally { Remove-Item Env:\LLAMA_ARG_CTX_SIZE -ErrorAction SilentlyContinue }
       $g = Get-GateText @{ Device = 'ROCm2' }
-      $nc = $g.dev.Env['APPDATA']
-      Assert-That ($nc -and $g.dev.Env['PROGRAMDATA'] -eq $nc -and $nc -ne $env:APPDATA -and (Test-Path -LiteralPath $nc -PathType Container) -and -not (Get-ChildItem -LiteralPath $nc -Force)) 'isolated child: APPDATA and PROGRAMDATA point at a new empty folder (no llama.cpp config file can be read)'
-      if ($nc) {
-        $acl = [System.IO.Directory]::GetAccessControl($nc)
-        $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-        $ids = @($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | ForEach-Object { $_.IdentityReference.Value } | Sort-Object -Unique)
-        Assert-That ($acl.AreAccessRulesProtected -and -not ($ids | Where-Object { $_ -ne $me -and $_ -ne 'S-1-5-18' })) ('the config folder does not inherit and only this user and SYSTEM have access (' + ($ids -join ', ') + ')')
-        try { [System.IO.Directory]::Delete($nc, $true) } catch { }
-      }
+      Assert-That (@($g.dev.Env.Keys | Sort-Object) -join ',' -eq 'CUDA_VISIBLE_DEVICES,HIP_VISIBLE_DEVICES') 'isolated child: the launcher sets only the two visibility masks (no config folder redirect)'
       Assert-That ($null -eq $g.text -and $g.dev.Env['HIP_VISIBLE_DEVICES'] -eq '2' -and $g.dev.Env['CUDA_VISIBLE_DEVICES'] -eq '2') 'no mask in the parent: the child mask is the probe index itself (ROCm2 -> 2)'
       # model sources and router options: refused with one isolated GPU (the model comes only from -Model)
       foreach ($mo in @('-m other.gguf', '--model other.gguf', '--model=other.gguf', '--models-dir models', '--models-dir=models', '--models-preset p.ini', '--models-max 4', '--models-autoload', '--no-models-autoload', '--models-memory-margin 1', '-hf user/repo', '--hf-repo=user/repo', '-hfr user/repo', '-hff f.gguf', '--hf-file f.gguf', '-mu remote-model.gguf', '--model-url remote-model.gguf', '-dr user/model', '--docker-repo user/model', '--service-sock x.sock')) {
@@ -670,9 +663,9 @@ try {
   $env:CIE_TEST_FAKE_OWN_MIB = '5000'
   $k = 20
   foreach ($case in @(
-      @{ n = 'plain run -Device ROCm1'; a = @('-Device', 'ROCm1'); want = '-dev ROCm0'; wantEnv = 'HIP_VISIBLE_DEVICES=1 CUDA_VISIBLE_DEVICES=1' },
-      @{ n = 'plain run -ServerArgs "-dev ROCm1"'; a = @('-ServerArgs', '"-dev ROCm1"'); want = '-dev ROCm0'; wantEnv = 'HIP_VISIBLE_DEVICES=1 CUDA_VISIBLE_DEVICES=1' },
-      @{ n = 'plain run -Device ROCm0'; a = @('-Device', 'ROCm0'); want = '-dev ROCm0'; wantEnv = 'HIP_VISIBLE_DEVICES=0 CUDA_VISIBLE_DEVICES=0' },
+      @{ n = 'plain run -Device ROCm1'; a = @('-Device', 'ROCm1'); want = '-dev ROCm0 --standalone'; wantEnv = 'HIP_VISIBLE_DEVICES=1 CUDA_VISIBLE_DEVICES=1' },
+      @{ n = 'plain run -ServerArgs "-dev ROCm1"'; a = @('-ServerArgs', '"-dev ROCm1"'); want = '-dev ROCm0 --standalone'; wantEnv = 'HIP_VISIBLE_DEVICES=1 CUDA_VISIBLE_DEVICES=1' },
+      @{ n = 'plain run -Device ROCm0'; a = @('-Device', 'ROCm0'); want = '-dev ROCm0 --standalone'; wantEnv = 'HIP_VISIBLE_DEVICES=0 CUDA_VISIBLE_DEVICES=0' },
       @{ n = 'plain run -Device "ROCm0,ROCm1" -AllDevices'; a = @('-Device', '"ROCm0,ROCm1"', '-AllDevices'); want = '-dev ROCm0,ROCm1'; wantEnv = ('HIP_VISIBLE_DEVICES=' + $env:HIP_VISIBLE_DEVICES + ' CUDA_VISIBLE_DEVICES=' + $env:CUDA_VISIBLE_DEVICES) })) {
     Remove-Item -LiteralPath (Join-Path $work 'args.txt') -ErrorAction SilentlyContinue
     $r = Invoke-CieChild (@('run', '-Model', 'x.gguf', '-Server', ('"' + $stub + '"'), '-VramBudgetMiB', '10240', '-CacheMiB', '2048', '-Port', ($port + $k), '-LogDir', ('"' + (Join-Path $work ('s' + $k)) + '"'), '-StartTimeoutSec', '60', '-MaxRunSec', '3') + $case.a)
@@ -682,6 +675,16 @@ try {
     Assert-That ((Test-Path (Join-Path $work 'env.txt')) -and ((Get-Content (Join-Path $work 'env.txt') -Raw) -match [regex]::Escape($case.wantEnv))) ('0c: ' + $case.n + ': the child environment has ' + $case.wantEnv)
     Assert-That ($null -eq (Get-Process -Id ([int](Get-Content (Join-Path $work 'pid.txt'))) -ErrorAction SilentlyContinue)) ('0c: ' + $case.n + ': the mock is gone afterwards')
   }
+  Assert-That (-not ((Get-Content (Join-Path $work 'args.txt') -Raw) -match '--standalone')) '0c: -AllDevices: the server is started without --standalone (upstream behaviour)'
+  # 0d: an isolated server that reports itself as a router after start is stopped (second check after --standalone)
+  Remove-Item -LiteralPath (Join-Path $work 'args.txt') -ErrorAction SilentlyContinue
+  $env:CIE_MOCK_PROPS_ROLE = 'router'
+  try {
+    $r = Invoke-CieChild @('run', '-Model', 'x.gguf', '-Server', ('"' + $stub + '"'), '-VramBudgetMiB', '10240', '-CacheMiB', '2048', '-Port', ($port + $k), '-LogDir', ('"' + (Join-Path $work ('s' + $k)) + '"'), '-StartTimeoutSec', '60', '-MaxRunSec', '3', '-Device', 'ROCm1')
+    $k++
+    Assert-That ($r.done -and $r.code -eq 3 -and $r.text -match 'not a single model instance') '0d: a server answering /props with role router: stopped, exit 3'
+    Assert-That ($null -eq (Get-Process -Id ([int](Get-Content (Join-Path $work 'pid.txt'))) -ErrorAction SilentlyContinue)) '0d: the mock is gone afterwards'
+  } finally { Remove-Item Env:\CIE_MOCK_PROPS_ROLE -ErrorAction SilentlyContinue }
   Remove-Item Env:\CIE_TEST_FAKE_OWN_MIB -ErrorAction SilentlyContinue
   Remove-Item -LiteralPath (Join-Path $work 'args.txt') -ErrorAction SilentlyContinue
   # A: no GPU counters for the stub's pids -> a clear error, exit 3, and the process it started is gone
@@ -740,6 +743,5 @@ try {
 
 Write-Host ''
 # the launcher config folders made by the gate calls of this run (unique names; deleted without a prompt)
-Get-ChildItem ([System.IO.Path]::GetTempPath()) -Directory -Filter 'cie-noconfig-*' -ErrorAction SilentlyContinue | Where-Object { $_.CreationTime -ge $script:testStart -and $_.Name -match '^cie-noconfig-[0-9a-f]{32}$' } | ForEach-Object { try { [System.IO.Directory]::Delete($_.FullName, $true) } catch { } }
 Write-Host ('{0} passed, {1} failed' -f $script:pass, $script:fail)
 exit $(if ($script:fail -gt 0) { 1 } else { 0 })

@@ -17,6 +17,7 @@ CIE is not affiliated with or endorsed by ggml-org, the llama.cpp project or AMD
 | **Elastic controller** (`cie.ps1 run -Elastic`) | Keeps watching the GPU while the server runs: shrinks the cache when other programs take GPU memory and grows it back when they release it, without restarting the server. | off (opt-in tool) | experimental; hardware-tested on one AMD HIP platform |
 | **Host-memory options** (`cie.ps1 -HostWsCapGiB`, `-CacheRamMiB`) | A Windows working-set cap on the server process and the size of the server's prompt cache in host RAM. The working-set cap bounds **resident pages of that one process**; it is not a commit limit and **not a ceiling on total system memory**. | off | experimental |
 | **Warm start across a resize** (`LLAMA_MOE_RESIZE_KEEP=1`) and **seed file** (`LLAMA_MOE_CACHE_SEED_FILE`) | Refill the expert cache from the experts of the old cache or of an earlier run instead of starting empty. Output is unchanged; the measured speed-ups were small and below the qualification bar. | **off** | experimental, not qualified |
+| **Standalone server mode** (`llama-server --standalone`) | The server serves one local model (`-m`) on one device (`-dev`), reads no `config.ini` and refuses, before it downloads or loads anything, to start as a router or with a remote model, a preset, RPC devices, a second device or a tensor override on another device. `cie.ps1` passes it whenever it isolates one GPU. Without the flag the server behaves as upstream. | off (on in `cie.ps1` isolation) | tested on this build |
 | **HIP graph re-instantiation** (`GGML_CUDA_GRAPH_REINSTANTIATE`, enabled by being set) | Replaces the GPU graph *update* call with destroy + instantiate. This is an availability mitigation for an access violation we observed in the HIP runtime on ROCm 6.4 / Windows during a chunked-prefill sequence. Development debugging pointed at `hipGraphExecUpdate`; those records are not part of this release. | off | experimental mitigation, not a root-cause fix |
 
 Everything else (the MoE expert cache itself, direct-I/O expert streaming, CPU expert execution `--moe-cache-cpu-share`, native multi-token prediction, quantization, the backends) comes from upstream llama.cpp. `--moe-cache-cpu-share` above 0 is **numerically unqualified** in CIE's tests: do not rely on it for output quality. See [CIE-PATCHES.md](CIE-PATCHES.md) for the patch list against upstream.
@@ -31,7 +32,7 @@ Related upstream work: the expert cache itself (PR [#29887](https://github.com/g
 
 | Platform | Backend | Build | Elastic cache | HIP graph mitigation |
 |---|---|---|---|---|
-| Windows 10 x86-64, AMD Radeon RX 6800 XT (RDNA2, gfx1030), Ryzen 9 5900XT, 64 GB | HIP (AMD HIP SDK 6.4: HIP 6.4.50101, clang 20.0; driver 32.0.21045.29003; exact versions in [docs/cie/ENVIRONMENT.md](docs/cie/ENVIRONMENT.md)) | locally compiled | hardware-tested (see [Verification](#verification)) | hardware-tested on one reproduction |
+| Windows 10 x86-64, AMD Radeon RX 6800 XT (RDNA2, gfx1030), Ryzen 9 5900XT, 64 GB | HIP (AMD HIP SDK 6.4.2: HIP 6.4.50101, clang 20.0; HIP runtime from driver 32.0.21045.29003; exact versions in [docs/cie/ENVIRONMENT.md](docs/cie/ENVIRONMENT.md)) | locally compiled | hardware-tested (see [Verification](#verification)) | hardware-tested on one reproduction |
 | Windows 10, CPU only (MSVC) | CPU | locally compiled | only the two test programs listed under Verification were run; no live resize | not applicable |
 | Linux, Vulkan, CUDA, Metal, other GPUs | upstream backends | not built or tested by CIE | not tested | not tested |
 
@@ -39,7 +40,7 @@ Backends other than the two above were not tested. CIE changes shared library an
 
 ## Build
 
-Requirements on Windows (HIP): Visual Studio 2022 Build Tools (C++), CMake 3.21+, Ninja, and the [AMD HIP SDK for Windows](https://www.amd.com/en/developer/resources/rocm-hub/hip-sdk.html), **6.4 series**. The tested installation reports HIP 6.4.50101 (clang 20.0.0git); see [docs/cie/ENVIRONMENT.md](docs/cie/ENVIRONMENT.md) for the exact compiler, runtime and driver versions.
+Requirements on Windows (HIP): Visual Studio 2022 Build Tools (C++), CMake 3.21+, Ninja, and the [AMD HIP SDK for Windows](https://www.amd.com/en/developer/resources/rocm-hub/hip-sdk.html), **6.4.2** (the tested installation came from AMD's 6.4.2 installer package; it reports HIP 6.4.50101, clang 20.0.0git); see [docs/cie/ENVIRONMENT.md](docs/cie/ENVIRONMENT.md) for the exact compiler, runtime and driver versions.
 
 > **RDNA2 (gfx1030, for example RX 6800 / 6800 XT / 6900 XT): do not install the latest HIP SDK blindly.** AMD lists gfx1030 as supported by HIP SDK 6.4.2 and as unsupported by HIP SDK 7.2. Install the "Windows 10 & 11 | 6.4.2" row of [AMD's HIP SDK page](https://www.amd.com/en/developer/resources/rocm-hub/hip-sdk.html). Also note that the HIP runtime a program actually loads (`amdhip64_6.dll`) comes from the graphics driver in `System32`, not from the SDK folder; [ENVIRONMENT.md](docs/cie/ENVIRONMENT.md) shows how to check it.
 
@@ -200,7 +201,7 @@ The runs in this section are the `v0.1.0-alpha.1` live-resize qualification. Mea
 Measured on the release candidate source before its final documentation corrections (the compiled code is the same as in `v0.1.0-alpha.1`; since then only documentation text and comment lines in `include/llama.h` changed), built with `scripts/build-hip-windows.ps1 -Native` (an earlier revision of the script that kept upstream's prebuilt web UI default; see Web UI above). Each run used one server process, and every figure below is a single sample (n = 1 per step), so speeds are indicative only.
 
 **Setup:**
-- Hardware and software: Windows 10, RX 6800 XT (gfx1030, the GPU without a display attached), AMD HIP SDK 6.4, driver 32.0.21045.29003, Ryzen 9 5900XT.
+- Hardware and software: Windows 10, RX 6800 XT (gfx1030, the GPU without a display attached), AMD HIP SDK 6.4.2, driver 32.0.21045.29003, Ryzen 9 5900XT.
 - Model: Qwen4-35B-A3B UD-Q4_K_XL (two GGUF files).
 - Flags: `-dev ROCm1 -ngl 99 --cpu-moe --moe-cache-mib 7168 -fa on -c 8192 -b 4096 -ub 4096 -t 6 -np 2 --no-webui --endpoint-moe-cache --moe-cache-max-mib 7168`, plus `LLAMA_MOE_CACHE_DIRECT_IO=1` (upstream's direct-I/O expert reader).
 - Decoding: greedy (temperature 0), 128 tokens per sample.
@@ -256,6 +257,7 @@ Notes:
 - **The working-set cap is not a system memory ceiling.** `-HostWsCapGiB` limits the resident pages of the server process only; it does not limit commit, other processes or the file cache.
 - **`--moe-cache-cpu-share` above 0 is numerically unqualified** (upstream feature, off by default). An earlier quality check of CPU-computed expert misses failed and has not been repeated with a passing result.
 - **Warm start across a resize and the seed file stay experimental and off by default**: correct in the tests, but their measured gains did not reach the bar set for them.
+- **GPU selection is not a security boundary.** The launcher's one-GPU isolation (visibility masks plus `llama-server --standalone`) stops the server from using a GPU that was not chosen by mistake or through configuration. It is not operating-system isolation: any program of the same user, or another local account, can still use every GPU directly.
 - **HIP SDK and driver versions:** only the versions in [docs/cie/ENVIRONMENT.md](docs/cie/ENVIRONMENT.md) were tested. HIP SDK 7.x does not support RDNA2.
 - Not included: predictive prefetch, expert-residency policies and other research features. They were not qualified, so they are not in this release.
 

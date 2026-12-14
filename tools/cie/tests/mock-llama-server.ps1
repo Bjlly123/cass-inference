@@ -58,6 +58,7 @@ function Start-MockLlama {
         $path = $req.Url.AbsolutePath
         [void]$S.log.Add(@{ method = $req.HttpMethod; path = $path; body = $body; token = $req.Headers['X-Moe-Cache-Token'] })
         if ($path -eq '/health') { Reply $res 200 @{ status = 'ok' } }
+        elseif ($path -eq '/props') { if ($env:CIE_MOCK_PROPS_ROLE) { Reply $res 200 @{ role = $env:CIE_MOCK_PROPS_ROLE } } else { Reply $res 200 @{ model_path = 'mock.gguf' } } }
         elseif ($path -eq '/moe-cache' -and $req.HttpMethod -eq 'GET') { Reply $res 200 @{ loaded = $true; moe_cache = (Info) } }
         elseif ($path -eq '/moe-cache') {
           $tok = $req.Headers['X-Moe-Cache-Token']
