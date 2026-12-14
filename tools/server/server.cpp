@@ -973,8 +973,12 @@ static bool server_standalone_inputs_ok(const common_params & params, server_rol
     if (params.model.path.empty()) {
         return server_standalone_refuse("a local model path (-m) is required");
     }
-    if (!params.model.url.empty() || !params.model.hf_repo.empty() || !params.model.docker_repo.empty()) {
+    auto remote = [](const common_params_model & m) { return !m.url.empty() || !m.hf_repo.empty() || !m.docker_repo.empty(); };
+    if (remote(params.model)) {
         return server_standalone_refuse("remote models (-mu, -hf, -dr) are refused, the router could start from them");
+    }
+    if (remote(params.speculative.draft.mparams) || remote(params.mmproj)) {
+        return server_standalone_refuse("remote draft or projector models (-hfd, --mmproj-url, ...) are refused, give local paths");
     }
     if (!params.models_preset.empty() || !params.models_dir.empty() || !params.service_sock.empty()) {
         return server_standalone_refuse("router options (--models-preset, --models-dir, --service-sock) are refused");
@@ -983,10 +987,17 @@ static bool server_standalone_inputs_ok(const common_params & params, server_rol
 }
 
 static bool server_standalone_devices_ok(const common_params & params) {
-    if (params.devices.size() != 1 || params.devices[0] == nullptr) {
+    // parse_device_list ends the list with a nullptr (the model loader takes a null-terminated array)
+    std::vector<ggml_backend_dev_t> devs;
+    for (ggml_backend_dev_t d : params.devices) {
+        if (d != nullptr) {
+            devs.push_back(d);
+        }
+    }
+    if (devs.size() != 1) {
         return server_standalone_refuse("exactly one device is required (-dev NAME)");
     }
-    ggml_backend_dev_t dev = params.devices[0];
+    ggml_backend_dev_t dev = devs[0];
     const auto type = ggml_backend_dev_type(dev);
     if (type != GGML_BACKEND_DEVICE_TYPE_GPU && type != GGML_BACKEND_DEVICE_TYPE_IGPU) {
         return server_standalone_refuse("the device must be a GPU");
@@ -999,7 +1010,7 @@ static bool server_standalone_devices_ok(const common_params & params) {
         }
     }
     for (ggml_backend_dev_t d : params.speculative.draft.devices) {
-        if (d != dev) {
+        if (d != nullptr && d != dev) {
             return server_standalone_refuse("the draft model must use the same device (-devd)");
         }
     }
