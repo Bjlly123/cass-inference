@@ -997,6 +997,10 @@ static bool server_standalone_devices_ok(const common_params & params) {
     if (devs.size() != 1) {
         return server_standalone_refuse("exactly one device is required (-dev NAME)");
     }
+    // row and tensor split modes can place a backend's split buffer on more than one physical device
+    if (params.split_mode == LLAMA_SPLIT_MODE_ROW || params.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
+        return server_standalone_refuse("split modes row and tensor are refused (-sm), they can span several devices");
+    }
     ggml_backend_dev_t dev = devs[0];
     const auto type = ggml_backend_dev_type(dev);
     if (type != GGML_BACKEND_DEVICE_TYPE_GPU && type != GGML_BACKEND_DEVICE_TYPE_IGPU) {

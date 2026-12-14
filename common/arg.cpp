@@ -793,22 +793,6 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     // setup log directly from params.verbosity: see tools/cli/cli.cpp
     common_log_set_verbosity_thold(params.verbosity);
 
-    // config file applies first, so env variables and CLI arguments override it;
-    // a server started with --standalone reads no config file at all
-    bool standalone = false;
-    if (ctx_arg.ex == LLAMA_EXAMPLE_SERVER) {
-        for (int i = 1; i < argc; i++) {
-            if (std::string(argv[i]) == "--standalone") {
-                standalone = true;
-            }
-        }
-    }
-    if (standalone) {
-        LOG_INF("%s", "--standalone: system and user config files are not read\n");
-    } else {
-        common_params_apply_system_config(params, ctx_arg.ex);
-    }
-
     std::unordered_map<std::string, std::pair<common_arg *, bool>> arg_to_options;
     for (auto & opt : ctx_arg.options) {
         for (const auto & arg : opt.args) {
@@ -817,6 +801,43 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         for (const auto & arg : opt.args_neg) {
             arg_to_options[arg] = {&opt, /* is_positive */ false};
         }
+    }
+
+    // --standalone (server only) is found by walking the command line as the parser below does, so an option value that reads
+    // "--standalone" (for example --alias --standalone) is not taken for it. It is a command-line option only: its handler does
+    // nothing, so a config, preset or environment entry of that name has no effect.
+    bool standalone = false;
+    if (ctx_arg.ex == LLAMA_EXAMPLE_SERVER) {
+        for (int i = 1; i < argc; i++) {
+            std::string arg = argv[i];
+            if (arg.compare(0, 2, "--") == 0) {
+                std::replace(arg.begin(), arg.end(), '_', '-');
+            }
+            auto it = arg_to_options.find(arg);
+            if (it == arg_to_options.end()) {
+                break; // the parser below rejects it
+            }
+            const common_arg & o = *it->second.first;
+            if (arg == "--standalone") {
+                standalone = true;
+            } else if (o.handler_void || o.handler_bool) {
+                // no value
+            } else if (o.handler_str_str) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+    }
+    // config file applies first, so env variables and CLI arguments override it; a server started with --standalone reads none
+    if (standalone) {
+        LOG_INF("%s", "--standalone: system and user config files are not read\n");
+        // an out-of-tree backend named by GGML_BACKEND_PATH would be loaded into the process when the devices are resolved below
+        if (!common_get_env("GGML_BACKEND_PATH").empty()) {
+            throw std::invalid_argument("error: --standalone: GGML_BACKEND_PATH is set; unset it (the server loads only the backends next to it)\n");
+        }
+    } else {
+        common_params_apply_system_config(params, ctx_arg.ex);
     }
 
     // handle environment variables
@@ -917,6 +938,7 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
 
     // parse all CLI args now, so that -hf is available below for remote preset resolution
     parse_cli_args();
+    params.standalone = standalone;
 
     postprocess_cpu_params(params.cpuparams,       nullptr);
     postprocess_cpu_params(params.cpuparams_batch, &params.cpuparams);
@@ -3769,8 +3791,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "serve exactly one model (-m PATH) on exactly one device (-dev NAME): system and user config files are not read,\n"
         "and the server refuses to start as a router, with remote models, presets, RPC devices or a second device\n"
         "(command line only, no environment variable or config key)",
-        [](common_params & params) {
-            params.standalone = true;
+        [](common_params &) {
+            // no effect here: --standalone counts only as a command-line option (see common_params_parse_ex),
+            // a config or preset key of that name does nothing
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(

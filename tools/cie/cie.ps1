@@ -1224,6 +1224,8 @@ function Get-CieParentMaskText {
   $argEnv = @([Environment]::GetEnvironmentVariables('Process').Keys | ForEach-Object { [string]$_ } |
     Where-Object { $_ -match '(?i)^LLAMA_ARG_' -and $_ -match '(?i)DEVICE|OVERRIDE_TENSOR|RPC|_HF_|HF_REPO|HF_FILE|DOCKER|MODEL|SERVICE' -and [Environment]::GetEnvironmentVariable($_, 'Process') } | Sort-Object)
   if ($argEnv.Count -gt 0) { return ('{0} is set in the environment. llama-server would read it as a device, model or router option, which the launcher does not allow when it isolates one GPU. Unset it (the model comes only from -Model, the GPU only from -Device).' -f ($argEnv -join ', ')) }
+  # an out-of-tree ggml backend (GGML_BACKEND_PATH) would be loaded into the probe and the server; the server refuses it with --standalone too
+  if ([Environment]::GetEnvironmentVariable('GGML_BACKEND_PATH', 'Process')) { return 'GGML_BACKEND_PATH is set in the environment. llama-server would load that backend library, which the launcher does not allow when it isolates one GPU. Unset it.' }
   # config files (%PROGRAMDATA%\llama.cpp\config.ini, %APPDATA%\llama.cpp\config.ini) are not checked here: the isolated server is
   # started with --standalone, which reads no config file and refuses router mode, remote models and a second device itself
   return $null
@@ -1467,10 +1469,18 @@ function Invoke-CieRun {
     }
     if (-not $P.AllDevices -and $dev -and $dev.Env -and $dev.Env.Count -gt 0) {
       # second check after start (the first is --standalone in the server): an isolated server must be a single model instance, not a router
-      $pr = Invoke-CieHttp $ctx 'GET' '/props'
-      $role = if ($pr.json -and $pr.json.PSObject.Properties['role']) { [string]$pr.json.role } else { '' }
+      # /props needs the API key when the server has one (--api-key in -ServerArgs or LLAMA_API_KEY); --api-key-file is not read here
+      $hk = @{}; $key = Get-CieArgValue @(Split-CieArgString $P.ServerArgs) @('--api-key'); if (-not $key) { $key = $env:LLAMA_API_KEY }
+      if ($key) { $hk['Authorization'] = 'Bearer ' + (([string]$key) -split ',')[0] }
+      $pr = Invoke-CieHttp $ctx 'GET' '/props' $null $hk
       $nSrv = @($ctx.Pids | ForEach-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue } | Where-Object { $_.ProcessName -eq 'llama-server' }).Count
-      if ($pr.status -ne 200 -or $role -eq 'router' -or $nSrv -gt 1) { throw ('the isolated server is not a single model instance (/props status {0}, role "{1}", {2} llama-server processes); stopped' -f $pr.status, $role, $nSrv) }
+      if ($pr.status -eq 401) {
+        Write-Host 'note: GET /props needs an API key the launcher does not have, so the role check after start was skipped (the server''s own --standalone check applies)'
+        if ($nSrv -gt 1) { throw ('the isolated server is not a single model instance ({0} llama-server processes); stopped' -f $nSrv) }
+      } else {
+        $role = if ($pr.json -and $pr.json.PSObject.Properties['role']) { [string]$pr.json.role } else { '' }
+        if ($pr.status -ne 200 -or $null -eq $pr.json -or $role -eq 'router' -or $nSrv -gt 1) { throw ('the isolated server is not a single model instance (/props status {0}, role "{1}", {2} llama-server processes); stopped' -f $pr.status, $role, $nSrv) }
+      }
     }
     Write-Host ('server healthy (pids {0})' -f ($ctx.Pids -join ','))
     $stopFile = $P.StopFile; if (-not $stopFile) { $stopFile = Join-Path $logDir 'stop' }

@@ -565,6 +565,8 @@ try {
           Assert-That ($null -eq $g.text -and @($pl.Args | Where-Object { $_ -eq '--standalone' }).Count -eq 0) "a config.ini under %$which% with -AllDevices: no --standalone (upstream behaviour)"
         }
       } finally { $env:PROGRAMDATA = $savedPd; $env:APPDATA = $savedAd; Remove-Item -LiteralPath $cfgRoot -Recurse -Force -ErrorAction SilentlyContinue }
+      $env:GGML_BACKEND_PATH = 'C:\nonexistent\backend.dll'
+      try { $g = Get-GateText @{ Device = 'ROCm1' }; Assert-That ($null -ne $g.text -and $g.code -eq 2 -and $g.text -match 'GGML_BACKEND_PATH') 'GGML_BACKEND_PATH set: refused (exit 2) with one isolated GPU' } finally { Remove-Item Env:\GGML_BACKEND_PATH -ErrorAction SilentlyContinue }
       $env:LLAMA_ARG_CTX_SIZE = '4096'
       try { $g = Get-GateText @{ Device = 'ROCm1' }; Assert-That ($null -eq $g.text) 'an unrelated LLAMA_ARG_ variable (LLAMA_ARG_CTX_SIZE) does not block the launch' } finally { Remove-Item Env:\LLAMA_ARG_CTX_SIZE -ErrorAction SilentlyContinue }
       $g = Get-GateText @{ Device = 'ROCm2' }
