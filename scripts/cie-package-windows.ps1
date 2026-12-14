@@ -140,6 +140,21 @@ foreach ($f in (Get-ChildItem -LiteralPath $binDir -File | Sort-Object Name)) {
     if ($f.Name -notmatch $allow) { $null = $skipped.Add("$($f.Name) (not on the CIE binary allow-list)"); continue }
     $null = $selected.Add($f)
 }
+# The LLVM project's OpenMP runtime (Apache-2.0 WITH LLVM-exception) is the one runtime DLL that may be bundled, and only the
+# exact file that upstream llama.cpp pins (LLVM 22.1.8 x64 release, see scripts\build-hip-windows.ps1 -LlvmOpenMP), with its license.
+$llvmOmpDllSha = '1e4222f195d84e7355109d778e751dfe3c085e42c947f7fe3d7853181329dd40'
+$llvmOmpLicSha = 'fdad1758a9e1f9d5a81e18879b3406772115edc92c24bfa36b70c654f325e8e4'
+$bundledOmp = $null; $bundledOmpLicense = $null
+$ompDll = Join-Path $binDir 'libomp.dll'
+if (Test-Path -LiteralPath $ompDll) {
+    $h = (Get-FileHash -LiteralPath $ompDll -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($h -ne $llvmOmpDllSha) { Fail 'RUNTIME_DLL_REFUSED' "bin\libomp.dll has SHA-256 $h; only the pinned LLVM 22.1.8 libomp.dll ($llvmOmpDllSha) may be bundled." }
+    $lic = Join-Path $binDir 'LLVM-OpenMP-LICENSE.TXT'
+    if (-not (Test-Path -LiteralPath $lic)) { Fail 'MISSING_LICENSE' 'bin\libomp.dll is present but bin\LLVM-OpenMP-LICENSE.TXT is not; rebuild with -LlvmOpenMP.' }
+    if ((Get-FileHash -LiteralPath $lic -Algorithm SHA256).Hash.ToLowerInvariant() -ne $llvmOmpLicSha) { Fail 'MISSING_LICENSE' 'bin\LLVM-OpenMP-LICENSE.TXT is not the LLVM 22.1.8 openmp/LICENSE.TXT' }
+    $bundledOmp = Get-Item -LiteralPath $ompDll; $bundledOmpLicense = $lic
+    $null = $skipped.Remove(($skipped | Where-Object { $_ -like 'libomp.dll *' } | Select-Object -First 1))
+}
 foreach ($w in $wantExe) { if (-not ($selected | Where-Object { $_.Name -eq $w })) { Fail 'MISSING_BINARY' "$w not found in $binDir" } }
 if (-not ($selected | Where-Object { $_.Name -like 'ggml-hip*.dll' })) { Fail 'MISSING_BINARY' 'ggml-hip.dll not found: this is not a HIP build' }
 
@@ -170,6 +185,7 @@ if (Test-Path -LiteralPath $sumFile) {
         if (-not $buildSums.ContainsKey($f.Name)) { Fail 'NOT_FROM_BUILD' "$($f.Name) is not listed in BUILD-SHA256SUMS.txt: it was not produced by the build script run." }
         if ($buildSums[$f.Name] -ne $h) { Fail 'CHANGED_AFTER_BUILD' "$($f.Name) differs from BUILD-SHA256SUMS.txt (changed after the build)." }
     }
+    if ($bundledOmp -and $buildSums['libomp.dll'] -ne $llvmOmpDllSha) { Fail 'NOT_FROM_BUILD' 'libomp.dll is not recorded in BUILD-SHA256SUMS.txt with the pinned hash.' }
 } else { Write-Warning 'BUILD-SHA256SUMS.txt not found: cannot prove the binaries are unchanged since the build.' }
 
 # ---- private-path scan of the binaries ----------------------------------------------------------------------------------
@@ -207,6 +223,11 @@ $stage = Join-Path $stageRoot $pkgName
 if (Test-Path -LiteralPath $stageRoot) { Remove-Item -LiteralPath $stageRoot -Recurse -Force }
 New-Item -ItemType Directory -Force -Path (Join-Path $stage 'bin') | Out-Null
 foreach ($f in $selected) { Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $stage "bin\$($f.Name)") }
+if ($bundledOmp) {
+    Copy-Item -LiteralPath $bundledOmp.FullName -Destination (Join-Path $stage 'bin\libomp.dll')
+    New-Item -ItemType Directory -Force -Path (Join-Path $stage 'licenses') | Out-Null
+    Copy-Item -LiteralPath $bundledOmpLicense -Destination (Join-Path $stage 'licenses\LLVM-OpenMP-LICENSE.TXT')
+}
 
 function Copy-Required([string]$rel, [string]$dest = '') {
     $p = Join-Path $Source $rel
@@ -255,6 +276,7 @@ if ($UiDir) {
 $impJson = & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $stage 'check-deps.ps1') -Dir (Join-Path $stage 'bin') -Json | Out-String
 $imp = $impJson | ConvertFrom-Json
 $local = @{}; foreach ($f in $selected) { $local[$f.Name.ToLowerInvariant()] = 1 }
+if ($bundledOmp) { $local['libomp.dll'] = 1 }
 $external = @{}
 foreach ($p in $imp.PSObject.Properties) {
     foreach ($raw in @($p.Value)) {
@@ -269,6 +291,8 @@ $kindOf = { param($k)
     if ($k -match '^(amdhip64|hipblas|rocblas|hipblaslt|amd_comgr|hiprtc)') { 'AMD runtime or HIP SDK library (user-installed prerequisite, not in this package)' }
     elseif ($k -match '^(vcruntime|msvcp|libomp|vcomp|concrt)') { 'C++/OpenMP runtime (Microsoft Visual C++ Redistributable, user-installed prerequisite, not in this package)' }
     else { 'Windows system DLL' } }
+if ($external.ContainsKey('libomp.dll')) { Fail 'MISSING_RUNTIME' 'the programs import libomp.dll but the build has no pinned LLVM libomp.dll to bundle; rebuild with -LlvmOpenMP.' }
+if ($bundledOmp -and ($external.Keys | Where-Object { $_ -match '^libomp140' })) { Fail 'OPENMP_WRONG_RUNTIME' 'libomp.dll is bundled but a program still imports Microsoft libomp140; rebuild.' }
 $extList = @($external.Keys | Sort-Object | ForEach-Object { [ordered]@{ dll = $external[$_].name; kind = (& $kindOf $_); delayLoaded = $external[$_].delay; importedBy = @($external[$_].importedBy) } })
 
 # ---- toolchain facts (from the build script's TOOLCHAIN.txt; no paths) ------------------------------------------------------
@@ -311,7 +335,8 @@ $info = [ordered]@{
     binaries  = $binInfo
     externalImports = $extList
     runtimeFilesIncluded = @($runtimeAllowed)
-    notIncluded = 'No AMD, ROCm/HIP, Microsoft or other runtime DLLs. They are prerequisites installed by the user; see README-BINARY.md.'
+    bundledThirdParty = @($(if ($bundledOmp) { [ordered]@{ file = 'bin/libomp.dll'; component = 'LLVM OpenMP runtime 22.1.8 (official LLVM-22.1.8-win64.exe release, the file upstream llama.cpp pins)'; sha256 = $llvmOmpDllSha; license = 'Apache-2.0 WITH LLVM-exception, licenses/LLVM-OpenMP-LICENSE.TXT' } }))
+    notIncluded = 'No AMD, ROCm/HIP or Microsoft runtime DLLs. They are prerequisites installed by the user; see README-BINARY.md.'
     web_ui    = $uiNote
     cie_launcher = $cieSlot
     skippedFromBin = @($skipped)
@@ -321,23 +346,31 @@ Write-LfFile (Join-Path $stage 'BUILD-INFO.json') ($info | ConvertTo-Json -Depth
 
 # ---- README-BINARY.md --------------------------------------------------------------------------------------------------------
 $openmpOn = ((Get-Cache 'GGML_OPENMP') -ne 'OFF')
-$libompNote = if ($openmpOn) { "`n   The programs also import libomp140.x86_64.dll (Microsoft's OpenMP runtime). Microsoft does not allow it to be shipped separately, so it is not in this ZIP; it is present on many PCs that have Visual C++ runtimes. check-deps.ps1 (step 2) tells you if yours lacks it." } else { '' }
-$openmpLimit = if ($openmpOn) { '- This build uses OpenMP (libomp140.x86_64.dll, see step 1).' } else { @"
+$ompKind = if (-not $openmpOn) { 'off' } elseif ($bundledOmp) { 'llvm' } else { 'msvc' }
+$libompNote = switch ($ompKind) {
+    'msvc' { "`n   The programs also import libomp140.x86_64.dll (Microsoft's OpenMP runtime). Microsoft does not allow it to be shipped separately, so it is not in this ZIP; it is present on many PCs that have Visual C++ runtimes. check-deps.ps1 (step 2) tells you if yours lacks it." }
+    'llvm' { "`n   The OpenMP runtime is included: bin\libomp.dll is the LLVM project's own runtime (LLVM 22.1.8, Apache-2.0 WITH LLVM-exception, licenses\LLVM-OpenMP-LICENSE.TXT), the same file upstream llama.cpp ships. Nothing to install for it." }
+    default { '' } }
+$openmpLimit = switch ($ompKind) {
+    'msvc' { '- This build uses OpenMP (libomp140.x86_64.dll, see step 1).' }
+    'llvm' { "- This build uses OpenMP with the bundled LLVM runtime (bin\libomp.dll). It is linked from code compiled by the HIP SDK's clang 20 against the LLVM 22.1.8 runtime; upstream llama.cpp pairs that runtime with clang 22. See docs\cie\OPENMP.md for what was measured." }
+    default { @"
 - OpenMP is OFF in this build (GGML_OPENMP=OFF), so that no Microsoft OpenMP runtime has to be installed. CPU work uses the engine's own thread pool. In single runs on one machine (one model, 64 generated tokens, n=1) the build with OpenMP off was within about 0-5 % of an OpenMP build when the process had no CPU affinity restriction, and 5-10 % slower at --moe-cache-cpu-share 0 under an 8-core mask. These are not guarantees.
 - Restricted CPU affinity with --moe-cache-cpu-share 1.0 collapses. When the process is limited to a subset of the CPUs (for example by a job object, by "start /affinity", or by a launcher that sets a mask) AND --moe-cache-cpu-share is 1.0, decoding fell to about 0.6-1.4 tokens/s in the same single runs, versus tens of tokens/s without the mask. Cause: not established; the thread pool and restricted process affinity do not work well together. Do not restrict the CPU affinity of the server when you use --moe-cache-cpu-share above 0. With the default share 0 and no restriction, it was fine.
-"@ }
+"@ } }
 $readme = @"
 # Cassiopeia Inference Engine (CIE) $Version - Windows x64, AMD HIP ($gpu)
 
 Portable build of CIE (llama.cpp plus a few opt-in patches; see CIE-PATCHES.md). Experimental software, no warranty (MIT License, see LICENSE).
-This ZIP contains only CIE's own compiled programs. It does NOT contain the AMD driver or HIP runtime, the AMD HIP SDK libraries, or the Microsoft Visual C++ runtime. You install those yourself (step 1).
+This ZIP contains CIE's own compiled programs$(if ($bundledOmp) { ' and the LLVM OpenMP runtime (bin\libomp.dll)' }). It does NOT contain the AMD driver or HIP runtime, the AMD HIP SDK libraries, or the Microsoft Visual C++ runtime. You install those yourself (step 1).
 Not signed: Windows SmartScreen or your antivirus may warn about an unsigned download. Check the files against SHA256SUMS.txt (step 2).
 
 Built for: $gpu only (for example Radeon RX 6800 / 6800 XT / 6900 XT / 6950 XT are gfx1030). Other AMD GPUs are not covered by this ZIP; build from source for them.
 
 ## 1. Prerequisites (install once)
 1. A current AMD Radeon (Adrenalin) driver. It provides amdhip64_6.dll.
-2. The AMD HIP SDK for Windows, version $rocmVer (https://www.amd.com/en/developer/resources/rocm-hub/hip-sdk.html). It provides hipblas.dll and the rocBLAS libraries.
+2. The AMD HIP SDK for Windows, the 6.4 series (https://www.amd.com/en/developer/resources/rocm-hub/hip-sdk.html). It provides hipblas.dll and the rocBLAS libraries. This build was made and tested with the HIP SDK in C:\Program Files\AMD\ROCm\$rocmVer (HIP 6.4.50101, see BUILD-INFO.json and docs\cie\ENVIRONMENT.md).
+   RDNA2 cards (gfx1030, for example RX 6800 XT): do not install the newest HIP SDK blindly. AMD's own system-requirements pages list gfx1030 as supported by HIP SDK 6.4.2 and as unsupported by HIP SDK 7.2. Stay on a 6.4 SDK.
 3. The Microsoft Visual C++ Redistributable 2015-2022 (x64), the latest: https://aka.ms/vs/17/release/vc_redist.x64.exe
 $libompNote
 
@@ -374,7 +407,7 @@ $openmpLimit
 - Not signed, no installer, nothing is installed system-wide. Not tested on another Windows version or on another machine than the build machine.
 
 ## What is in this ZIP
-bin\ (programs and DLLs), LICENSE, THIRD_PARTY_NOTICES.md, licenses\ (license texts of the third-party code compiled in), BUILD-INFO.json (source commit and tree, build flags, toolchain versions, external DLL imports), SHA256SUMS.txt, check-deps.ps1, docs\cie\.
+bin\ (programs and DLLs$(if ($bundledOmp) { ', including the LLVM OpenMP runtime libomp.dll' })), LICENSE, THIRD_PARTY_NOTICES.md, licenses\ (license texts of the third-party code compiled in or bundled), BUILD-INFO.json (source commit and tree, build flags, toolchain versions, external DLL imports), SHA256SUMS.txt, check-deps.ps1, docs\cie\.
 Source: this build was made from commit $commit (tree $tree) of the CIE source, which is MIT licensed and public.
 "@
 Write-LfFile (Join-Path $stage 'README-BINARY.md') $readme

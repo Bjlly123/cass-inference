@@ -59,6 +59,17 @@
   (libomp140.x86_64.dll), which Microsoft does not allow to be redistributed; without OpenMP the CPU code uses
   ggml's own thread pool only and the binaries do not import it.
 
+.PARAMETER LlvmOpenMP
+  Link the LLVM project's own OpenMP runtime (libomp.dll, Apache-2.0 WITH LLVM-exception) instead of Microsoft's
+  libomp140.x86_64.dll. The value is a directory holding libomp.lib, libomp.dll, omp.h and LICENSE.TXT (flat or in
+  lib\, bin\, include\). The files must be the ones upstream llama.cpp pins in ggml/src/CMakeLists.txt
+  (GGML_OPENMP_FETCH): libomp.lib, libomp.dll and omp.h from the official LLVM-22.1.8-win64.exe release installer
+  (SHA-256 16e5709785fef73c854646241c4a92c5cd574318d1b33c63330dd7721903e55c), and openmp/LICENSE.TXT at the tag
+  llvmorg-22.1.8. The script checks their SHA-256 and refuses other files. It downloads nothing; see
+  docs\cie\OPENMP.md for how to get them. libomp.dll and LICENSE.TXT are copied next to the programs in <BuildDir>\bin.
+  Upstream's own fetch requires the compiler's major version to equal LLVM's (22); the HIP SDK 6.4 clang is 20.0.
+  This route links clang-20 code against libomp 22, which keeps the __kmpc_* entry points that older compilers emit.
+
 .PARAMETER Targets
   CMake targets to build. A requested target that does not exist in the source
   tree is skipped with a warning (for example a test target that is absent from
@@ -83,6 +94,7 @@ param(
     [switch]$Native,
     [switch]$NoOpenMP,
     [switch]$PrebuiltUi,
+    [string]$LlvmOpenMP = '',
     [string[]]$Targets  = @('llama-server', 'llama-cli', 'llama-bench', 'test-moe-resize'),
     [string[]]$ExtraDefs = @()
 )
@@ -132,6 +144,28 @@ cmd /c "`"$vcvars`" >nul && set" | ForEach-Object {
 $env:PATH     = "$RocmPath\bin;$env:PATH"
 $env:HIP_PATH = "$RocmPath\"
 
+# ---- LLVM OpenMP (optional) ---------------------------------------------------
+# SHA-256 pins: the files in the LLVM 22.1.8 x64 release installer that upstream's GGML_OPENMP_FETCH extracts, and openmp/LICENSE.TXT
+$llvmOmpPins = [ordered]@{
+    'libomp.lib'  = '3f8f26586db975f83db95dac80ef1a264e9c2b65dcb2ddb2d1a9318d2e01940d'
+    'libomp.dll'  = '1e4222f195d84e7355109d778e751dfe3c085e42c947f7fe3d7853181329dd40'
+    'omp.h'       = 'cb9ab6f531f893ed38634f071417459d147607e1cd2adae0e382dff5e98f18fd'
+    'LICENSE.TXT' = 'fdad1758a9e1f9d5a81e18879b3406772115edc92c24bfa36b70c654f325e8e4'
+}
+$llvmOmp = @{}
+if ($LlvmOpenMP) {
+    if ($NoOpenMP) { Fail 'BAD_ARGS' '-LlvmOpenMP and -NoOpenMP exclude each other' }
+    if (-not (Test-Path -LiteralPath $LlvmOpenMP -PathType Container)) { Fail 'MISSING_OPENMP' "-LlvmOpenMP directory not found: $LlvmOpenMP" }
+    $LlvmOpenMP = (Resolve-Path -LiteralPath $LlvmOpenMP).Path.TrimEnd('\')
+    foreach ($name in $llvmOmpPins.Keys) {
+        $found = @('', 'lib', 'bin', 'include') | ForEach-Object { Join-Path (Join-Path $LlvmOpenMP $_) $name } | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+        if (-not $found) { Fail 'MISSING_OPENMP' "$name not found in $LlvmOpenMP (or its lib, bin, include folders)" }
+        $h = (Get-FileHash -LiteralPath $found -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($h -ne $llvmOmpPins[$name]) { Fail 'OPENMP_HASH_MISMATCH' "$found has SHA-256 $h, expected $($llvmOmpPins[$name]) (LLVM 22.1.8 release)" }
+        $llvmOmp[$name] = $found
+    }
+}
+
 foreach ($tool in 'cmake', 'ninja') {
     if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) { Fail 'MISSING_TOOL' "$tool not found on PATH after loading the Visual Studio environment." }
 }
@@ -165,6 +199,16 @@ $prefixDefs = @()
 if (-not ($ExtraDefs | Where-Object { $_ -match '^-DCMAKE_(C|CXX|HIP)_FLAGS=' })) {
     $prefixDefs = @("-DCMAKE_C_FLAGS=$($prefixMaps -join ' ')", "-DCMAKE_CXX_FLAGS=$($prefixMaps -join ' ')", "-DCMAKE_HIP_FLAGS=$($prefixMaps -join ' ')")
 }
+$ompDefs = @()
+if ($LlvmOpenMP) {
+    $ompInc = (Split-Path -Parent $llvmOmp['omp.h']).Replace('\', '/')
+    # FindOpenMP takes these as given; the include directory puts LLVM's omp.h ahead of the MSVC one
+    $ompDefs = @(
+        "-DOpenMP_C_FLAGS=-fopenmp=libomp -isystem `"$ompInc`"", "-DOpenMP_CXX_FLAGS=-fopenmp=libomp -isystem `"$ompInc`"",
+        '-DOpenMP_C_LIB_NAMES=libomp', '-DOpenMP_CXX_LIB_NAMES=libomp',
+        "-DOpenMP_libomp_LIBRARY=$($llvmOmp['libomp.lib'].Replace('\', '/'))"
+    )
+}
 $cfg = @(
     '-S', $Source, '-B', $BuildDir, '-G', 'Ninja',
     '-DCMAKE_BUILD_TYPE=Release',
@@ -181,7 +225,7 @@ $cfg = @(
     '-DLLAMA_OPENSSL=OFF',
     # upstream's default downloads an unpinned prebuilt web UI from Hugging Face at configure time; off unless -PrebuiltUi
     $(if ($PrebuiltUi) { '-DLLAMA_USE_PREBUILT_UI=ON' } else { '-DLLAMA_USE_PREBUILT_UI=OFF' })
-) + $prefixDefs + $ExtraDefs
+) + $prefixDefs + $ompDefs + $ExtraDefs
 
 $toolchain = @(
     "date:        $((Get-Date).ToString('yyyy-MM-dd HH:mm:ss zzz'))",
@@ -196,7 +240,7 @@ $toolchain = @(
     "msvc cl:     $clText",
     "gpu targets: $GpuTargets",
     "GGML_NATIVE: $nativeFlag",
-    "GGML_OPENMP: $(if ($NoOpenMP) { 'OFF' } else { 'ON' })",
+    "GGML_OPENMP: $(if ($NoOpenMP) { 'OFF' } elseif ($LlvmOpenMP) { 'ON (LLVM OpenMP 22.1.8 runtime libomp.dll, sha256 ' + $llvmOmpPins['libomp.dll'] + ')' } else { 'ON (Microsoft libomp140.x86_64.dll, not redistributable)' })",
     "jobs:        $Jobs",
     "targets:     $($Targets -join ', ')",
     "ccache:      $(if (Get-Command ccache -ErrorAction SilentlyContinue) { 'found on PATH (cmake may use it)' } else { 'not found' })"
@@ -244,8 +288,29 @@ if ($rc -ne 0) {
 }
 $ErrorActionPreference = 'Stop'
 
-# ---- checksums -----------------------------------------------------------------
 $binDir = Join-Path $BuildDir 'bin'
+
+# ---- LLVM OpenMP runtime next to the programs, and an import check ---------------
+if ($LlvmOpenMP) {
+    Copy-Item -LiteralPath $llvmOmp['libomp.dll'] -Destination (Join-Path $binDir 'libomp.dll') -Force
+    Copy-Item -LiteralPath $llvmOmp['LICENSE.TXT'] -Destination (Join-Path $binDir 'LLVM-OpenMP-LICENSE.TXT') -Force
+    $dumpbin = Get-Command dumpbin.exe -ErrorAction SilentlyContinue
+    if ($dumpbin) {
+        $ErrorActionPreference = 'Continue'
+        $wrong = @(); $using = @()
+        foreach ($f in (Get-ChildItem -LiteralPath $binDir -File | Where-Object { $_.Extension -in '.exe', '.dll' -and $_.Name -ne 'libomp.dll' })) {
+            $deps = (& $dumpbin.Source /nologo /dependents $f.FullName) -join "`n"
+            if ($deps -match '(?i)libomp140') { $wrong += $f.Name }
+            if ($deps -match '(?im)^\s+libomp\.dll\s*$') { $using += $f.Name }
+        }
+        $ErrorActionPreference = 'Stop'
+        if ($wrong.Count) { Fail 'OPENMP_WRONG_RUNTIME' "these binaries still import Microsoft's libomp140: $($wrong -join ', ')" }
+        if (-not $using.Count) { Fail 'OPENMP_NOT_LINKED' 'no built binary imports libomp.dll' }
+        Add-Content -LiteralPath (Join-Path $BuildDir 'TOOLCHAIN.txt') -Value "libomp.dll imported by: $($using -join ', ')" -Encoding UTF8
+    } else { Write-Warning 'dumpbin.exe not found: the OpenMP import check was skipped' }
+}
+
+# ---- checksums -----------------------------------------------------------------
 $sums = @(Get-ChildItem -LiteralPath $binDir -File | Where-Object { $_.Extension -in '.exe', '.dll' } |
     Sort-Object Name | ForEach-Object {
         $h = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
