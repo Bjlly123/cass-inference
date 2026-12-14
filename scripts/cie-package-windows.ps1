@@ -280,7 +280,7 @@ if ($rocmVer -notmatch '^\d+(\.\d+)+$') {
 }
 $clangVer = Get-Tc 'hip clang++'
 if (-not $clangVer -and $rocmRoot -and (Test-Path -LiteralPath $rocmRoot)) { $clangVer = [string](& $rocmRoot --version 2>$null | Select-Object -First 1) }
-$vsName = ((Get-Tc 'visual studio') -replace '\s*\([^)]*\)\s*$', '')
+$vsName = ((Get-Tc 'visual studio') -replace '\s*\([A-Za-z]:\\.*\)\s*$', '')
 $flags = [ordered]@{}
 foreach ($k in 'GGML_HIP', 'GPU_TARGETS', 'GGML_HIP_GRAPHS', 'GGML_HIP_NO_VMM', 'GGML_NATIVE', 'GGML_OPENMP', 'GGML_BACKEND_DL', 'BUILD_SHARED_LIBS', 'CMAKE_BUILD_TYPE', 'LLAMA_BUILD_SERVER', 'LLAMA_BUILD_UI', 'LLAMA_USE_PREBUILT_UI', 'LLAMA_OPENSSL') { $flags[$k] = (Get-Cache $k) }
 $binInfo = @($selected | ForEach-Object { [ordered]@{ file = "bin/$($_.Name)"; bytes = $_.Length } })
