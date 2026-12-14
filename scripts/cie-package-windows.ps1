@@ -186,7 +186,8 @@ if (Test-Path -LiteralPath $sumFile) {
         if ($buildSums[$f.Name] -ne $h) { Fail 'CHANGED_AFTER_BUILD' "$($f.Name) differs from BUILD-SHA256SUMS.txt (changed after the build)." }
     }
     if ($bundledOmp -and $buildSums['libomp.dll'] -ne $llvmOmpDllSha) { Fail 'NOT_FROM_BUILD' 'libomp.dll is not recorded in BUILD-SHA256SUMS.txt with the pinned hash.' }
-} else { Write-Warning 'BUILD-SHA256SUMS.txt not found: cannot prove the binaries are unchanged since the build.' }
+} elseif ($AllowSourceMismatch) { $null = $overrides.Add('AllowSourceMismatch:no-build-sums'); Write-Warning 'BUILD-SHA256SUMS.txt not found: cannot prove the binaries are unchanged since the build (override recorded).' }
+else { Fail 'NOT_FROM_BUILD' 'BUILD-SHA256SUMS.txt not found in the build directory: the binaries cannot be bound to the build. Build with scripts\build-hip-windows.ps1, or pass -AllowSourceMismatch for a dry test.' }
 
 # ---- private-path scan of the binaries ----------------------------------------------------------------------------------
 function Get-LeakNeedles {
@@ -449,8 +450,10 @@ Write-LfFile (Join-Path $stage 'SHA256SUMS.txt') ($sumLines -join "`n")
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
-$zipPath = Join-Path $OutDir "$pkgName.zip"
-if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
+$finalZip = Join-Path $OutDir "$pkgName.zip"
+foreach ($old in $finalZip, "$finalZip.sha256", "$finalZip.partial") { if (Test-Path -LiteralPath $old) { Remove-Item -LiteralPath $old -Force } }
+# written under a temporary name and moved to the release name only after it has been verified
+$zipPath = "$finalZip.partial"
 $all = @(Get-ChildItem -LiteralPath $stage -Recurse -File | Sort-Object { $_.FullName.Substring($stage.Length).Replace('\', '/') })
 $fs = [System.IO.File]::Open($zipPath, [System.IO.FileMode]::CreateNew)
 try {
@@ -465,7 +468,6 @@ try {
     $za.Dispose()
 } finally { $fs.Dispose() }
 $zipHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-Write-LfFile "$zipPath.sha256" "$zipHash *$pkgName.zip"
 
 # ---- verify the ZIP: every entry against SHA256SUMS, no stray names ---------------------------------------------------------------
 $zr = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
@@ -501,7 +503,11 @@ try {
     $listed = @($sumsText -split "`n" | Where-Object { $_ } | ForEach-Object { ($_ -split ' \*', 2)[1] })
     foreach ($n in $names) { $r = $n.Substring($pkgName.Length + 1); if ($r -ne 'SHA256SUMS.txt' -and $listed -notcontains $r) { Write-Warning "in zip but not in SHA256SUMS: $r"; $bad++ } }
 } finally { $zr.Dispose() }
-if ($bad -gt 0) { Remove-Item -LiteralPath $zipPath, "$zipPath.sha256" -Force -ErrorAction SilentlyContinue; Fail 'ZIP_VERIFY' "$bad problems verifying the ZIP; it was deleted" }
+if ($bad -gt 0) { Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue; Fail 'ZIP_VERIFY' "$bad problems verifying the ZIP; it was deleted" }
+if ((Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant() -ne $zipHash) { Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue; Fail 'ZIP_VERIFY' 'the ZIP changed while it was verified; it was deleted' }
+Move-Item -LiteralPath $zipPath -Destination $finalZip
+$zipPath = $finalZip
+Write-LfFile "$zipPath.sha256" "$zipHash *$pkgName.zip"
 Remove-Item -LiteralPath $stageRoot -Recurse -Force
 
 Write-Host "PACKAGE_OK $zipPath"
