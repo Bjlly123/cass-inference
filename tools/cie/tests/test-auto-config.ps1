@@ -137,8 +137,8 @@ try {
 } finally { Remove-TestRig $rig }
 
 Write-Host '[8] elastic decision table'
-$c = @{ low = 1000; high = 3000; dwell = 60; min_interval = 30; shrink_interval = 5; max_step = 2000; shrink_pad = 250; min_grow = 256; ceiling = 8000; budget = 0; margin = 0 }
-function Step { param($o) $s = @{ now = 100.0; free_mib = 2000.0; own_mib = 6000.0; cache_req = 4000; last_resize_at = $null; above_since = $null }; foreach ($k in $o.Keys) { $s[$k] = $o[$k] }; return Get-CieElasticDecision $c $s }
+$c = @{ low = 1000; high = 3000; dwell = 60; min_interval = 30; shrink_interval = 5; max_step = 2000; shrink_pad = 250; min_grow = 256; ceiling = 8000; budget = 0; margin = 0; max_grows = 0 }
+function Step { param($o) $s = @{ now = 100.0; free_mib = 2000.0; own_mib = 6000.0; cache_req = 4000; last_resize_at = $null; above_since = $null; grows_hour = 0 }; foreach ($k in $o.Keys) { $s[$k] = $o[$k] }; return Get-CieElasticDecision $c $s }
 $d = Step @{ free_mib = 500.0 }
 Assert-Eq $d.action 'shrink' 'free below low-water -> shrink'
 Assert-Eq $d.target 3250 'shrink by deficit 500 + pad 250 = 750'
@@ -167,6 +167,12 @@ $d = Step @{ free_mib = 9000.0; above_since = 30.0; cache_req = 7500 }
 Assert-Eq $d.target 8000 'grow never exceeds the ceiling'
 $d = Step @{ free_mib = 9000.0; above_since = 30.0; cache_req = 8000 }
 Assert-Eq $d.action 'none' 'at the ceiling -> none'
+$c.max_grows = 3
+$d = Step @{ free_mib = 5000.0; above_since = 30.0; grows_hour = 3 }
+Assert-Eq $d.action 'none' 'grow cap per hour reached -> none'
+$d = Step @{ free_mib = 500.0; grows_hour = 3 }
+Assert-Eq $d.action 'shrink' 'the grow cap never blocks a shrink'
+$c.max_grows = 0
 $c.budget = 10000; $c.margin = 700
 $d = Step @{ free_mib = 9000.0; above_since = 30.0; own_mib = 8900.0; cache_req = 3000 }
 Assert-Eq $d.target 3400 'grow is capped by the budget headroom (10000 - 700 - 8900 = 400)'
@@ -180,7 +186,7 @@ try {
   $S = $rig.S
   # t=40 another process takes 6000 MiB (free 16000-9000-6000 = 1000 -> not below 1000 yet, so 7000), t=400 it leaves
   $rig.Clock.hook = { param($t) if ($t -ge 40 -and $t -lt 400) { $S.other_mib = 7000.0 } elseif ($t -ge 400) { $S.other_mib = 0.0 } }.GetNewClosure()
-  $ecfg = @{ Low = 1000; High = 3000; Dwell = 60; MinInterval = 30; ShrinkInterval = 5; MaxStep = 2000; ShrinkPad = 250; MinGrow = 256; Ceiling = 6000; Budget = 0; Margin = 0; Poll = 2; StopFile = $null; MaxRun = 900 }
+  $ecfg = @{ Low = 1000; High = 3000; Dwell = 60; MinInterval = 30; ShrinkInterval = 5; MaxStep = 2000; ShrinkPad = 250; MinGrow = 256; Ceiling = 6000; Budget = 0; Margin = 0; Poll = 2; MaxGrows = 0; StopFile = $null; MaxRun = 900 }
   $r = Invoke-CieElastic $rig.Ctx $ecfg
   $lines = @(Get-Content -LiteralPath $logf | ForEach-Object { $_ | ConvertFrom-Json })
   $rs = @($lines | Where-Object { $_.event -eq 'resize' })
@@ -204,7 +210,7 @@ try {
   $sf = Join-Path ([IO.Path]::GetTempPath()) ('cie-stop-' + [guid]::NewGuid().ToString('N'))
   $S = $rig.S
   $rig.Clock.hook = { param($t) if ($t -ge 20) { Set-Content -LiteralPath $sf -Value 'x' } }.GetNewClosure()
-  $ecfg = @{ Low = 1000; High = 3000; Dwell = 60; MinInterval = 30; ShrinkInterval = 5; MaxStep = 2000; ShrinkPad = 250; MinGrow = 256; Ceiling = 6000; Budget = 0; Margin = 0; Poll = 2; StopFile = $sf; MaxRun = 0 }
+  $ecfg = @{ Low = 1000; High = 3000; Dwell = 60; MinInterval = 30; ShrinkInterval = 5; MaxStep = 2000; ShrinkPad = 250; MinGrow = 256; Ceiling = 6000; Budget = 0; Margin = 0; Poll = 2; MaxGrows = 0; StopFile = $sf; MaxRun = 0 }
   $r = Invoke-CieElastic $rig.Ctx $ecfg
   Assert-That ($r.polls -le 15) ('stopped after the stop file appeared (' + $r.polls + ' polls)')
   Assert-Eq $rig.Stops.Count 0 'elastic itself never stops the server'

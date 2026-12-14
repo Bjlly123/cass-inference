@@ -40,13 +40,14 @@ param(
   [string]$StopFile = '',
   [int]$LowWaterMiB = 1024,
   [int]$HighWaterMiB = 3072,
-  [int]$DwellSec = 60,
+  [int]$DwellSec = 30,
   [int]$MinIntervalSec = 30,
   [int]$ShrinkIntervalSec = 5,
   [int]$MaxStepMiB = 2048,
   [int]$ShrinkPadMiB = 256,
   [int]$ElasticMinGrowMiB = 256,
-  [int]$PollSec = 2,
+  [int]$PollSec = 1,
+  [int]$MaxGrowsPerHour = 20,
   [int]$MaxRunSec = 0,
   [switch]$NoMain,
   [Parameter(ValueFromRemainingArguments = $true)][string[]]$Rest
@@ -187,11 +188,22 @@ function Read-CieOwnVram {
 }
 
 function Read-CieAdapter {
+  # adapter-wide dedicated usage from two WDDM sources, both SAMPLED: the adapter counter and the sum of every process's counter
+  # on that LUID. The larger one is used (the smaller free VRAM wins), as a controller should be pessimistic about headroom.
   param([string]$LuidKey)
-  foreach ($a in (Get-CieAdapters)) {
-    if ($a.luid -eq $LuidKey) { return @{ used_mib = [double]$a.used_mib; total_mib = [double]$a.total_mib; name = $a.name } }
-  }
-  return $null
+  $total = 0.0; $name = '(unknown adapter)'
+  foreach ($a in (Get-CieAdapters)) { if ($a.luid -eq $LuidKey) { $total = [double]$a.total_mib; $name = $a.name } }
+  if ($total -le 0) { return $null }
+  $ad = 0.0; $procSum = 0.0
+  try {
+    $col = (New-Object System.Diagnostics.PerformanceCounterCategory('GPU Adapter Memory')).ReadCategory()['Dedicated Usage']
+    foreach ($d in $col.Values) { if ((ConvertTo-CieLuidKey $d.InstanceName) -eq $LuidKey) { $ad += $d.RawValue / 1MB } }
+  } catch { }
+  try {
+    $col = (New-Object System.Diagnostics.PerformanceCounterCategory('GPU Process Memory')).ReadCategory()['Dedicated Usage']
+    foreach ($d in $col.Values) { if ($d.InstanceName -match '^pid_\d+_' -and (ConvertTo-CieLuidKey $d.InstanceName) -eq $LuidKey) { $procSum += $d.RawValue / 1MB } }
+  } catch { }
+  return @{ used_mib = [math]::Max($ad, $procSum); adapter_counter_mib = $ad; process_sum_mib = $procSum; total_mib = $total; name = $name }
 }
 
 function Get-CieProcessTree {
@@ -457,8 +469,8 @@ function Invoke-CieAutoSize {
 # ---------------------------------------------------------------------------------------------------------------------
 
 function Get-CieElasticDecision {
-  # C: low, high, dwell, min_interval, shrink_interval, max_step, shrink_pad, min_grow, ceiling, budget (0 = none), margin
-  # S: now, free_mib, own_mib, cache_req, last_resize_at ($null), above_since ($null)
+  # C: low, high, dwell, min_interval, shrink_interval, max_step, shrink_pad, min_grow, ceiling, budget (0 = none), margin, max_grows (grows per rolling hour, 0 = no cap)
+  # S: now, free_mib, own_mib, cache_req, last_resize_at ($null), above_since ($null), grows_hour (grows in the last hour)
   param([hashtable]$C, [hashtable]$S)
   $d = @{ action = 'none'; target = $S.cache_req; reason = ''; above_since = $S.above_since }
   if ($S.free_mib -lt $C.low) {
@@ -477,6 +489,7 @@ function Get-CieElasticDecision {
     $held = $S.now - $d.above_since
     if ($held -lt $C.dwell) { $d.reason = ('free above high-water for {0:N0}s of {1}s dwell' -f $held, $C.dwell); return $d }
     if ($null -ne $S.last_resize_at -and ($S.now - $S.last_resize_at) -lt $C.min_interval) { $d.reason = 'above high-water, grow rate-limited'; return $d }
+    if ($C.max_grows -gt 0 -and $S.grows_hour -ge $C.max_grows) { $d.reason = ('grow cap reached ({0} grows in the last hour)' -f $S.grows_hour); return $d }
     $room = $S.free_mib - $C.high   # a grow that leaves free at high-water, so our own growth does not push it under low-water
     $cap = $C.ceiling - $S.cache_req
     if ($C.budget -gt 0) { $bh = $C.budget - $C.margin - $S.own_mib; $cap = [math]::Min($cap, $bh) }
@@ -504,11 +517,12 @@ function Invoke-CieElastic {
   # runs until the stop file exists, the server exits, MaxRunSec elapses (0 = never) or Ctrl+C
   param($Ctx, $Cfg)
   $say = $Ctx.Say
-  $c = @{ low = $Cfg.Low; high = $Cfg.High; dwell = $Cfg.Dwell; min_interval = $Cfg.MinInterval; shrink_interval = $Cfg.ShrinkInterval; max_step = $Cfg.MaxStep; shrink_pad = $Cfg.ShrinkPad; min_grow = $Cfg.MinGrow; ceiling = $Cfg.Ceiling; budget = $Cfg.Budget; margin = $Cfg.Margin }
+  $c = @{ low = $Cfg.Low; high = $Cfg.High; dwell = $Cfg.Dwell; min_interval = $Cfg.MinInterval; shrink_interval = $Cfg.ShrinkInterval; max_step = $Cfg.MaxStep; shrink_pad = $Cfg.ShrinkPad; min_grow = $Cfg.MinGrow; ceiling = $Cfg.Ceiling; budget = $Cfg.Budget; margin = $Cfg.Margin; max_grows = $Cfg.MaxGrows }
   $lastAt = $null; $above = $null
+  $growTimes = New-Object System.Collections.Generic.List[double]
   $start = & $Ctx.Now
   $n = 0; $resizes = 0
-  & $say ('[elastic] low-water {0:N0} MiB, high-water {1:N0} MiB, dwell {2}s, ceiling {3:N0} MiB, poll {4}s' -f $c.low, $c.high, $c.dwell, $c.ceiling, $Cfg.Poll)
+  & $say ('[elastic] low-water {0:N0} MiB, high-water {1:N0} MiB, dwell {2}s, ceiling {3:N0} MiB, poll {4}s; free = adapter total - max(adapter counter, sum of process counters)' -f $c.low, $c.high, $c.dwell, $c.ceiling, $Cfg.Poll)
   while ($true) {
     if ($Cfg.StopFile -and (Test-Path -LiteralPath $Cfg.StopFile)) { & $say '[elastic] stop file found, leaving the loop'; break }
     if (-not (& $Ctx.Alive)) { & $say '[elastic] the server process is gone, leaving the loop'; break }
@@ -522,12 +536,14 @@ function Invoke-CieElastic {
     $free = $ad.total_mib - $ad.used_mib
     $cs = Get-CieCacheState $Ctx
     $req = [int][math]::Floor($cs.requested_bytes / 1MB)
-    $d = Get-CieElasticDecision $c @{ now = $now; free_mib = $free; own_mib = $ownMib; cache_req = $req; last_resize_at = $lastAt; above_since = $above }
+    $growTimes.RemoveAll([Predicate[double]]{ param($x) $x -lt ($now - 3600) }) | Out-Null
+    $d = Get-CieElasticDecision $c @{ now = $now; free_mib = $free; own_mib = $ownMib; cache_req = $req; last_resize_at = $lastAt; above_since = $above; grows_hour = $growTimes.Count }
     $above = $d.above_since
-    $line = @{ event = 'poll'; action = $d.action; reason = $d.reason; free_mib = [math]::Round($free, 0); adapter_used_mib = [math]::Round($ad.used_mib, 0); own_mib = [math]::Round($ownMib, 0); other_mib = [math]::Round($ad.used_mib - $ownMib, 0); cache_requested_mib = $req; target_mib = $d.target }
+    $line = @{ event = 'poll'; action = $d.action; reason = $d.reason; free_mib = [math]::Round($free, 0); adapter_used_mib = [math]::Round($ad.used_mib, 0); adapter_counter_mib = [math]::Round($(if ($ad.ContainsKey('adapter_counter_mib')) { $ad.adapter_counter_mib } else { $ad.used_mib }), 0); process_sum_mib = [math]::Round($(if ($ad.ContainsKey('process_sum_mib')) { $ad.process_sum_mib } else { $ad.used_mib }), 0); own_mib = [math]::Round($ownMib, 0); other_mib = [math]::Round($ad.used_mib - $ownMib, 0); cache_requested_mib = $req; target_mib = $d.target }
     if ($d.action -ne 'none') {
       $r = Set-CieCache $Ctx ([int]$d.target)
       $lastAt = & $Ctx.Now
+      if ($d.action -eq 'grow') { $growTimes.Add($lastAt) }
       $line['event'] = 'resize'; $line['ok'] = $r.ok; $line['http'] = $r.http
       if ($r.ok) { $resizes++; $line['status'] = $r.status; $line['cache_allocated_mib'] = $r.after.cache_mib } else { $line['error'] = $r.error }
       & $say ('[elastic] {0} {1} -> {2} MiB ({3}): {4}' -f $d.action, $req, $d.target, $(if ($r.ok) { 'ok' } else { 'FAILED' }), $d.reason)
@@ -942,7 +958,7 @@ function Get-CieSessionConfig {
   param([hashtable]$P, [hashtable]$Plan, [string]$StopFile)
   $slot = [int][math]::Floor($Plan.Context / [math]::Max(1, $Plan.Parallel))
   $auto = @{ Budget = $Plan.Budget; Margin = $Plan.Margin; Ceiling = $Plan.Ceiling; MinGrow = $P.MinGrowMiB; MaxIter = $P.MaxIterations; Ubatch = $Plan.Ubatch; NPredict = $P.WarmupDecode; Parallel = $Plan.Parallel; SlotContext = $slot }
-  $el = @{ Low = $P.LowWaterMiB; High = $P.HighWaterMiB; Dwell = $P.DwellSec; MinInterval = $P.MinIntervalSec; ShrinkInterval = $P.ShrinkIntervalSec; MaxStep = $P.MaxStepMiB; ShrinkPad = $P.ShrinkPadMiB; MinGrow = $P.ElasticMinGrowMiB; Ceiling = $Plan.Ceiling; Budget = $Plan.Budget; Margin = $Plan.Margin; Poll = $P.PollSec; StopFile = $StopFile; MaxRun = $P.MaxRunSec }
+  $el = @{ Low = $P.LowWaterMiB; High = $P.HighWaterMiB; Dwell = $P.DwellSec; MinInterval = $P.MinIntervalSec; ShrinkInterval = $P.ShrinkIntervalSec; MaxStep = $P.MaxStepMiB; ShrinkPad = $P.ShrinkPadMiB; MinGrow = $P.ElasticMinGrowMiB; Ceiling = $Plan.Ceiling; Budget = $Plan.Budget; Margin = $Plan.Margin; Poll = $P.PollSec; StopFile = $StopFile; MaxRun = $P.MaxRunSec; MaxGrows = $P.MaxGrowsPerHour }
   return @{ Auto = [bool]$P.Auto; Elastic = [bool]$P.Elastic; Detach = [bool]$P.Detach; OnExit = $P.OnExit; AutoCfg = $auto; ElasticCfg = $el }
 }
 
@@ -964,8 +980,8 @@ cie.ps1 - automatic memory configuration and elastic control for a CIE llama-ser
     options: -Context 8192 -Port 8080 -Device ROCm1 -UBatch 2048 -Parallel 1 -Mtp -ServerArgs "raw llama-server args"
              -InitialCacheMiB 1024 -CacheMaxMiB N -MarginMiB 768 -MinGrowMiB 128 -MaxIterations 6 -WarmupDecode 48
              -AdapterLuid 0x14837 -Server <exe> -LogDir <dir> -StartTimeoutSec 900 -Detach -OnExit stop|leave -StopFile <path>
-    elastic: -LowWaterMiB 1024 -HighWaterMiB 3072 -DwellSec 60 -MinIntervalSec 30 -ShrinkIntervalSec 5 -MaxStepMiB 2048
-             -ShrinkPadMiB 256 -ElasticMinGrowMiB 256 -PollSec 2 -MaxRunSec 0
+    elastic: -LowWaterMiB 1024 -HighWaterMiB 3072 -DwellSec 30 -MinIntervalSec 30 -ShrinkIntervalSec 5 -MaxStepMiB 2048
+             -ShrinkPadMiB 256 -ElasticMinGrowMiB 256 -PollSec 1 -MaxGrowsPerHour 20 -MaxRunSec 0
 
 The budget is a measured, sampled target, not an enforced limit. Run with: powershell -NoProfile -ExecutionPolicy Bypass -File tools\cie\cie.ps1 ...
 '@ | Write-Host
@@ -984,7 +1000,7 @@ if (-not $NoMain) {
                  CacheMaxMiB = $CacheMaxMiB; MarginMiB = $MarginMiB; MinGrowMiB = $MinGrowMiB; MaxIterations = $MaxIterations; WarmupDecode = $WarmupDecode; AdapterLuid = $AdapterLuid
                  StartTimeoutSec = $StartTimeoutSec; LogDir = $LogDir; Detach = [bool]$Detach; OnExit = $OnExit; StopFile = $StopFile; LowWaterMiB = $LowWaterMiB; HighWaterMiB = $HighWaterMiB
                  DwellSec = $DwellSec; MinIntervalSec = $MinIntervalSec; ShrinkIntervalSec = $ShrinkIntervalSec; MaxStepMiB = $MaxStepMiB; ShrinkPadMiB = $ShrinkPadMiB
-                 ElasticMinGrowMiB = $ElasticMinGrowMiB; PollSec = $PollSec; MaxRunSec = $MaxRunSec }
+                 ElasticMinGrowMiB = $ElasticMinGrowMiB; PollSec = $PollSec; MaxRunSec = $MaxRunSec; MaxGrowsPerHour = $MaxGrowsPerHour }
         if ($Rest -and $Rest.Count -gt 0) { throw ('unexpected arguments: {0}. Put raw llama-server arguments in -ServerArgs "..." (PowerShell 5.1 has no "--" separator).' -f ($Rest -join ' ')) }
         $exit = Invoke-CieRun $pp
       }

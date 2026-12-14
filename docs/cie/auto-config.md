@@ -62,15 +62,35 @@ Each warm-up sends `-Parallel` requests of a prompt of `ubatch + 64` tokens (cou
 
 ## `-Elastic`
 
-A controller loop that follows free VRAM on the adapter, using only the server's own cache:
+A controller loop that follows free VRAM on the adapter, using only the server's own cache. It exists because the cache can be resized while the server is generating: the resize runs between two decode steps, so requests in flight continue.
 
-- `free = adapter dedicated total - adapter dedicated in use` (all processes). It is sampled every `-PollSec` (2 s).
-- **Shrink** when `free < -LowWaterMiB` (1024): by `deficit + -ShrinkPadMiB` (256), at most `-MaxStepMiB` (2048), not more often than `-ShrinkIntervalSec` (5 s). If the cache is already 0 it only logs that nothing is left to release: other processes' memory is not ours to reclaim.
-- **Grow** only after `free >= -HighWaterMiB` (3072) has held continuously for `-DwellSec` (60 s), not more often than `-MinIntervalSec` (30 s). The step is `min(max step, free - high-water, ceiling - current, budget - margin - own usage)`, so the grow itself leaves free at the high-water mark, above the low-water mark (hysteresis band), and never passes the launch ceiling or the budget. A step smaller than `-ElasticMinGrowMiB` (256) is skipped.
-- Every poll and every resize is appended as a JSON line to `<LogDir>\decisions.jsonl` (`event`, `action`, `reason`, `free_mib`, `adapter_used_mib`, `own_mib`, `other_mib`, `cache_requested_mib`, `target_mib`, the HTTP result of a resize). The auto-sizing iterations are logged there too.
+**Prior art.** Strata (MIT licensed, third party) has a VRAM-pressure guard in one of its engines that polls the GPU every 500 ms, takes the smallest headroom of several sources, uses a low/target/high hysteresis (192/352/512 MiB), waits a dwell before giving memory back and stays quiet for a period after pressure, with a cap on reclaims. Its main engine's `--vram-elastic` is CUDA-only and refuses while batch slots decode. This controller follows the same general shape (poll, pessimistic headroom, hysteresis, dwell, quiet period, cap) but is our own code with our own numbers, and it works on HIP with live slots.
+
+**Headroom sources.** `free = adapter dedicated total - max(adapter counter, sum of all process counters)`. Both come from WDDM performance counters (`\GPU Adapter Memory(luid)\Dedicated Usage` and the sum of `\GPU Process Memory(pid_*_luid)\Dedicated Usage` on that LUID), read together with one `ReadCategory` call each, so a poll costs about 20 ms after the first. The larger usage (the smaller headroom) wins, and both are logged. The two figures can differ by hundreds of MiB (the process sum can count memory the adapter counter does not); the controller deliberately takes the pessimistic one. The driver's own free-memory query (`hipMemGetInfo`) and DXGI `QueryVideoMemoryInfo` are not used: the first needs a GPU context in the controller's process, the second needs COM interop that is not worth it in PowerShell 5.1. Adding them would only lower the headroom further. The adapter total comes from the DirectX registry key, not from a live query.
+
+- **Shrink** when `free < -LowWaterMiB`: by `deficit + -ShrinkPadMiB` (256), at most `-MaxStepMiB` (2048), not more often than `-ShrinkIntervalSec` (5 s). If the cache is already 0 it only logs that nothing is left to release: other processes' memory is not ours to reclaim. Shrinks are never blocked by the grow cap.
+- **Grow** only after `free >= -HighWaterMiB` has held continuously for `-DwellSec`, not more often than `-MinIntervalSec`, and at most `-MaxGrowsPerHour` (20) times per rolling hour. The step is `min(max step, free - high-water, ceiling - current, budget - margin - own usage)`, so the grow itself leaves free at the high-water mark, still above the low-water mark (hysteresis band), and never passes the launch ceiling or the budget. A step smaller than `-ElasticMinGrowMiB` (256) is skipped. Free dropping under high-water restarts the dwell, which is also the quiet period after pressure.
+- Every poll and every resize is appended as a JSON line to `<LogDir>\decisions.jsonl` (`event`, `action`, `reason`, `free_mib`, `adapter_used_mib`, `adapter_counter_mib`, `process_sum_mib`, `own_mib`, `other_mib`, `cache_requested_mib`, `target_mib`, the HTTP result of a resize). The auto-sizing iterations are logged there too.
 - It stops on Ctrl+C, when the stop file (default `<LogDir>\stop`) appears, when the server exits, or after `-MaxRunSec`. It then stops the server unless `-OnExit leave` was given; the controller itself never kills anything else.
 
-Expect a slowdown right after every resize: the rebuilt cache starts empty and generation is paused while it is rebuilt (see the resize document).
+### Defaults for a 16 GiB card, and why (all are parameters)
+
+| Parameter | Default | Reason |
+|---|---|---|
+| `-PollSec` | 1 | A poll is cheap (about 20 ms). One second is below the time a desktop application needs to allocate a few GiB, and a resize itself takes a few hundred ms, so polling faster than that would not act faster |
+| `-LowWaterMiB` | 1024 | About 6 % of the card. The controller reacts one poll plus one rebuild late, so the low-water mark must cover an allocation burst of that length plus the driver's own slack. Strata's 192 MiB is a headroom for one process's pool; ours has to leave room for somebody else's next allocation |
+| `-HighWaterMiB` | 3072 | A band of 2 GiB above the low-water mark. A grow stops at high-water, so one grow step (at most 2 GiB) can not drive free below low-water |
+| `-ShrinkPadMiB` | 256 | Takes the deficit plus a little extra so one shrink usually ends the pressure instead of needing a second rebuild |
+| `-DwellSec` | 30 | Growing makes the cache empty again and slows decoding for a while, so growth must be sure the other workload is gone. Shorter dwells make it chase brief spikes |
+| `-MinIntervalSec` / `-ShrinkIntervalSec` | 30 / 5 | Grows are rate-limited hard, shrinks (protective) only enough that one request is not repeated |
+| `-MaxStepMiB` | 2048 | Bounds how long one rebuild can take and how much is released or claimed at once |
+| `-MaxGrowsPerHour` | 20 | A cap against a workload that pulses forever |
+
+## Known limits of the controller
+
+- It can only release its own cache. If another process takes more than the cache holds, free VRAM stays low and the controller logs it each time; nothing else is touched.
+- The controller reacts after the other process has allocated. If that allocation fails because our cache still held the memory, the other process sees an out-of-memory error; the low-water mark is the only protection against that, and it is not a guarantee.
+- A resize rebuilds the scheduler buffers and the cache, and the cache starts empty, so decoding is slower for a while after every resize.
 
 ## Tests
 
