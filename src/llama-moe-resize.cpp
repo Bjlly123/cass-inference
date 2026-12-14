@@ -218,6 +218,23 @@ bool llama_moe_seed_run(const llama_moe_seed_ops & ops, std::string & error) {
     return !failed;
 }
 
+void llama_moe_wait_done(std::mutex & mutex, std::condition_variable & cv, const std::vector<uint8_t> & state, const size_t & ready) {
+    try {
+        std::unique_lock<std::mutex> lock(mutex);
+        cv.wait(lock, [&] {
+            const size_t n = std::min(ready, state.size());
+            for (size_t i = 0; i < n; ++i) {
+                if (state[i] == 0) {
+                    return false;
+                }
+            }
+            return true;
+        });
+    } catch (...) {
+        // a failure to wait cannot be reported from here: the callers are on a path that is already leaving
+    }
+}
+
 uint64_t llama_moe_seed_hash(const uint8_t * data, size_t size, uint64_t h) {
     for (size_t i = 0; i < size; ++i) {
         h = (h ^ data[i])*1099511628211ull;

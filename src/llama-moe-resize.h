@@ -2,7 +2,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <condition_variable>
 #include <functional>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -161,6 +163,11 @@ std::string llama_moe_seed_temp_name(const std::string & path);
 // then moved over path (MoveFileEx with replace on Windows, rename elsewhere); on any failure the new file is removed and error says why
 // a reader that opens path during the replace on Windows can find no file and start cold, which is the safe fallback
 bool llama_moe_seed_write_file(const std::string & path, const std::vector<uint8_t> & bytes, std::string & error);
+
+// the workers of a pool take pieces [0, ready) of a batch and set state[i] to a nonzero value when piece i is done (under the mutex, then cv.notify_all)
+// blocks until every piece that was handed out is done; never throws. A caller that hands out pieces must call this on EVERY way out of the batch, an exception included,
+// before it reuses or frees what the pieces refer to
+void llama_moe_wait_done(std::mutex & mutex, std::condition_variable & cv, const std::vector<uint8_t> & state, const size_t & ready);
 
 // FNV-1a 64
 uint64_t llama_moe_seed_hash(const uint8_t * data, size_t size, uint64_t h = 14695981039346656037ull);

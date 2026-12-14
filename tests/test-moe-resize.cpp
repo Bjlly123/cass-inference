@@ -6,7 +6,11 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -708,6 +712,61 @@ static void test_seed_write_file() {
     fs::remove_all(dir, ec);
 }
 
+// ---- the workers of a batch are done before the batch is left
+
+static void test_wait_done() {
+    std::mutex mutex;
+    std::condition_variable cv;
+    // nothing handed out, or nothing to wait for: returns at once
+    {
+        std::vector<uint8_t> state(4, 0);
+        size_t ready = 0;
+        llama_moe_wait_done(mutex, cv, state, ready);
+        llama_moe_wait_done(mutex, cv, std::vector<uint8_t>{}, ready);
+        size_t beyond = 10; // more handed out than there is state: clamped, no read outside
+        std::vector<uint8_t> done(3, 1);
+        llama_moe_wait_done(mutex, cv, done, beyond);
+    }
+    // a failure with reads in flight: the thread plays the workers (three pieces handed out, one pending piece that was not), the scope that throws must
+    // not be left before all three are done
+    {
+        std::vector<uint8_t> state(4, 0);
+        size_t ready = 3;
+        std::atomic<int> finished{0};
+        std::thread workers([&] {
+            for (size_t i = 0; i < 3; ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(40));
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    state[i] = 1;
+                }
+                finished++;
+                cv.notify_all();
+            }
+        });
+        bool caught = false;
+        try {
+            struct guard {
+                std::mutex & m; std::condition_variable & c; const std::vector<uint8_t> & s; const size_t & r;
+                ~guard() { llama_moe_wait_done(m, c, s, r); }
+            } g{ mutex, cv, state, ready };
+            throw std::runtime_error("a log callback threw while three reads were in flight");
+        } catch (const std::runtime_error &) {
+            caught = true;
+        }
+        CHECK(caught);
+        CHECK(finished.load() == 3); // all three reads had completed before the catch ran
+        workers.join();
+        CHECK(state[3] == 0);
+    }
+    // a read that failed (state 2) counts as done
+    {
+        std::vector<uint8_t> state = { 1, 2, 1 };
+        size_t ready = 3;
+        llama_moe_wait_done(mutex, cv, state, ready);
+    }
+}
+
 int main() {
     test_check();
     test_shrink_grow();
@@ -727,6 +786,7 @@ int main() {
     test_seed_file_damaged();
     test_seed_rank_and_synthesize();
     test_seed_write_file();
+    test_wait_done();
 
     if (n_failed > 0) {
         fprintf(stderr, "test-moe-resize: %d check(s) failed\n", n_failed);

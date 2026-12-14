@@ -746,6 +746,13 @@ struct moe_cache_reader {
             n_taken = 0;
         }
 
+        // every way out of this function (a throw from a log callback or an allocation included) waits for the reads that were handed to the workers:
+        // they use pieces, state and the slots, which the next upload rebuilds and the destructor frees
+        struct drain_on_exit {
+            moe_cache_reader & r;
+            ~drain_on_exit() { llama_moe_wait_done(r.mutex, r.cv_done, r.state, r.n_ready); }
+        } drain_guard{ *this };
+
         // keep up to n_slots reads in flight, a slot is reused once the upload from it is done
         size_t n_disp = 0;
         for (size_t i = 0; i < pieces.size(); ++i) {
