@@ -484,11 +484,24 @@ try {
         if (-not $en) { Write-Warning "listed but missing in zip: $rel"; $bad++; continue }
         $s = $en.Open(); $got = [BitConverter]::ToString($sha.ComputeHash($s)).Replace('-', '').ToLowerInvariant(); $s.Dispose()
         if ($got -ne $h) { Write-Warning "hash mismatch in zip: $rel"; $bad++ }
+        # the bytes in the ZIP against the references that do not come from this run: the pins and the build's own checksums
+        if ($rel -eq 'bin/libomp.dll' -and $got -ne $llvmOmpDllSha) { Write-Warning "bin/libomp.dll in the zip is not the pinned LLVM runtime"; $bad++ }
+        if ($rel -eq 'licenses/LLVM-OpenMP-LICENSE.TXT' -and $got -ne $llvmOmpLicSha) { Write-Warning "the LLVM OpenMP license in the zip is not the pinned text"; $bad++ }
+        if ($rel -like 'bin/*' -and $rel -ne 'bin/libomp.dll' -and $buildSums.Count -gt 0) { $bn = $rel.Substring(4); if ($buildSums.ContainsKey($bn) -and $buildSums[$bn] -ne $got) { Write-Warning "$rel in the zip differs from BUILD-SHA256SUMS.txt"; $bad++ } }
     }
+    # every entry whose content is a Windows executable image (MZ header), whatever its name, must be an allowed bin entry
+    $allowedPe = @{}; foreach ($k in $stagedNames.Keys) { $allowedPe[($k -replace '\\', '/')] = 1 }
+    foreach ($e in $zr.Entries) {
+        $r = $e.FullName.Substring($pkgName.Length + 1)
+        if ($e.Length -lt 2) { continue }
+        $s = $e.Open(); $b0 = $s.ReadByte(); $b1 = $s.ReadByte(); $s.Dispose()
+        if ($b0 -eq 0x4D -and $b1 -eq 0x5A -and -not $allowedPe.ContainsKey($r.ToLowerInvariant())) { Write-Warning "$r is a Windows executable image but not an allowed CIE binary"; $bad++ }
+    }
+    if ($bundledOmp -and -not $zr.GetEntry("$pkgName/licenses/LLVM-OpenMP-LICENSE.TXT")) { Write-Warning 'the LLVM OpenMP license is missing from the zip'; $bad++ }
     $listed = @($sumsText -split "`n" | Where-Object { $_ } | ForEach-Object { ($_ -split ' \*', 2)[1] })
     foreach ($n in $names) { $r = $n.Substring($pkgName.Length + 1); if ($r -ne 'SHA256SUMS.txt' -and $listed -notcontains $r) { Write-Warning "in zip but not in SHA256SUMS: $r"; $bad++ } }
 } finally { $zr.Dispose() }
-if ($bad -gt 0) { Fail 'ZIP_VERIFY' "$bad problems verifying $zipPath" }
+if ($bad -gt 0) { Remove-Item -LiteralPath $zipPath, "$zipPath.sha256" -Force -ErrorAction SilentlyContinue; Fail 'ZIP_VERIFY' "$bad problems verifying the ZIP; it was deleted" }
 Remove-Item -LiteralPath $stageRoot -Recurse -Force
 
 Write-Host "PACKAGE_OK $zipPath"

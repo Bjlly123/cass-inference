@@ -155,7 +155,7 @@ $llvmOmpPins = [ordered]@{
 $llvmOmp = @{}
 if ($LlvmOpenMP) {
     if ($NoOpenMP) { Fail 'BAD_ARGS' '-LlvmOpenMP and -NoOpenMP exclude each other' }
-    $ompOverride = @($ExtraDefs | Where-Object { $_ -match '(?i)^-D\s*(OpenMP_|GGML_OPENMP)' })
+    $ompOverride = @($ExtraDefs | Where-Object { $_ -match '(?i)(OpenMP_|GGML_OPENMP)' })   # any element, also a split '-D' 'OpenMP_x=y'
     if ($ompOverride.Count) { Fail 'BAD_ARGS' "-ExtraDefs must not set OpenMP options together with -LlvmOpenMP: $($ompOverride -join ' ')" }
     if (-not (Test-Path -LiteralPath $LlvmOpenMP -PathType Container)) { Fail 'MISSING_OPENMP' "-LlvmOpenMP directory not found: $LlvmOpenMP" }
     $LlvmOpenMP = (Resolve-Path -LiteralPath $LlvmOpenMP).Path.TrimEnd('\')
@@ -306,11 +306,11 @@ if ($LlvmOpenMP) {
             $dumpRc = $LASTEXITCODE
             $deps = $depLines -join "`n"
             if ($dumpRc -ne 0 -or $deps -notmatch '(?i)Image has the following') { $ErrorActionPreference = 'Stop'; Fail 'OPENMP_CHECK_FAILED' "dumpbin could not list the imports of $($f.Name) (exit $dumpRc)" }
-            if ($deps -match '(?i)libomp140') { $wrong += $f.Name }
+            if ($deps -match '(?i)libomp140|vcomp\d*d?\.dll|libiomp') { $wrong += $f.Name }
             if ($deps -match '(?im)^\s+libomp\.dll\s*$') { $using += $f.Name }
         }
         $ErrorActionPreference = 'Stop'
-        if ($wrong.Count) { Fail 'OPENMP_WRONG_RUNTIME' "these binaries still import Microsoft's libomp140: $($wrong -join ', ')" }
+        if ($wrong.Count) { Fail 'OPENMP_WRONG_RUNTIME' "these binaries import another OpenMP runtime (Microsoft libomp140 or vcomp, or Intel libiomp): $($wrong -join ', ')" }
         if (-not $using.Count) { Fail 'OPENMP_NOT_LINKED' 'no built binary imports libomp.dll' }
         Add-Content -LiteralPath (Join-Path $BuildDir 'TOOLCHAIN.txt') -Value "libomp.dll imported by: $($using -join ', ')" -Encoding UTF8
     }
