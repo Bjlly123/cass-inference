@@ -48,6 +48,8 @@ param(
   [int]$ElasticMinGrowMiB = 256,
   [int]$PollSec = 1,
   [int]$MaxGrowsPerHour = 20,
+  [double]$HostWsCapGiB = 0,
+  [int]$CacheRamMiB = -1,
   [int]$MaxRunSec = 0,
   [switch]$NoMain,
   [Parameter(ValueFromRemainingArguments = $true)][string[]]$Rest
@@ -620,7 +622,7 @@ function Invoke-CieSession {
     if ($_.Exception -isnot [System.Management.Automation.PipelineStoppedException]) { $stopAtEnd = $true }   # Ctrl+C follows -OnExit
     $code = 3
   } finally {
-    if ($stopAtEnd) { & $Ctx.StopServer }
+    if ($stopAtEnd) { $null = & $Ctx.StopServer }
   }
   return $code
 }
@@ -837,6 +839,115 @@ function New-CieContext {
   return $ctx
 }
 
+function Stop-CieProcesses {
+  # Stops exactly the processes it is given (Process objects that this script captured when it started them, so a reused PID can
+  # not be hit), and does not return before every one of them has EXITED: kill, wait up to $WaitSec, kill again, wait again.
+  # Then waits (up to $GpuWaitSec) until the GPU counters no longer list those PIDs, because the driver frees VRAM a little after the exit.
+  param([System.Diagnostics.Process[]]$Procs, [scriptblock]$Say, [int]$WaitSec = 30, [int]$GpuWaitSec = 15)
+  $rep = @{ all_exited = $true; pids = @(); seconds = 0.0; gpu_released = $null }
+  $sw = [System.Diagnostics.Stopwatch]::StartNew()
+  $live = @($Procs | Where-Object { $null -ne $_ })
+  foreach ($p in $live) { try { if (-not $p.HasExited) { $p.Kill() } } catch { } }
+  foreach ($p in $live) {
+    $id = $p.Id
+    $one = [System.Diagnostics.Stopwatch]::StartNew()
+    $ok = $false
+    try { $ok = $p.WaitForExit($WaitSec * 1000) } catch { $ok = $true }
+    if (-not $ok) {
+      if ($Say) { & $Say ('server pid {0} still alive {1} s after the stop request; killing it again' -f $id, $WaitSec) }
+      try { $p.Kill() } catch { }
+      try { $ok = $p.WaitForExit($WaitSec * 1000) } catch { $ok = $true }
+    }
+    $code = $null; try { if ($ok) { $code = $p.ExitCode } } catch { }
+    if (-not $ok) { $rep.all_exited = $false }
+    $rep.pids += , @{ pid = $id; exited = $ok; exit_code = $code; seconds = [math]::Round($one.Elapsed.TotalSeconds, 1) }
+    if ($Say) { & $Say ($(if ($ok) { 'server pid {0} exited (code {1}) {2:N1} s after the stop request' } else { 'server pid {0} DID NOT EXIT (code {1}) after {2:N1} s: it is still running' }) -f $id, $code, $one.Elapsed.TotalSeconds) }
+  }
+  if ($rep.all_exited -and $GpuWaitSec -gt 0 -and $live.Count -gt 0) {
+    $ids = @($live | ForEach-Object { $_.Id })
+    $deadline = (Get-Date).AddSeconds($GpuWaitSec)
+    $rep.gpu_released = $false
+    while ($true) {
+      $still = $false
+      try {
+        $col = (New-Object System.Diagnostics.PerformanceCounterCategory('GPU Process Memory')).ReadCategory()['Dedicated Usage']
+        foreach ($d in $col.Values) { if ($d.InstanceName -match '^pid_(\d+)_' -and $ids -contains [int]$Matches[1] -and $d.RawValue -gt 0) { $still = $true } }
+      } catch { }
+      if (-not $still) { $rep.gpu_released = $true; break }
+      if ((Get-Date) -ge $deadline) { break }
+      Start-Sleep -Milliseconds 250
+    }
+    if ($Say) { & $Say ('GPU counters of the stopped process(es): {0} after {1:N1} s' -f $(if ($rep.gpu_released) { 'released' } else { 'STILL LISTED' }), $sw.Elapsed.TotalSeconds) }
+  }
+  $rep.seconds = [math]::Round($sw.Elapsed.TotalSeconds, 1)
+  return $rep
+}
+
+function Initialize-CieWsCap {
+  if ('CieWsCap' -as [type]) { return }
+  Add-Type -TypeDefinition @'
+using System; using System.Runtime.InteropServices;
+public static class CieWsCap {
+  [DllImport("kernel32.dll", SetLastError=true)] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+  [DllImport("kernel32.dll", SetLastError=true)] static extern bool SetProcessWorkingSetSizeEx(IntPtr h, UIntPtr min, UIntPtr max, uint flags);
+  [DllImport("kernel32.dll", SetLastError=true)] static extern bool GetProcessWorkingSetSizeEx(IntPtr h, out UIntPtr min, out UIntPtr max, out uint flags);
+  [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+  // flags: QUOTA_LIMITS_HARDWS_MIN_DISABLE 0x2 | QUOTA_LIMITS_HARDWS_MAX_ENABLE 0x4. Needs PROCESS_SET_QUOTA and PROCESS_QUERY_INFORMATION on a process of the same user; no admin.
+  public static string Apply(int pid, ulong minBytes, ulong maxBytes) {
+    IntPtr h = OpenProcess(0x0100 | 0x0400, false, pid);
+    if (h == IntPtr.Zero) return "ERR OpenProcess " + Marshal.GetLastWin32Error();
+    try {
+      if (!SetProcessWorkingSetSizeEx(h, new UIntPtr(minBytes), new UIntPtr(maxBytes), 0x6)) return "ERR SetProcessWorkingSetSizeEx " + Marshal.GetLastWin32Error();
+      return Read(h);
+    } finally { CloseHandle(h); }
+  }
+  public static string Get(int pid) {
+    IntPtr h = OpenProcess(0x0400, false, pid);
+    if (h == IntPtr.Zero) return "ERR OpenProcess " + Marshal.GetLastWin32Error();
+    try { return Read(h); } finally { CloseHandle(h); }
+  }
+  static string Read(IntPtr h) {
+    UIntPtr mn, mx; uint fl;
+    if (!GetProcessWorkingSetSizeEx(h, out mn, out mx, out fl)) return "ERR GetProcessWorkingSetSizeEx " + Marshal.GetLastWin32Error();
+    return "OK min=" + mn.ToUInt64() + " max=" + mx.ToUInt64() + " flags=0x" + fl.ToString("x");
+  }
+}
+'@
+}
+
+function Set-CieWorkingSetCap {
+  # hard working-set maximum for one process: an OS limit on RESIDENT pages, not a commit limit
+  param([int]$ProcessId, [double]$CapGiB)
+  Initialize-CieWsCap
+  return [CieWsCap]::Apply($ProcessId, 256MB, [uint64]($CapGiB * 1GB))
+}
+
+function Get-CieWorkingSetCap {
+  param([int]$ProcessId)
+  Initialize-CieWsCap
+  return [CieWsCap]::Get($ProcessId)
+}
+
+function Set-CieWorkingSetCapOnTree {
+  # applies the cap to the server process(es): the descendants of the launcher (cmd.exe), polled for up to $WaitSec because the
+  # server is created a moment after the launcher. Returns the log lines.
+  param([System.Diagnostics.Process]$Root, [double]$CapGiB, [int]$WaitSec = 20, [hashtable]$Done = @{})
+  $lines = @()
+  $deadline = (Get-Date).AddSeconds($WaitSec)
+  do {
+    foreach ($id in (Get-CieProcessTree $Root.Id)) {
+      if ($id -eq $Root.Id -or $Done.ContainsKey($id)) { continue }
+      $r = Set-CieWorkingSetCap $id $CapGiB
+      $Done[$id] = $r
+      $lines += ('working-set cap {0:N1} GiB on pid {1}: {2}' -f $CapGiB, $id, $r)
+    }
+    if ($Done.Count -gt 0 -or $Root.HasExited) { break }
+    Start-Sleep -Milliseconds 200
+  } while ((Get-Date) -lt $deadline)
+  if ($Done.Count -eq 0) { $lines += ('working-set cap {0:N1} GiB NOT applied: no server process found under the launcher within {1} s' -f $CapGiB, $WaitSec) }
+  return $lines
+}
+
 function Start-CieServerProcess {
   param([string]$Exe, [string[]]$ServerArgs, [string]$Token, [string]$OutFile, [string]$ErrFile)
   foreach ($a in $ServerArgs + @($Exe, $OutFile, $ErrFile)) { if ($a -match '[%^]') { throw "argument contains a character that cmd.exe would expand (% or ^): $a" } }
@@ -883,6 +994,10 @@ function Get-CieRunPlan {
   if (-not (Test-CieArgPresent $extra @('-np', '--parallel'))) { $al.AddRange([string[]]@('-np', [string]$np)) }
   if ($P.UBatch -gt 0 -and -not (Test-CieArgPresent $extra @('-ub', '--ubatch-size'))) { $al.AddRange([string[]]@('-ub', [string]$P.UBatch)) }
   if ($dev -and -not (Test-CieArgPresent $extra @('-dev', '--device'))) { $al.AddRange([string[]]@('-dev', $dev)) }
+  if ($P.CacheRamMiB -ge 0) {
+    if (Test-CieArgPresent $extra @('--cache-ram', '-cram')) { throw 'give the prompt-cache size either with -CacheRamMiB or in -ServerArgs, not both' }
+    $al.AddRange([string[]]@('--cache-ram', [string]$P.CacheRamMiB))
+  }
   if ($P.Mtp -and -not (Test-CieArgPresent $extra @('--spec-type'))) { $al.AddRange([string[]]@('--spec-type', 'draft-mtp', '--spec-draft-n-max', '1')) }
   if ($extra.Count -gt 0) { $al.AddRange([string[]]$extra) }
   return @{ Args = $al.ToArray(); Context = $ctx; Parallel = $np; Ubatch = $ub; Initial = $initial; Ceiling = $ceiling; Budget = $budget; Margin = $margin }
@@ -903,6 +1018,8 @@ function Invoke-CieRun {
     Write-Host ('command: llama-server {0}' -f (ConvertTo-CieArgString $plan.Args))
     Write-Host 'env:     LLAMA_MOE_CACHE_TOKEN=<random per-launch token, 48 hex chars>; HIP SDK bin directory prepended to PATH for the child only'
     Write-Host ('plan:    budget {0:N0} MiB, margin {1:N0} MiB, initial cache {2:N0} MiB, ceiling {3:N0} MiB, ubatch {4}, parallel {5}, context {6}' -f $plan.Budget, $plan.Margin, $plan.Initial, $plan.Ceiling, $plan.Ubatch, $plan.Parallel, $plan.Context)
+    if ($P.HostWsCapGiB -gt 0) { Write-Host ('         host working-set cap: hard maximum of {0:N1} GiB (min 256 MiB) applied to the server process right after it starts (SetProcessWorkingSetSizeEx)' -f $P.HostWsCapGiB) }
+    if ($P.CacheRamMiB -ge 0) { Write-Host ('         prompt cache: --cache-ram {0} MiB' -f $P.CacheRamMiB) }
     if ($P.Auto) { Write-Host ('         auto: warm-up of {0} prompt tokens + {1} decoded tokens per iteration; grow by (budget - sampled peak - margin) * 0.9, shrink when over; at most {2} iterations' -f ($plan.Ubatch + 64), $P.WarmupDecode, $P.MaxIterations) }
     if ($P.Elastic) { Write-Host ('         elastic: low-water {0} MiB, high-water {1} MiB, dwell {2}s, min interval {3}s, shrink interval {4}s, max step {5} MiB, poll {6}s' -f $P.LowWaterMiB, $P.HighWaterMiB, $P.DwellSec, $P.MinIntervalSec, $P.ShrinkIntervalSec, $P.MaxStepMiB, $P.PollSec) }
     return 0
@@ -930,17 +1047,28 @@ function Invoke-CieRun {
       $ctx.ReadAdapter = { param($l) @{ used_mib = $fv; total_mib = 16000.0; name = 'fake' } }.GetNewClosure()
     }
     $ctx.Alive = { -not $proc.HasExited }.GetNewClosure()
-    # only processes that this script started or that descend from the server it started, checked by start time so that a reused PID is never touched
-    $started = @{ ($proc.Id) = $proc.StartTime }
+    # only processes that this script started or that descend from the server it started: Process objects captured at the time
+    # (they keep a handle, so a reused PID can never be hit), and every stop waits for the exit
+    $started = @{ ($proc.Id) = $proc }
     $ctx.Started = $started
+    $rootStart = $proc.StartTime
     $ctx.StopServer = {
-      $killed = @()
-      foreach ($id in @($started.Keys)) {
-        $p = Get-Process -Id $id -ErrorAction SilentlyContinue
-        if ($null -ne $p -and $p.StartTime -eq $started[$id]) { try { $p.Kill(); $killed += $id } catch { } }
-      }
-      Write-Host ('stopped server process(es): {0}' -f $(if ($killed.Count) { $killed -join ',' } else { 'none left' }))
+      try {
+        foreach ($id in (Get-CieProcessTree $proc.Id)) {   # a child that was not captured yet (stop during start-up); its start time must not be older than the launcher's
+          if ($started.ContainsKey($id)) { continue }
+          $gp = Get-Process -Id $id -ErrorAction SilentlyContinue
+          if ($null -ne $gp -and $gp.StartTime -ge $rootStart) { $started[$id] = $gp }
+        }
+      } catch { }
+      $rep = Stop-CieProcesses @($started.Values) $say
+      if ($ctx.JsonLog) { Write-CieJsonLine $ctx @{ event = 'stop'; all_exited = $rep.all_exited; seconds = $rep.seconds; gpu_released = $rep.gpu_released; pids = $rep.pids } }
+      return $rep.all_exited
     }.GetNewClosure()
+    $wsDone = @{}
+    if ($P.HostWsCapGiB -gt 0) {
+      foreach ($l in (Set-CieWorkingSetCapOnTree $proc $P.HostWsCapGiB 20 $wsDone)) { Write-Host $l; if ($ctx.JsonLog) { Write-CieJsonLine $ctx @{ event = 'ws-cap'; message = $l } } }
+      foreach ($id in $wsDone.Keys) { if (-not $started.ContainsKey($id)) { $gp = Get-Process -Id $id -ErrorAction SilentlyContinue; if ($null -ne $gp) { $started[$id] = $gp } } }
+    }
     # wait for /health while watching the process
     $deadline = (Get-Date).AddSeconds($P.StartTimeoutSec)
     $ready = $false
@@ -964,7 +1092,10 @@ function Invoke-CieRun {
       throw ("llama-server did not become healthy within {0}s`n--- last log lines ---`n{1}" -f $P.StartTimeoutSec, $tail)
     }
     $ctx.Pids = @(Get-CieProcessTree $proc.Id)
-    foreach ($id in $ctx.Pids) { if (-not $started.ContainsKey($id)) { $gp = Get-Process -Id $id -ErrorAction SilentlyContinue; if ($null -ne $gp) { $started[$id] = $gp.StartTime } } }
+    foreach ($id in $ctx.Pids) { if (-not $started.ContainsKey($id)) { $gp = Get-Process -Id $id -ErrorAction SilentlyContinue; if ($null -ne $gp) { $started[$id] = $gp } } }
+    if ($P.HostWsCapGiB -gt 0) {   # a server process that appeared after the first pass (for example after the model started loading) gets the cap too
+      foreach ($l in (Set-CieWorkingSetCapOnTree $proc $P.HostWsCapGiB 1 $wsDone)) { if ($l -notmatch 'NOT applied') { Write-Host $l } }
+    }
     Write-Host ('server healthy (pids {0})' -f ($ctx.Pids -join ','))
     $stopFile = $P.StopFile; if (-not $stopFile) { $stopFile = Join-Path $logDir 'stop' }
     Write-Host ('stop file: {0}' -f $stopFile)
@@ -974,7 +1105,7 @@ function Invoke-CieRun {
     return $code
   } catch {
     Write-Host ('[error] ' + $_.Exception.Message)
-    if ($null -ne $ctx -and $null -ne $ctx.StopServer) { & $ctx.StopServer } elseif ($proc -and -not $proc.HasExited) { try { $proc.Kill() } catch { } }
+    if ($null -ne $ctx -and $null -ne $ctx.StopServer) { $null = & $ctx.StopServer } elseif ($proc) { $null = Stop-CieProcesses @($proc) $say }
     return 3
   } finally {
     foreach ($pc in $script:CieProcCounters.Values) { try { $pc.Dispose() } catch { } }
@@ -1005,7 +1136,7 @@ cie.ps1 - automatic memory configuration and elastic control for a CIE llama-ser
       -Auto     closed loop: start small, measure the process VRAM during a warm-up, grow the cache to fit the budget
       -Elastic  then watch free VRAM on the adapter and shrink/grow the cache when another workload moves
       -DryRun   print the command and the plan, start nothing
-    options: -Context 8192 -Port 8080 -Device ROCm1 -UBatch 2048 -Parallel 1 -Mtp -ServerArgs "raw llama-server args"
+    options: -Context 8192 -Port 8080 -Device ROCm1 -UBatch 2048 -Parallel 1 -Mtp -ServerArgs "raw llama-server args" -HostWsCapGiB 16 -CacheRamMiB 0
              -InitialCacheMiB 1024 -CacheMaxMiB N -MarginMiB 768 -MinGrowMiB 128 -MaxIterations 6 -WarmupDecode 48
              -AdapterLuid 0x14837 -Server <exe> -LogDir <dir> -StartTimeoutSec 900 -Detach -OnExit stop|leave -StopFile <path>
     elastic: -LowWaterMiB 1024 -HighWaterMiB 3072 -DwellSec 30 -MinIntervalSec 30 -ShrinkIntervalSec 5 -MaxStepMiB 2048
@@ -1028,7 +1159,7 @@ if (-not $NoMain) {
                  CacheMaxMiB = $CacheMaxMiB; MarginMiB = $MarginMiB; MinGrowMiB = $MinGrowMiB; MaxIterations = $MaxIterations; WarmupDecode = $WarmupDecode; AdapterLuid = $AdapterLuid
                  StartTimeoutSec = $StartTimeoutSec; LogDir = $LogDir; Detach = [bool]$Detach; OnExit = $OnExit; StopFile = $StopFile; LowWaterMiB = $LowWaterMiB; HighWaterMiB = $HighWaterMiB
                  DwellSec = $DwellSec; MinIntervalSec = $MinIntervalSec; ShrinkIntervalSec = $ShrinkIntervalSec; MaxStepMiB = $MaxStepMiB; ShrinkPadMiB = $ShrinkPadMiB
-                 ElasticMinGrowMiB = $ElasticMinGrowMiB; PollSec = $PollSec; MaxRunSec = $MaxRunSec; MaxGrowsPerHour = $MaxGrowsPerHour }
+                 ElasticMinGrowMiB = $ElasticMinGrowMiB; PollSec = $PollSec; MaxRunSec = $MaxRunSec; MaxGrowsPerHour = $MaxGrowsPerHour; HostWsCapGiB = $HostWsCapGiB; CacheRamMiB = $CacheRamMiB }
         if ($Rest -and $Rest.Count -gt 0) { throw ('unexpected arguments: {0}. Put raw llama-server arguments in -ServerArgs "..." (PowerShell 5.1 has no "--" separator).' -f ($Rest -join ' ')) }
         $exit = Invoke-CieRun $pp
       }

@@ -246,11 +246,32 @@ $out = & $ps -NoProfile -ExecutionPolicy Bypass -File $cie run -Model 'C:\m x.gg
 Assert-That ($LASTEXITCODE -eq 0) 'DryRun exits 0'
 Assert-That ($out -match '--cpu-moe' -and $out -match '--moe-cache-max-mib 11520' -and $out -match '--endpoint-moe-cache' -and $out -match '--moe-cache-mib 1024') 'DryRun prints the cache flags and the ceiling'
 Assert-That ($out -match '--spec-type draft-mtp' -and $out -match '-dev ROCm1' -and $out -match '-ub 2048' -and $out -match '-c 4096') 'DryRun prints MTP, device, ubatch and the context from -ServerArgs'
+Assert-That ($out -notmatch 'cache-ram') 'DryRun: no --cache-ram by default'
 Assert-That ($out -notmatch '-c 8192') 'a context in -ServerArgs replaces the default'
+$out = & $ps -NoProfile -ExecutionPolicy Bypass -File $cie run -Model x -VramBudgetMiB 8192 -Auto -DryRun -CacheRamMiB 0 -HostWsCapGiB 16 | Out-String
+Assert-That ($out -match '--cache-ram 0' -and $out -match 'working-set cap: hard maximum of 16.0 GiB') 'DryRun: -CacheRamMiB and -HostWsCapGiB are shown'
+$out = & $ps -NoProfile -ExecutionPolicy Bypass -File $cie run -Model x -VramBudgetMiB 8192 -Auto -DryRun -CacheRamMiB 0 -ServerArgs '--cache-ram 5' | Out-String
+Assert-That ($LASTEXITCODE -ne 0 -and $out -match 'not both') 'both -CacheRamMiB and --cache-ram in -ServerArgs are refused'
 $out = & $ps -NoProfile -ExecutionPolicy Bypass -File $cie run -Model x -VramBudgetMiB 8192 -Auto -DryRun -ServerArgs '--port 9' | Out-String
 Assert-That ($LASTEXITCODE -ne 0 -and $out -match 'do not pass --port') 'a conflicting -ServerArgs flag is refused'
 $out = & $ps -NoProfile -ExecutionPolicy Bypass -File $cie run -Model x -Auto -DryRun | Out-String
 Assert-That ($LASTEXITCODE -ne 0 -and $out -match 'VramBudgetMiB is required') 'missing budget is refused'
+
+Write-Host '[11b] Stop-CieProcesses waits for the exit and only touches what it is given'
+$sleeper = Start-Process powershell.exe -ArgumentList '-NoProfile -Command Start-Sleep -Seconds 120' -WindowStyle Hidden -PassThru
+$bystander = Start-Process powershell.exe -ArgumentList '-NoProfile -Command Start-Sleep -Seconds 120' -WindowStyle Hidden -PassThru
+try {
+  $null = $sleeper.Handle; $null = $bystander.Handle
+  Start-Sleep -Milliseconds 500
+  $said2 = New-Object System.Collections.ArrayList
+  $rep = Stop-CieProcesses @($sleeper) { param($m) [void]$said2.Add($m) } 30 0
+  Assert-That $rep.all_exited 'reports all exited'
+  Assert-That $sleeper.HasExited 'the stopped process has exited when the function returns'
+  Assert-That (-not $bystander.HasExited) 'another process is untouched'
+  Assert-That ((@($said2) -join ' ') -match "server pid $($sleeper.Id) exited") 'the exit is logged'
+  $rep = Stop-CieProcesses @($sleeper) { param($m) } 30 0
+  Assert-That $rep.all_exited 'stopping an already exited process is fine'
+} finally { try { $bystander.Kill() } catch { }; try { $sleeper.Kill() } catch { } }
 
 Write-Host '[12] cie.ps1 run end to end against a stand-alone mock started through a .cmd stub'
 $work = Join-Path ([IO.Path]::GetTempPath()) ('cie-e2e-' + [guid]::NewGuid().ToString('N'))
@@ -279,11 +300,13 @@ try {
   Assert-Eq $r.code 3 'A: exit code 3'
   Assert-That ($r.text -match 'no GPU memory counter') 'A: says no GPU memory counter was found'
   $mockPid = [int](Get-Content (Join-Path $work 'pid.txt'))
-  Start-Sleep -Seconds 2
-  Assert-That ($null -eq (Get-Process -Id $mockPid -ErrorAction SilentlyContinue)) 'A: the server process it started is stopped'
+  Assert-That ($null -eq (Get-Process -Id $mockPid -ErrorAction SilentlyContinue)) 'A: the server process is already gone when cie.ps1 returns (no grace period needed)'
+  Assert-That ($r.text -match 'exited \(code' -and $r.text -match 'after the stop request') 'A: the exit is reported in the log'
+  Assert-That ((Get-Content (Join-Path $work 'a\decisions.jsonl') -Raw) -match '"event":"stop"') 'A: a stop event is in decisions.jsonl'
   $args1 = Get-Content (Join-Path $work 'args.txt') -Raw; $tok = (Get-Content (Join-Path $work 'tok.txt') -Raw).Trim()
   Assert-Eq $tok.Length 48 'A: the child received a 48-char token in its environment'
   Assert-That ($args1 -notmatch [regex]::Escape($tok)) 'A: the token is not on the command line'
+  Assert-That ($args1 -notmatch 'cache-ram') 'A: --cache-ram is not passed by default'
   Assert-That ($args1 -match '--endpoint-moe-cache' -and $args1 -match '--cpu-moe' -and $args1 -match '--moe-cache-max-mib 9472' -and $args1 -match '--host 127.0.0.1') 'A: the child got the endpoint flags'
   # B: a server that exits at start
   $r = Invoke-CieChild @('run', '-Model', 'x.gguf', '-Server', ('"' + (Join-Path $work 'exit7.cmd') + '"'), '-VramBudgetMiB', '10240', '-Auto', '-Port', ($port + 1), '-LogDir', ('"' + (Join-Path $work 'b') + '"'), '-StartTimeoutSec', '60')
@@ -295,10 +318,11 @@ try {
   Assert-Eq $r.code 0 'C: exit code 0'
   Assert-That ($r.text -match 'chosen expert cache: 9,472 MiB' -or $r.text -match 'chosen expert cache: 9472 MiB') 'C: grew to the ceiling with the token accepted by the server'
   Assert-That (Test-Path (Join-Path $work 'c\decisions.jsonl')) 'C: decisions.jsonl written'
+  Assert-That ($null -eq (Get-Process -Id ([int](Get-Content (Join-Path $work 'pid.txt'))) -ErrorAction SilentlyContinue)) 'C: the server is gone when cie.ps1 returns after -MaxRunSec'
   # D: -Detach leaves the server running, exits at once, and does not hang a caller that reads its output pipe
   $psi = New-Object System.Diagnostics.ProcessStartInfo
   $psi.FileName = 'powershell.exe'
-  $psi.Arguments = '-NoProfile -ExecutionPolicy Bypass -File "' + $cie + '" run -Model x.gguf -Server "' + $stub + '" -VramBudgetMiB 10240 -Auto -Port ' + ($port + 3) + ' -LogDir "' + (Join-Path $work 'd') + '" -StartTimeoutSec 60 -Detach'
+  $psi.Arguments = '-NoProfile -ExecutionPolicy Bypass -File "' + $cie + '" run -Model x.gguf -Server "' + $stub + '" -VramBudgetMiB 10240 -Auto -Port ' + ($port + 3) + ' -LogDir "' + (Join-Path $work 'd') + '" -StartTimeoutSec 60 -Detach -HostWsCapGiB 2 -CacheRamMiB 0'
   $psi.UseShellExecute = $false; $psi.RedirectStandardOutput = $true; $psi.CreateNoWindow = $true
   $pr = [System.Diagnostics.Process]::Start($psi)
   $readTask = $pr.StandardOutput.ReadToEndAsync()
@@ -309,6 +333,10 @@ try {
   Assert-That $eof 'D: a caller reading the output pipe sees EOF (the detached server does not inherit the pipe)'
   Assert-That (Test-Path (Join-Path $work 'd\token.txt')) 'D: token.txt written'
   $dpid = [int](Get-Content (Join-Path $work 'pid.txt'))
+  Assert-That ((Get-Content (Join-Path $work 'args.txt') -Raw) -match '--cache-ram 0') 'D: -CacheRamMiB 0 reached the server as --cache-ram 0'
+  Assert-That ($txt -match 'working-set cap 2\.0 GiB on pid \d+: OK min=268435456 max=2147483648') 'D: the working-set cap is applied and logged'
+  $capNow = Get-CieWorkingSetCap $dpid
+  Assert-That ($capNow -match 'max=2147483648 flags=0x([0-9a-f]+)' -and ([Convert]::ToInt32($Matches[1], 16) -band 4) -eq 4) ('D: read back from the OS: hard maximum 2 GiB enabled (' + $capNow + ')')
   Assert-That ($null -ne (Get-Process -Id $dpid -ErrorAction SilentlyContinue)) 'D: the detached server is still running'
   foreach ($q in @($dpid)) { Get-Process -Id $q -ErrorAction SilentlyContinue | Stop-Process -Force }   # cleanup of our own test process
   if (-not $eof) { try { $pr.Kill() } catch { } }
