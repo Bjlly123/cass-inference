@@ -390,6 +390,86 @@ static void test_keep_scale() {
     }
 }
 
+// ---- the plan of a seed and the order of its steps
+
+static void test_plan() {
+    std::vector<llama_moe_keep_candidate> c = {
+        cand(1, 20, 3, 8.0f, 5), cand(0, 1, 1, 4.0f, 7), cand(1, 20, 4, 6.0f, 9), cand(0, 1, 2, 5.0f, 3), cand(1, 21, 0, 1.0f, 1), cand(0, 2, 0, 9.0f, 2),
+    };
+    const auto p = llama_moe_resize_plan(c, { 8, 8 });
+    CHECK(p.kept.size() == 6);
+    // runs: one per (group, layer), they partition kept in order
+    CHECK(p.runs.size() == 4); // (0,1) (0,2) (1,20) (1,21)
+    size_t next = 0;
+    for (const auto & r : p.runs) {
+        CHECK(r.first == next && r.count > 0);
+        for (size_t i = r.first; i < r.first + r.count && i < p.kept.size(); ++i) {
+            CHECK(p.kept[i].group == r.group && p.kept[i].layer == r.layer);
+        }
+        next = r.first + r.count;
+    }
+    CHECK(next == p.kept.size());
+    CHECK(p.runs.size() == 4 && p.runs[0].count == 2 && p.runs[2].count == 2 && p.runs[3].count == 1);
+    // one recency order per group, the same as the direct call
+    CHECK(p.order.size() == 2);
+    CHECK(p.order.size() == 2 && p.order[0] == llama_moe_resize_recency_order(p.kept, 0) && p.order[1] == llama_moe_resize_recency_order(p.kept, 1));
+    // nothing resident, or no capacity: an empty plan with an order per group
+    const auto e = llama_moe_resize_plan({}, { 4, 4, 4 });
+    CHECK(e.kept.empty() && e.runs.empty() && e.order.size() == 3);
+    const auto z = llama_moe_resize_plan(c, { 0, 0 });
+    CHECK(z.kept.empty() && z.runs.empty());
+}
+
+struct seed_log {
+    std::vector<std::string> ev;
+    llama_moe_seed_ops ops(bool up_throws, bool sync_throws, bool commit_throws, bool reset_throws) {
+        llama_moe_seed_ops o;
+        o.upload = [this, up_throws]() { ev.push_back("upload"); if (up_throws) throw std::runtime_error("no memory in group 2"); };
+        o.sync   = [this, sync_throws]() { ev.push_back("sync"); if (sync_throws) throw std::runtime_error("device lost"); };
+        o.commit = [this, commit_throws]() { ev.push_back("commit"); if (commit_throws) throw std::runtime_error("commit failed"); };
+        o.reset  = [this, reset_throws]() { ev.push_back("reset"); if (reset_throws) throw std::runtime_error("reset failed"); };
+        return o;
+    }
+};
+
+static void test_seed_run() {
+    std::string err;
+    {
+        seed_log l;
+        CHECK(llama_moe_seed_run(l.ops(false, false, false, false), err));
+        CHECK((l.ev == std::vector<std::string>{ "upload", "sync", "commit" })); // the state is committed only after the devices are done
+    }
+    {
+        // an upload that fails part way: the devices are still waited for (transfers may be in flight), nothing is committed, everything is reset
+        seed_log l;
+        err.clear();
+        CHECK(!llama_moe_seed_run(l.ops(true, false, false, false), err));
+        CHECK((l.ev == std::vector<std::string>{ "upload", "sync", "reset" }));
+        CHECK(err.find("no memory in group 2") != std::string::npos);
+    }
+    {
+        seed_log l;
+        err.clear();
+        CHECK(!llama_moe_seed_run(l.ops(false, true, false, false), err));
+        CHECK((l.ev == std::vector<std::string>{ "upload", "sync", "reset" })); // no commit after a failed wait
+    }
+    {
+        // a commit that fails resets what it may have set
+        seed_log l;
+        err.clear();
+        CHECK(!llama_moe_seed_run(l.ops(false, false, true, false), err));
+        CHECK((l.ev == std::vector<std::string>{ "upload", "sync", "commit", "reset" }));
+    }
+    {
+        // both fail: the first error is the one reported, and a reset that throws does not escape
+        seed_log l;
+        err.clear();
+        CHECK(!llama_moe_seed_run(l.ops(true, true, false, true), err));
+        CHECK((l.ev == std::vector<std::string>{ "upload", "sync", "reset" }));
+        CHECK(err.find("no memory") != std::string::npos);
+    }
+}
+
 int main() {
     test_check();
     test_shrink_grow();
@@ -402,6 +482,8 @@ int main() {
     test_keep_ties_and_garbage();
     test_keep_groups_and_order();
     test_keep_scale();
+    test_plan();
+    test_seed_run();
 
     if (n_failed > 0) {
         fprintf(stderr, "test-moe-resize: %d check(s) failed\n", n_failed);

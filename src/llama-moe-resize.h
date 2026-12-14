@@ -81,3 +81,36 @@ std::vector<llama_moe_keep_slot> llama_moe_resize_select(const std::vector<llama
 // the order in which the kept experts of a group are put in the recency lists: the least recently used first (ties by slot)
 // returns indices into kept, of the entries of this group only
 std::vector<size_t> llama_moe_resize_recency_order(const std::vector<llama_moe_keep_slot> & kept, int32_t group);
+
+// everything a seed needs that can throw (it allocates), computed before anything is uploaded or changed:
+// the kept experts, the uploads as runs of one layer (a run is kept[first, first + count), the experts of a layer in expert order in consecutive slots)
+// and, per group, the order in which the kept experts enter the recency lists
+struct llama_moe_keep_plan {
+    struct run {
+        int32_t group;
+        int32_t layer;
+        size_t  first;
+        size_t  count;
+    };
+    std::vector<llama_moe_keep_slot> kept;
+    std::vector<run>                 runs;
+    std::vector<std::vector<size_t>> order; // [group] indices into kept, least recently used first
+};
+
+llama_moe_keep_plan llama_moe_resize_plan(const std::vector<llama_moe_keep_candidate> & candidates, const std::vector<int32_t> & capacity);
+
+// the steps of a seed, in the only order that keeps the cache consistent:
+//   upload: issue the uploads (may throw after some of them were issued)
+//   sync:   wait for every device that may have received an upload (must run whether or not upload threw)
+//   commit: set the lookup state to describe the uploaded experts (must not throw in practice; an exception is a failure)
+//   reset:  set ALL lookup state of ALL groups back to empty (must not throw)
+struct llama_moe_seed_ops {
+    std::function<void()> upload;
+    std::function<void()> sync;
+    std::function<void()> commit;
+    std::function<void()> reset;
+};
+
+// upload, then sync, then commit; on any failure (the sync always runs) reset, so the cache is either fully seeded or fully empty
+// returns true if committed; on false, error says why. never throws
+bool llama_moe_seed_run(const llama_moe_seed_ops & ops, std::string & error);

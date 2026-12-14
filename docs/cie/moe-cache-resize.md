@@ -25,7 +25,7 @@ A cache slot holds the exact bytes of one expert of one layer, copied from the m
 2. After the new cache is allocated, for each device group it picks the experts with the highest decayed count, as many as the new slots, uploads them from the host copy with the same code that uploads a miss, and restores the statistics and the recency order. Shrinking keeps the best experts, growing keeps all of them and leaves the extra slots empty (they fill on demand). A resize to 0 keeps the record for the next resize.
 3. The old and the new device buffers still never exist together. Extra host memory is the record only. The upload moves refill work from the first decodes into the resize: the resize takes longer (`last_us` in `/moe-cache`) and the first tokens are faster. Both are to be measured on your setup.
 
-If the fill fails, the cache starts empty and the resize still succeeds.
+If the fill fails, the devices are waited for, all lookup state is reset and the cache starts empty (never half filled); the resize still succeeds.
 
 | Variable | Meaning |
 |---|---|
@@ -101,6 +101,7 @@ These are known and are not fixed in this release. For live resizing, use a stan
 - **A snapshot can be wrong after a telemetry failure.** If building the state JSON fails (for example, out of memory), the library publishes `{"capable": false, "usable": false, "error": ...}` even if the context is healthy. A GET can then show that until the next refresh.
 - **A completed resize can be misreported.** If a logging exception happens after the new cache is installed, or the result cannot be delivered, the client can see a failure for a resize that was applied. After any error, read the state with GET before retrying.
 - **Router-managed children.** A direct resize of a child that a router manages does not update the router's memory figures, which it reported when the child became ready, so they go stale. A direct call to a child also bypasses the router's API key. Children reject browser requests. An external allocator should use its own measurements.
+- **Direct I/O and a replaced model file.** With direct I/O the cache reopens the model file by its path at every rebuild and accepts it if the size matches. If the file was replaced by another file of the same size while the server runs, the rebuilt cache (and the warm-start fill) can read the other file's bytes. Do not replace a model file under a running server.
 - A failed rebuild can leave the context without a cache or, rarely, unusable (see above). Restoration of the previous size is best effort.
 
 ## Not included

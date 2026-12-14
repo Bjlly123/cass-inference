@@ -154,3 +154,49 @@ std::vector<size_t> llama_moe_resize_recency_order(const std::vector<llama_moe_k
     });
     return res;
 }
+
+llama_moe_keep_plan llama_moe_resize_plan(const std::vector<llama_moe_keep_candidate> & candidates, const std::vector<int32_t> & capacity) {
+    llama_moe_keep_plan plan;
+    plan.kept = llama_moe_resize_select(candidates, capacity);
+    for (size_t i = 0; i < plan.kept.size();) {
+        size_t j = i;
+        while (j < plan.kept.size() && plan.kept[j].group == plan.kept[i].group && plan.kept[j].layer == plan.kept[i].layer) {
+            j++;
+        }
+        plan.runs.push_back({ plan.kept[i].group, plan.kept[i].layer, i, j - i });
+        i = j;
+    }
+    plan.order.resize(capacity.size());
+    for (size_t g = 0; g < capacity.size(); ++g) {
+        plan.order[g] = llama_moe_resize_recency_order(plan.kept, (int32_t) g);
+    }
+    return plan;
+}
+
+bool llama_moe_seed_run(const llama_moe_seed_ops & ops, std::string & error) {
+    bool failed = false;
+    auto step = [&](const std::function<void()> & f) {
+        try {
+            f();
+        } catch (const std::exception & e) {
+            if (!failed) {
+                llama_moe_resize_set_error(error, e.what(), false);
+            }
+            failed = true;
+        } catch (...) {
+            failed = true;
+        }
+    };
+    step(ops.upload);
+    step(ops.sync); // also after a failed upload: transfers may be in flight
+    if (!failed) {
+        step(ops.commit);
+    }
+    if (failed) {
+        try {
+            ops.reset();
+        } catch (...) {
+        }
+    }
+    return !failed;
+}

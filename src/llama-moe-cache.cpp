@@ -86,12 +86,24 @@ struct moe_cache_lru {
         this->n_slots  = n_slots;
         this->empty    = n_slots;
         slot_map.assign(n_layer, nullptr);
-        key_of.assign(n_slots, -1);
+        key_of.resize(n_slots);
         prev.resize(n_slots);
         next.resize(n_slots);
+        list_of.resize(n_slots);
+        crf.resize((size_t) n_layer*n_expert);
+        last_use.resize((size_t) n_layer*n_expert);
+        clock.resize(n_layer);
+        clear();
+        seen.assign(n_expert, 0);
+    }
+
+    // the state after init(), without allocating: no slot holds an expert (all in the first list), no expert is cached, no statistics
+    // the slot maps keep their memory (the layers that have one read n_expert entries of it)
+    void clear() {
         for (int32_t s = 0; s < n_slots; ++s) {
-            prev[s] = s - 1;
-            next[s] = s + 1 < n_slots ? s + 1 : -1;
+            key_of[s] = -1;
+            prev[s]   = s - 1;
+            next[s]   = s + 1 < n_slots ? s + 1 : -1;
         }
         for (int c = 0; c < n_class; ++c) {
             head[c] = -1;
@@ -99,11 +111,16 @@ struct moe_cache_lru {
         }
         head[0] = 0;
         tail[0] = n_slots - 1;
-        list_of.assign(n_slots, 0);
-        crf.assign((size_t) n_layer*n_expert, 0.0f);
-        last_use.assign((size_t) n_layer*n_expert, -1);
-        clock.assign(n_layer, 0);
-        seen.assign(n_expert, 0);
+        std::fill(list_of.begin(), list_of.end(), 0);
+        n_filled = 0;
+        std::fill(crf.begin(), crf.end(), 0.0f);
+        std::fill(last_use.begin(), last_use.end(), -1);
+        std::fill(clock.begin(), clock.end(), 0);
+        for (int32_t * slots : slot_map) {
+            if (slots != nullptr) {
+                std::fill(slots, slots + n_expert, empty);
+            }
+        }
     }
 
     // move slot s to the most recently used end of list c
@@ -1905,7 +1922,8 @@ struct llama_moe_cache::impl {
 
     // resize: fill the new, empty cache with the most valuable experts of the old one, see llama_moe_cache::seed
     // the experts are copied from the host, exactly as a miss would be, then the lookup state is set to what the cache would have if it had held them
-    // nothing of the lookup state changes before every upload has been issued, so a failure leaves the cache empty
+    // the order is: prepare everything that allocates, upload, wait for the devices, commit the lookup state (no allocation); a failure after the
+    // prepare waits for the devices and empties ALL groups, so the cache is either fully seeded or empty, and the caller can free it
     llama_moe_cache_seed_result seed(const llama_moe_cache_snapshot & snap, bool check) {
         llama_moe_cache_seed_result res;
         const int64_t t0 = ggml_time_us();
@@ -1938,71 +1956,85 @@ struct llama_moe_cache::impl {
                 }
             }
         }
-        const std::vector<llama_moe_keep_slot> kept = llama_moe_resize_select(cands, capacity);
+        // 1. prepare: everything that allocates, before a byte is uploaded or any state changes (a throw here leaves the cache as it was)
+        const llama_moe_keep_plan plan = llama_moe_resize_plan(cands, capacity);
+        const std::vector<llama_moe_keep_slot> & kept = plan.kept;
+        std::vector<std::vector<moe_cache_lru::fill>> run_fills(plan.runs.size());
+        for (size_t ir = 0; ir < plan.runs.size(); ++ir) {
+            const auto & r = plan.runs[ir];
+            run_fills[ir].reserve(r.count);
+            for (size_t i = r.first; i < r.first + r.count; ++i) {
+                run_fills[ir].push_back({ kept[i].expert, kept[i].slot });
+            }
+        }
+        uploads.reserve(plan.runs.size()*8);
 
-        // the uploads: one group at a time, one layer at a time (the experts of a layer in expert order, in consecutive slots)
-        std::vector<bool> used(devices.size(), false);
-        try {
-            for (size_t i = 0; i < kept.size();) {
-                size_t j = i;
-                while (j < kept.size() && kept[j].group == kept[i].group) {
-                    size_t k = j;
-                    std::vector<moe_cache_lru::fill> fl;
-                    for (; k < kept.size() && kept[k].group == kept[i].group && kept[k].layer == kept[j].layer; ++k) {
-                        fl.push_back({ kept[k].expert, kept[k].slot });
+        // 2. upload (one group at a time, one layer at a time), wait for the devices, 3. commit the lookup state; any failure resets ALL groups
+        llama_moe_seed_ops ops;
+        ops.upload = [&]() {
+            for (size_t ir = 0; ir < plan.runs.size(); ++ir) {
+                const auto & r = plan.runs[ir];
+                const group & g = groups[r.group];
+                res.bytes += upload_fills(devices[g.id].backend, g, layers[r.layer], run_fills[ir], false);
+                if (ir + 1 == plan.runs.size() || plan.runs[ir + 1].group != r.group) {
+                    if (!uploads.empty()) {
+                        reader->upload(devices[g.id].backend, uploads);
+                        uploads.clear();
                     }
-                    const group & g = groups[kept[i].group];
-                    res.bytes += upload_fills(devices[g.id].backend, g, layers[kept[j].layer], fl, false);
-                    j = k;
-                }
-                const group & g = groups[kept[i].group];
-                if (!uploads.empty()) {
-                    reader->upload(devices[g.id].backend, uploads);
-                    uploads.clear();
-                }
-                used[g.id] = true;
-                i = j;
-            }
-            for (size_t id = 0; id < devices.size(); ++id) {
-                if (used[id]) {
-                    ggml_backend_synchronize(devices[id].backend);
                 }
             }
-        } catch (...) {
-            uploads.clear(); // the queued reads must not go to a later miss
-            throw;
+        };
+        ops.sync = [&]() {
+            // every device that has a run, whether or not its uploads were issued: an upload may be in flight
+            for (const auto & r : plan.runs) {
+                ggml_backend_synchronize(devices[groups[r.group].id].backend);
+            }
+        };
+        ops.commit = [&]() {
+            // the statistics of every expert of the cached layers, then the kept experts: no allocation
+            for (size_t ig = 0; ig < groups.size(); ++ig) {
+                group & g = groups[ig];
+                if (capacity[ig] == 0) {
+                    continue;
+                }
+                moe_cache_lru & lru = g.lru;
+                for (int32_t il : g.layers) {
+                    if (snap_of[il] < 0) {
+                        continue;
+                    }
+                    const auto & sl = snap.layers[snap_of[il]];
+                    std::copy(sl.crf.begin(),      sl.crf.end(),      lru.crf.begin()      + (size_t) il*lru.n_expert);
+                    std::copy(sl.last_use.begin(), sl.last_use.end(), lru.last_use.begin() + (size_t) il*lru.n_expert);
+                    lru.clock[il] = sl.clock;
+                }
+                for (size_t idx : plan.order[ig]) {
+                    const auto & k = kept[idx];
+                    const int32_t key = lru.make_key(k.layer, k.expert);
+                    lru.key_of[k.slot]              = key;
+                    lru.slot_map[k.layer][k.expert] = k.slot;
+                    lru.n_filled++;
+                    // the class of the CRF as of its last use, which is its CRF now
+                    lru.move(k.slot, moe_cache_lru::class_of_crf(std::max(lru.crf[key], 1.0f)));
+                }
+                g.dev.host_newer = true;
+            }
+        };
+        ops.reset = [&]() {
+            uploads.clear(); // the queued reads must not go to a later miss (the devices were synchronized before)
+            for (size_t ig = 0; ig < groups.size(); ++ig) {
+                if (capacity[ig] > 0) {
+                    groups[ig].lru.clear();
+                    groups[ig].dev.host_newer = true;
+                }
+            }
+        };
+        std::string error;
+        if (!llama_moe_seed_run(ops, error)) {
+            throw std::runtime_error(error.empty() ? "the uploads failed" : error);
         }
         res.kept = kept.size();
 
-        // the lookup state: the statistics of every expert of the cached layers, then the kept experts
-        for (size_t ig = 0; ig < groups.size(); ++ig) {
-            group & g = groups[ig];
-            if (capacity[ig] == 0) {
-                continue;
-            }
-            moe_cache_lru & lru = g.lru;
-            for (int32_t il : g.layers) {
-                if (snap_of[il] < 0) {
-                    continue;
-                }
-                const auto & sl = snap.layers[snap_of[il]];
-                std::copy(sl.crf.begin(),      sl.crf.end(),      lru.crf.begin()      + (size_t) il*lru.n_expert);
-                std::copy(sl.last_use.begin(), sl.last_use.end(), lru.last_use.begin() + (size_t) il*lru.n_expert);
-                lru.clock[il] = sl.clock;
-            }
-            for (size_t idx : llama_moe_resize_recency_order(kept, (int32_t) ig)) {
-                const auto & k = kept[idx];
-                const int32_t key = lru.make_key(k.layer, k.expert);
-                lru.key_of[k.slot]            = key;
-                lru.slot_map[k.layer][k.expert] = k.slot;
-                lru.n_filled++;
-                // the class of the CRF as of its last use, which is its CRF now
-                lru.move(k.slot, moe_cache_lru::class_of_crf(std::max(lru.crf[key], 1.0f)));
-            }
-            g.dev.host_newer = true;
-        }
-
-        if (check) {
+        if (check) try {
             res.verified = true;
             std::vector<uint8_t> buf;
             for (const auto & k : kept) {
@@ -2029,10 +2061,14 @@ struct llama_moe_cache::impl {
                     res.mismatch += !same;
                 }
             }
+        } catch (const std::exception & e) {
+            // the cache is seeded and consistent, only the check could not finish
+            res.verified = false;
+            LLAMA_LOG_WARN("llama_moe_cache: seed check failed: %s\n", e.what());
         }
         res.us = ggml_time_us() - t0;
         LLAMA_LOG_INFO("llama_moe_cache: seed: kept %zu of %zu resident experts, %.2f MiB uploaded, %.1f ms\n", res.kept, res.resident, res.bytes/1024.0/1024.0, res.us/1000.0);
-        if (check) {
+        if (check && res.verified) {
             LLAMA_LOG_INFO("llama_moe_cache: seed check: kept=%zu tensors checked=%zu mismatches=%zu (host bytes%s)\n", res.kept, res.checked, res.mismatch,
                 std::any_of(snap.layers.begin(), snap.layers.end(), [](const auto & sl) { return !sl.hash.empty(); }) ? " and the old device bytes" : "");
         }
