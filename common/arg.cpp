@@ -741,6 +741,9 @@ void common_models_handler_apply(common_models_handler & handler, common_params 
 // CLI argument parsing functions
 //
 
+// set while parsing a server command line that has --standalone: --list-devices then also prints each device's PCI identity
+static bool g_list_devices_with_id = false;
+
 // apply config files (if present), a later file overrides an earlier one:
 // 1. system-wide: /etc/llama.cpp/config.ini (%PROGRAMDATA%\llama.cpp\config.ini on windows)
 // 2. user-level: ${XDG_CONFIG_HOME:-~/.config}/llama.cpp/config.ini (%APPDATA%\llama.cpp\config.ini on windows)
@@ -830,6 +833,7 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         }
     }
     // config file applies first, so env variables and CLI arguments override it; a server started with --standalone reads none
+    g_list_devices_with_id = standalone;
     if (standalone) {
         LOG_INF("%s", "--standalone: system and user config files are not read\n");
         // an out-of-tree backend named by GGML_BACKEND_PATH would be loaded into the process when the devices are resolved below
@@ -1223,7 +1227,13 @@ void common_print_available_devices() {
     for (auto * dev : devices) {
         size_t free, total;
         ggml_backend_dev_memory(dev, &free, &total);
-        printf("  %s: %s (%zu MiB, %zu MiB free)\n", ggml_backend_dev_name(dev), ggml_backend_dev_description(dev), total / MiB, free / MiB);
+        ggml_backend_dev_props props;
+        ggml_backend_dev_get_props(dev, &props);
+        if (g_list_devices_with_id && props.device_id != nullptr && props.device_id[0] != '\0') {
+            printf("  %s: %s (%zu MiB, %zu MiB free) [pci %s]\n", ggml_backend_dev_name(dev), ggml_backend_dev_description(dev), total / MiB, free / MiB, props.device_id);
+        } else {
+            printf("  %s: %s (%zu MiB, %zu MiB free)\n", ggml_backend_dev_name(dev), ggml_backend_dev_description(dev), total / MiB, free / MiB);
+        }
     }
 }
 

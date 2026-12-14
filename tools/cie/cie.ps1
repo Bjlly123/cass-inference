@@ -1060,7 +1060,12 @@ function Read-CieDeviceList {
   foreach ($line in ($Text -split "`r?`n")) {
     if (-not $hdr) { if ($line -match 'Available devices') { $hdr = $true }; continue }
     if ($line -match '^\s*$') { continue }
-    if ($line -match '^\s+([^\s:]+):\s+(.+?)\s*$') { $rows += @{ name = $Matches[1]; desc = $Matches[2] } } else { $bad += $line }
+    # with --standalone the server appends the device's PCI identity: "... (16368 MiB, 15000 MiB free) [pci 0000:06:00.0]"
+    if ($line -match '^\s+([^\s:]+):\s+(.+?)\s*$') {
+      $nm = $Matches[1]; $ds = $Matches[2]; $id = ''
+      if ($ds -match '^(.*?)\s*\[pci ([0-9A-Za-z:.\-]+)\]$') { $ds = $Matches[1]; $id = $Matches[2] }
+      $rows += @{ name = $nm; desc = $ds; id = $id }
+    } else { $bad += $line }
   }
   return @{ header = $hdr; rows = $rows; bad = $bad }
 }
@@ -1236,10 +1241,13 @@ function Get-CieChildGpuEnv {
   # One chosen GPU "ROCm<N>" / "CUDA<N>" (index N among the devices the probe saw, with no mask in the parent environment) becomes a child
   # environment in which that GPU is the only visible one: HIP_VISIBLE_DEVICES = CUDA_VISIBLE_DEVICES = N. The server is then given
   # -dev <backend>0. Other backends are not isolated (see the gate). Returns @{ ok; error; child_name; env; physical }.
-  param([string]$Name)
+  param([string]$Name, [string]$PciId = '')
   if ($Name -notmatch '^(ROCm|CUDA)(\d+)$') { return @{ ok = $false; error = ("the device '{0}' is not a HIP (ROCm<n>) or CUDA (CUDA<n>) GPU, the only backends this launcher can isolate" -f $Name) } }
   $prefix = $Matches[1]; $phys = [string][int]$Matches[2]
   $envv = [ordered]@{ HIP_VISIBLE_DEVICES = $phys; CUDA_VISIBLE_DEVICES = $phys }
+  # the server (--standalone) refuses to load anything unless the one GPU it sees has this PCI identity, so a mask that the runtime maps
+  # to another physical GPU (for example when it skips an unsupported device) stops the launch instead of using that GPU
+  if ($PciId) { $envv['LLAMA_STANDALONE_DEVICE_ID'] = $PciId }
   return @{ ok = $true; child_name = ($prefix + '0'); env = $envv; physical = $phys }
 }
 
@@ -1304,7 +1312,13 @@ function Resolve-CieLaunchDevice {
   }
   if ($all) { return @{ ok = $true; ChildDevice = $chosen; Env = @{}; Note = ('-AllDevices: the server gets -dev {0} and sees every GPU (no isolation)' -f $chosen); Authoritative = $complete } }
   if (-not (Test-CieGpuDeviceName $chosen)) { return @{ ok = $true; ChildDevice = $chosen; Env = @{}; Note = ('-dev {0}: not a GPU' -f $chosen); Authoritative = $complete } }
-  $ce = Get-CieChildGpuEnv $chosen
+  $pci = ''
+  if ($complete -and $info.source -eq 'server') {
+    $row = @($info.devices | Where-Object { $_.name -eq $chosen } | Select-Object -First 1)
+    if ($row.Count -gt 0 -and $row[0].ContainsKey('id')) { $pci = [string]$row[0].id }
+    if (-not $pci) { return (& $no ("llama-server did not report the PCI identity of {0} (llama-server --standalone --list-devices), so the launcher cannot check that the server gets that GPU. Use -AllDevices or start llama-server yourself. Nothing was started." -f $chosen)) }
+  }
+  $ce = Get-CieChildGpuEnv $chosen $pci
   if (-not $ce.ok) {
     return (& $no ("Cannot isolate {0}: {1}. Nothing was started." -f $chosen, $ce.error))
   }
@@ -1372,14 +1386,16 @@ function Invoke-CieRun {
   if ($P.VramBudgetMiB -le 0) { throw '-VramBudgetMiB is required (for example 12288)' }
   if (-not $P.Auto -and $P.CacheMiB -le 0) { throw 'without -Auto, give the fixed cache size with -CacheMiB' }
   if ($P.Elastic -and $P.Detach) { throw '-Elastic needs the script to stay attached; do not combine it with -Detach' }
+  # the launcher's own requests (/health, /props, /moe-cache, /completion) carry no API key, so a server with one would answer them 401.
+  # Checked first, and reported by option name only (never the value)
+  $akArgs = @(@(Split-CieArgString $P.ServerArgs) | Where-Object { $_ -match '(?i)^--api[-_]key([-_]file)?(=|$)' } | ForEach-Object { ($_ -split '=', 2)[0] })
+  $akEnv = @(@('LLAMA_API_KEY', 'LLAMA_ARG_API_KEY_FILE') | Where-Object { [Environment]::GetEnvironmentVariable($_, 'Process') })
+  if ($akArgs.Count -gt 0 -or $akEnv.Count -gt 0) { Write-Host ('error: cie.ps1 does not support a server API key in this release ({0} is set): its own requests to the server carry none. Remove it, or start llama-server yourself. Nothing was started.' -f ((@($akArgs) + @($akEnv)) -join ', ')); return 2 }
   $plan = Get-CieRunPlan $P
   $exe = Find-CieServer $P.Server
   $meta = Find-CieCmdMeta (@($plan.Args) + @($exe, $P.LogDir))   # the launch goes through cmd.exe: no metacharacters in anything that reaches it
   if ($null -ne $meta) { Write-Host ('error: a value contains a character that cmd.exe would interpret (& | < > ^ % ! or a double quote): {0}. Nothing was started.' -f $meta); return 2 }
-  # the launcher's own requests (/health, /props, /moe-cache, /completion) carry no API key, so a server with one would answer them 401
-  $akArgs = @(@(Split-CieArgString $P.ServerArgs) | Where-Object { $_ -match '(?i)^--api[-_]key([-_]file)?(=|$)' })
-  $akEnv = @(@('LLAMA_API_KEY', 'LLAMA_ARG_API_KEY_FILE') | Where-Object { [Environment]::GetEnvironmentVariable($_, 'Process') })
-  if ($akArgs.Count -gt 0 -or $akEnv.Count -gt 0) { Write-Host ('error: cie.ps1 does not support a server API key in this release ({0}): its own requests to the server carry none. Unset it, or start llama-server yourself. Nothing was started.' -f ((@($akArgs) + @($akEnv)) -join ', ')); return 2 }
+
   $dev = Resolve-CieLaunchDevice $P $plan $exe   # before anything that could start a model server (dry run included)
   if (-not $dev.ok) { Write-Host ('error: ' + $dev.text); return $dev.code }
   $plan = Get-CieRunPlan $P $dev.ChildDevice

@@ -15,6 +15,7 @@
 #include "log.h"
 
 #include <algorithm>
+#include <cctype>
 #include <atomic>
 #include <clocale>
 #include <exception>
@@ -1037,7 +1038,21 @@ static bool server_standalone_devices_ok(const common_params & params) {
     if (!overrides_ok(params.tensor_buft_overrides) || !overrides_ok(params.speculative.draft.tensor_buft_overrides)) {
         return server_standalone_refuse("a tensor override (-ot) names a buffer type of another device");
     }
-    SRV_INF("--standalone: one model on device %s, router mode disabled\n", ggml_backend_dev_name(dev));
+    // the launcher names the physical GPU it chose (PCI identity from --standalone --list-devices); the one device this process sees
+    // must be that GPU, whatever the visibility mask made of the device numbering
+    ggml_backend_dev_props props;
+    ggml_backend_dev_get_props(dev, &props);
+    const std::string have = props.device_id != nullptr ? props.device_id : "";
+    const std::string want = common_get_env("LLAMA_STANDALONE_DEVICE_ID");
+    if (!want.empty()) {
+        auto lower = [](std::string v) { std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) { return (char) std::tolower(c); }); return v; };
+        if (have.empty() || lower(have) != lower(want)) {
+            SRV_ERR("--standalone: device %s has PCI identity '%s', expected '%s' (LLAMA_STANDALONE_DEVICE_ID), refusing\n",
+                    ggml_backend_dev_name(dev), have.c_str(), want.c_str());
+            return false;
+        }
+    }
+    SRV_INF("--standalone: one model on device %s (pci %s), router mode disabled\n", ggml_backend_dev_name(dev), have.empty() ? "unknown" : have.c_str());
     return true;
 }
 

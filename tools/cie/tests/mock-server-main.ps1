@@ -13,10 +13,12 @@ if ($a -contains '--list-devices') {
   'Available devices:'
   if ($env:CIE_MOCK_LIST_EMPTY) { exit $code }
   if ($env:CIE_MOCK_LIST_BADLINE) { '  ROCm0: Mock GPU A (16368 MiB, 15000 MiB free)'; 'unexpected extra line'; exit $code }
-  if ($env:CIE_MOCK_LIST_DEVICES) { foreach ($x in ($env:CIE_MOCK_LIST_DEVICES -split ';' | Where-Object { $_ })) { $kv = $x -split ':', 2; ('  {0}: {1} (16368 MiB, 15000 MiB free)' -f $kv[0], $kv[1]) } }
+  # like the real server, --standalone adds the PCI identity (CIE_MOCK_LIST_NOID: without it)
+  $sfx = { param($i) if (($a -contains '--standalone') -and -not $env:CIE_MOCK_LIST_NOID) { ' [pci 0000:{0:x2}:00.0]' -f (6 + 8 * $i) } else { '' } }
+  if ($env:CIE_MOCK_LIST_DEVICES) { $i = 0; foreach ($x in ($env:CIE_MOCK_LIST_DEVICES -split ';' | Where-Object { $_ })) { $kv = $x -split ':', 2; ('  {0}: {1} (16368 MiB, 15000 MiB free){2}' -f $kv[0], $kv[1], (& $sfx $i)); $i++ } }
   else {
-    '  ROCm0: Mock GPU A (16368 MiB, 15000 MiB free)'
-    '  ROCm1: Mock GPU B (16368 MiB, 16000 MiB free)'
+    '  ROCm0: Mock GPU A (16368 MiB, 15000 MiB free)' + (& $sfx 0)
+    '  ROCm1: Mock GPU B (16368 MiB, 16000 MiB free)' + (& $sfx 1)
   }
   exit $code
 }

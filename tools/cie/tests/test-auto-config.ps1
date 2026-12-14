@@ -570,7 +570,9 @@ try {
       $env:LLAMA_ARG_CTX_SIZE = '4096'
       try { $g = Get-GateText @{ Device = 'ROCm1' }; Assert-That ($null -eq $g.text) 'an unrelated LLAMA_ARG_ variable (LLAMA_ARG_CTX_SIZE) does not block the launch' } finally { Remove-Item Env:\LLAMA_ARG_CTX_SIZE -ErrorAction SilentlyContinue }
       $g = Get-GateText @{ Device = 'ROCm2' }
-      Assert-That (@($g.dev.Env.Keys | Sort-Object) -join ',' -eq 'CUDA_VISIBLE_DEVICES,HIP_VISIBLE_DEVICES') 'isolated child: the launcher sets only the two visibility masks (no config folder redirect)'
+      Assert-That ((@($g.dev.Env.Keys | Sort-Object) -join ',') -eq 'CUDA_VISIBLE_DEVICES,HIP_VISIBLE_DEVICES,LLAMA_STANDALONE_DEVICE_ID' -and $g.dev.Env['LLAMA_STANDALONE_DEVICE_ID'] -eq '0000:16:00.0') 'isolated child: the two visibility masks and the PCI identity of the chosen GPU from the probe (no config folder redirect)'
+      $env:CIE_MOCK_LIST_NOID = '1'
+      try { $g2 = Get-GateText @{ Device = 'ROCm1' }; Assert-That ($null -ne $g2.text -and $g2.code -eq 2 -and $g2.text -match 'PCI identity') 'a probe that reports no PCI identity: isolated launch refused (exit 2)' } finally { Remove-Item Env:\CIE_MOCK_LIST_NOID -ErrorAction SilentlyContinue }
       Assert-That ($null -eq $g.text -and $g.dev.Env['HIP_VISIBLE_DEVICES'] -eq '2' -and $g.dev.Env['CUDA_VISIBLE_DEVICES'] -eq '2') 'no mask in the parent: the child mask is the probe index itself (ROCm2 -> 2)'
       # model sources and router options: refused with one isolated GPU (the model comes only from -Model)
       foreach ($mo in @('-m other.gguf', '--model other.gguf', '--model=other.gguf', '--models-dir models', '--models-dir=models', '--models-preset p.ini', '--models-max 4', '--models-autoload', '--no-models-autoload', '--models-memory-margin 1', '-hf user/repo', '--hf-repo=user/repo', '-hfr user/repo', '-hff f.gguf', '--hf-file f.gguf', '-mu remote-model.gguf', '--model-url remote-model.gguf', '-dr user/model', '--docker-repo user/model', '--service-sock x.sock')) {
