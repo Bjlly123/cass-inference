@@ -4,6 +4,7 @@
 #include "log.h"
 #include "download.h"
 
+#include <algorithm>
 #include <fstream>
 #include <sstream>
 #include <filesystem>
@@ -251,6 +252,10 @@ static std::map<std::string, std::map<std::string, std::string>> parse_ini_from_
 static std::map<std::string, common_arg> get_map_key_opt(common_params_context & ctx_params) {
     std::map<std::string, common_arg> mapping;
     for (const auto & opt : ctx_params.options) {
+        // --standalone is a command-line option only: no config or preset key names it (llama-server, common/arg.cpp)
+        if (std::find(opt.args.begin(), opt.args.end(), std::string("--standalone")) != opt.args.end()) {
+            continue;
+        }
         for (const auto & env : opt.get_env()) {
             mapping[env] = opt;
         }

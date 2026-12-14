@@ -1015,7 +1015,8 @@ function Find-CieCmdMeta {
   # The server is launched through cmd.exe (it does the redirection to the log files). A value with a cmd metacharacter (& | < > ^ %), a
   # double quote or a line break could end the command or start another one, so every value that reaches that command line is checked.
   param([string[]]$Values)
-  foreach ($v in $Values) { if ($null -ne $v -and $v -match '[&|<>^%"\r\n]') { return $v } }
+  # ! too: with delayed expansion turned on for cmd.exe (registry DelayedExpansion) !NAME! would be replaced; cmd also runs with /v:off
+  foreach ($v in $Values) { if ($null -ne $v -and $v -match '[&|<>^%!"\r\n]') { return $v } }
   return $null
 }
 
@@ -1023,7 +1024,7 @@ function Start-CieServerProcess {
   # $ExtraEnv: variables set for this child only (for example HIP_VISIBLE_DEVICES), restored afterwards
   param([string]$Exe, [string[]]$ServerArgs, [string]$Token, [string]$OutFile, [string]$ErrFile, [hashtable]$ExtraEnv = @{})
   $badv = Find-CieCmdMeta (@($ServerArgs) + @($Exe, $OutFile, $ErrFile))
-  if ($null -ne $badv) { throw "argument contains a character that cmd.exe would interpret (& | < > ^ % or a quote): $badv" }
+  if ($null -ne $badv) { throw "argument contains a character that cmd.exe would interpret (& | < > ^ % ! or a quote): $badv" }
   $oldPath = $env:PATH; $oldTok = $env:LLAMA_MOE_CACHE_TOKEN
   $oldEnv = @{}; foreach ($k in $ExtraEnv.Keys) { $oldEnv[$k] = [Environment]::GetEnvironmentVariable($k, 'Process') }
   try {
@@ -1034,7 +1035,7 @@ function Start-CieServerProcess {
     # cmd.exe does the redirection to the log files and Start-Process uses ShellExecute, which does not hand our inheritable handles
     # (for example the pipe of a caller that reads our output) to the server: a detached server must not keep that pipe open
     $inner = '"' + $Exe + '" ' + (ConvertTo-CieArgString $ServerArgs) + ' >"' + $OutFile + '" 2>"' + $ErrFile + '"'
-    $p = Start-Process -FilePath ($env:ComSpec) -ArgumentList ('/d /s /c "' + $inner + '"') -WorkingDirectory (Split-Path -Parent $Exe) -WindowStyle Hidden -PassThru
+    $p = Start-Process -FilePath ($env:ComSpec) -ArgumentList ('/d /v:off /s /c "' + $inner + '"') -WorkingDirectory (Split-Path -Parent $Exe) -WindowStyle Hidden -PassThru
     $null = $p.Handle   # keeps the exit code readable in PS 5.1
     return $p
   } finally {
@@ -1374,7 +1375,11 @@ function Invoke-CieRun {
   $plan = Get-CieRunPlan $P
   $exe = Find-CieServer $P.Server
   $meta = Find-CieCmdMeta (@($plan.Args) + @($exe, $P.LogDir))   # the launch goes through cmd.exe: no metacharacters in anything that reaches it
-  if ($null -ne $meta) { Write-Host ('error: a value contains a character that cmd.exe would interpret (& | < > ^ % or a double quote): {0}. Nothing was started.' -f $meta); return 2 }
+  if ($null -ne $meta) { Write-Host ('error: a value contains a character that cmd.exe would interpret (& | < > ^ % ! or a double quote): {0}. Nothing was started.' -f $meta); return 2 }
+  # the launcher's own requests (/health, /props, /moe-cache, /completion) carry no API key, so a server with one would answer them 401
+  $akArgs = @(@(Split-CieArgString $P.ServerArgs) | Where-Object { $_ -match '(?i)^--api[-_]key([-_]file)?(=|$)' })
+  $akEnv = @(@('LLAMA_API_KEY', 'LLAMA_ARG_API_KEY_FILE') | Where-Object { [Environment]::GetEnvironmentVariable($_, 'Process') })
+  if ($akArgs.Count -gt 0 -or $akEnv.Count -gt 0) { Write-Host ('error: cie.ps1 does not support a server API key in this release ({0}): its own requests to the server carry none. Unset it, or start llama-server yourself. Nothing was started.' -f ((@($akArgs) + @($akEnv)) -join ', ')); return 2 }
   $dev = Resolve-CieLaunchDevice $P $plan $exe   # before anything that could start a model server (dry run included)
   if (-not $dev.ok) { Write-Host ('error: ' + $dev.text); return $dev.code }
   $plan = Get-CieRunPlan $P $dev.ChildDevice
@@ -1469,18 +1474,10 @@ function Invoke-CieRun {
     }
     if (-not $P.AllDevices -and $dev -and $dev.Env -and $dev.Env.Count -gt 0) {
       # second check after start (the first is --standalone in the server): an isolated server must be a single model instance, not a router
-      # /props needs the API key when the server has one (--api-key in -ServerArgs or LLAMA_API_KEY); --api-key-file is not read here
-      $hk = @{}; $key = Get-CieArgValue @(Split-CieArgString $P.ServerArgs) @('--api-key'); if (-not $key) { $key = $env:LLAMA_API_KEY }
-      if ($key) { $hk['Authorization'] = 'Bearer ' + (([string]$key) -split ',')[0] }
-      $pr = Invoke-CieHttp $ctx 'GET' '/props' $null $hk
+      $pr = Invoke-CieHttp $ctx 'GET' '/props'
+      $role = if ($pr.json -and $pr.json.PSObject.Properties['role']) { [string]$pr.json.role } else { '' }
       $nSrv = @($ctx.Pids | ForEach-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue } | Where-Object { $_.ProcessName -eq 'llama-server' }).Count
-      if ($pr.status -eq 401) {
-        Write-Host 'note: GET /props needs an API key the launcher does not have, so the role check after start was skipped (the server''s own --standalone check applies)'
-        if ($nSrv -gt 1) { throw ('the isolated server is not a single model instance ({0} llama-server processes); stopped' -f $nSrv) }
-      } else {
-        $role = if ($pr.json -and $pr.json.PSObject.Properties['role']) { [string]$pr.json.role } else { '' }
-        if ($pr.status -ne 200 -or $null -eq $pr.json -or $role -eq 'router' -or $nSrv -gt 1) { throw ('the isolated server is not a single model instance (/props status {0}, role "{1}", {2} llama-server processes); stopped' -f $pr.status, $role, $nSrv) }
-      }
+      if ($pr.status -ne 200 -or $null -eq $pr.json -or $role -eq 'router' -or $nSrv -gt 1) { throw ('the isolated server is not a single model instance (/props status {0}, role "{1}", {2} llama-server processes); stopped' -f $pr.status, $role, $nSrv) }
     }
     Write-Host ('server healthy (pids {0})' -f ($ctx.Pids -join ','))
     $stopFile = $P.StopFile; if (-not $stopFile) { $stopFile = Join-Path $logDir 'stop' }

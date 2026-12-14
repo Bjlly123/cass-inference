@@ -687,6 +687,20 @@ try {
     Assert-That ($r.done -and $r.code -eq 3 -and $r.text -match 'not a single model instance') '0d: a server answering /props with role router: stopped, exit 3'
     Assert-That ($null -eq (Get-Process -Id ([int](Get-Content (Join-Path $work 'pid.txt'))) -ErrorAction SilentlyContinue)) '0d: the mock is gone afterwards'
   } finally { Remove-Item Env:\CIE_MOCK_PROPS_ROLE -ErrorAction SilentlyContinue }
+  # 0e: an API key (the launcher's own requests carry none) and a ! (cmd.exe delayed expansion) are refused before any model server starts
+  foreach ($case in @(
+      @{ n = '--api-key in -ServerArgs'; a = @('-ServerArgs', '"--api-key secret"'); env = @{} },
+      @{ n = 'LLAMA_API_KEY in the environment'; a = @(); env = @{ LLAMA_API_KEY = 'secret' } },
+      @{ n = 'a ! in the model path'; a = @(); env = @{}; model = 'x!CIE_MODEL!.gguf' })) {
+    Remove-Item -LiteralPath (Join-Path $work 'args.txt') -ErrorAction SilentlyContinue
+    foreach ($k2 in $case.env.Keys) { Set-Item -Path "Env:\$k2" -Value $case.env[$k2] }
+    try {
+      $mdlArg = $(if ($case.ContainsKey('model')) { $case['model'] } else { 'x.gguf' })
+      $r = Invoke-CieChild (@('run', '-Model', $mdlArg, '-Server', ('"' + $stub + '"'), '-VramBudgetMiB', '10240', '-CacheMiB', '2048', '-Port', ($port + $k), '-LogDir', ('"' + (Join-Path $work ('s' + $k)) + '"'), '-StartTimeoutSec', '60', '-MaxRunSec', '3', '-Device', 'ROCm1') + $case.a)
+      $k++
+      Assert-That ($r.done -and $r.code -eq 2 -and -not (Test-Path (Join-Path $work 'args.txt'))) ('0e: ' + $case.n + ': refused (exit 2), no model server started')
+    } finally { foreach ($k2 in $case.env.Keys) { Remove-Item -Path "Env:\$k2" -ErrorAction SilentlyContinue } }
+  }
   Remove-Item Env:\CIE_TEST_FAKE_OWN_MIB -ErrorAction SilentlyContinue
   Remove-Item -LiteralPath (Join-Path $work 'args.txt') -ErrorAction SilentlyContinue
   # A: no GPU counters for the stub's pids -> a clear error, exit 3, and the process it started is gone
