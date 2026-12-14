@@ -450,10 +450,13 @@ Write-LfFile (Join-Path $stage 'SHA256SUMS.txt') ($sumLines -join "`n")
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
-$finalZip = Join-Path $OutDir "$pkgName.zip"
-foreach ($old in $finalZip, "$finalZip.sha256", "$finalZip.partial") { if (Test-Path -LiteralPath $old) { Remove-Item -LiteralPath $old -Force } }
-# written under a temporary name and moved to the release name only after it has been verified
-$zipPath = "$finalZip.partial"
+# a package made with any override is not a release package: its file name says so
+$zipName = $(if ($overrides.Count -gt 0) { "$pkgName-DRYRUN-NOT-FOR-RELEASE.zip" } else { "$pkgName.zip" })
+$finalZip = Join-Path $OutDir $zipName
+foreach ($old in $finalZip, "$finalZip.sha256") { if (Test-Path -LiteralPath $old) { Remove-Item -LiteralPath $old -Force } }
+# written under a temporary name unique to this run, held open (no sharing) from verification to the move, and moved to the
+# release name only after it has been verified
+$zipPath = Join-Path $OutDir (".$pkgName." + [guid]::NewGuid().ToString('N') + '.partial')
 $all = @(Get-ChildItem -LiteralPath $stage -Recurse -File | Sort-Object { $_.FullName.Substring($stage.Length).Replace('\', '/') })
 $fs = [System.IO.File]::Open($zipPath, [System.IO.FileMode]::CreateNew)
 try {
@@ -504,10 +507,17 @@ try {
     foreach ($n in $names) { $r = $n.Substring($pkgName.Length + 1); if ($r -ne 'SHA256SUMS.txt' -and $listed -notcontains $r) { Write-Warning "in zip but not in SHA256SUMS: $r"; $bad++ } }
 } finally { $zr.Dispose() }
 if ($bad -gt 0) { Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue; Fail 'ZIP_VERIFY' "$bad problems verifying the ZIP; it was deleted" }
-if ((Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant() -ne $zipHash) { Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue; Fail 'ZIP_VERIFY' 'the ZIP changed while it was verified; it was deleted' }
-Move-Item -LiteralPath $zipPath -Destination $finalZip
+# hash once more through a handle that denies writers, and move the file while that handle is still open (a rename is allowed
+# with FileShare.Delete), so the bytes that get the release name are the bytes that were hashed
+$lock = [System.IO.File]::Open($zipPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, ([System.IO.FileShare]::Read -bor [System.IO.FileShare]::Delete))
+try {
+    $again = [BitConverter]::ToString([System.Security.Cryptography.SHA256]::Create().ComputeHash($lock)).Replace('-', '').ToLowerInvariant()
+    if ($again -ne $zipHash) { throw 'the ZIP changed while it was verified' }
+    [System.IO.File]::Move($zipPath, $finalZip)
+} catch { $lock.Dispose(); Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue; Fail 'ZIP_VERIFY' "$($_.Exception.Message); the ZIP was deleted" }
+$lock.Dispose()
 $zipPath = $finalZip
-Write-LfFile "$zipPath.sha256" "$zipHash *$pkgName.zip"
+Write-LfFile "$zipPath.sha256" "$zipHash *$zipName"
 Remove-Item -LiteralPath $stageRoot -Recurse -Force
 
 Write-Host "PACKAGE_OK $zipPath"

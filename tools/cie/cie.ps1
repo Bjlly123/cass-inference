@@ -1083,8 +1083,8 @@ function Find-CieModelSourceOption {
   param([string[]]$Tokens)
   foreach ($t in $Tokens) {
     if ($t -notmatch '^-') { continue }
-    $name = ($t -split '=', 2)[0]
-    if (@('-m', '--model', '-mu', '--model-url', '-hf', '-hfr', '--hf-repo', '-hff', '--hf-file', '-dr', '--docker-repo', '--service-sock') -contains $name -or $name -match '^--(no-)?models') { return $name }
+    $name = (($t -split '=', 2)[0]).ToLowerInvariant().Replace('_', '-')   # the server also accepts '_' for '-' in long option names
+    if (@('-m', '--model', '-mu', '--model-url', '-hf', '-hfr', '--hf-repo', '-hff', '--hf-file', '-dr', '--docker-repo', '--service-sock') -contains $name -or $name -match '^--?(no-)?models|^--?hf|^--?docker|^--?model-url|^--service') { return $name }
   }
   return $null
 }
@@ -1095,8 +1095,8 @@ function Find-CiePlacementOption {
   param([string[]]$Tokens)
   foreach ($t in $Tokens) {
     if ($t -notmatch '^-') { continue }
-    $name = ($t -split '=', 2)[0]
-    if (@('-devd', '--device-draft', '-ot', '--override-tensor', '-otd', '--override-tensor-draft', '--rpc', '-mmproj-device') -contains $name -or $name -match '(?i)device|override-tensor') { return $name }
+    $name = (($t -split '=', 2)[0]).ToLowerInvariant().Replace('_', '-')
+    if (@('-devd', '--device-draft', '-ot', '--override-tensor', '-otd', '--override-tensor-draft', '--rpc', '-mmproj-device') -contains $name -or $name -match 'device|override-tensor|^--?rpc') { return $name }
   }
   return $null
 }
