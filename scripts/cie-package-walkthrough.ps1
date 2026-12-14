@@ -10,9 +10,8 @@
   3. Verifies every extracted file against SHA256SUMS.txt.
   4. Runs the package's check-deps.ps1 in a child shell whose PATH has no AMD/ROCm directory (a fresh user's PC before the
      SDK is on PATH) and shows the result: a plain "MISSING hipblas.dll ..." message.
-  5. ONLY when step 4 reports a missing DLL (so the loader cannot get as far as the GPU), starts llama-server.exe --version
-     once in that same stripped environment and prints its exit code (0xC0000135 = -1073741515 is what a user without the
-     check would see). When nothing is missing the program is NOT started.
+  5. Never starts the program: with a load-time DLL missing, Windows shows a blocking "System Error" dialog (observed), and
+     that must not appear on anyone's desktop. Step 4 is the prediction of what the loader would do.
   6. Prints the exact commands a user runs next. Nothing here starts a server, touches a GPU or loads a model.
 
 .PARAMETER Zip
@@ -75,14 +74,12 @@ $missing = ($out -join "`n") -match 'MISSING'
 if ($rc -eq 2 -and $missing) {
     Check $true 'check-deps reports the missing DLL(s) by name, with where to get them (exit code 2)'
     Check (($out -join "`n") -match '0xC0000135') 'the message names the Windows error the user would otherwise get (0xC0000135)'
-    Step '5. What the user would see WITHOUT the check (the program fails in the loader, before any GPU or model code)'
-    if (($out -join "`n") -match 'delay-loaded') { Write-Host '   Step 5 skipped on purpose: a missing DLL is only delay-loaded, so the program could start and initialise the GPU.' }
-    else {
-        # every missing DLL is a load-time import: the Windows loader stops before any program code runs (no GPU, no model)
-        $code = & powershell -NoProfile -ExecutionPolicy Bypass -Command "`$env:PATH = '$($cleanPath -replace "'", "''")'; `$pr = Start-Process -FilePath '$pkg\bin\llama-server.exe' -ArgumentList '--version' -PassThru -Wait -WindowStyle Hidden; `$pr.ExitCode"
-        Write-Host "   llama-server.exe --version exit code: $code (0xC0000135 as a signed 32-bit number is -1073741515)"
-        Check ([string]$code -eq '-1073741515') 'the loader failure code is the expected one (so this PC really lacked the DLL)'
-    }
+    Step '5. What the user would see WITHOUT the check'
+    # Deliberately NOT started: with a load-time DLL missing, Windows shows a modal "System Error" dialog that waits for a click
+    # (seen in testing, and SetErrorMode did not suppress it), which must never appear on someone's desktop. The import-table check
+    # above is the prediction: a program whose load-time import is missing stops at start-up with 0xC0000135.
+    Write-Host '   llama-server.exe is NOT started here: a missing DLL makes Windows show a blocking "System Error" dialog.'
+    Write-Host '   The check above names the DLL instead. Without it, the user sees: "The code execution cannot proceed because hipblas.dll was not found" (exit code 0xC0000135).'
 } elseif ($rc -eq 0) {
     Write-Host '   check-deps found every DLL on this PC even without the ROCm directory on PATH (the SDK DLLs are reachable some other way).'
     Write-Host '   Step 5 skipped on purpose: starting the program now could initialise the GPU.'
