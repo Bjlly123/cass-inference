@@ -78,7 +78,7 @@ A controller loop that follows free VRAM on the adapter, using only the server's
 | Parameter | Default | Reason |
 |---|---|---|
 | `-PollSec` | 1 | A poll is cheap (about 20 ms). One second is below the time a desktop application needs to allocate a few GiB, and a resize itself takes a few hundred ms, so polling faster than that would not act faster |
-| `-LowWaterMiB` | 1024 | About 6 % of the card. The controller reacts one poll plus one rebuild late, so the low-water mark must cover an allocation burst of that length plus the driver's own slack. Strata's 192 MiB is a headroom for one process's pool; ours has to leave room for somebody else's next allocation |
+| `-LowWaterMiB` | 1024 | About 6 % of the card. The controller reacts one poll plus one rebuild late, so the low-water mark must cover an allocation burst of that length plus the driver's own slack. The number is a judgment, not a measurement; tune it for the workloads that share the card |
 | `-HighWaterMiB` | 3072 | A band of 2 GiB above the low-water mark. A grow stops at high-water, so one grow step (at most 2 GiB) can not drive free below low-water |
 | `-ShrinkPadMiB` | 256 | Takes the deficit plus a little extra so one shrink usually ends the pressure instead of needing a second rebuild |
 | `-DwellSec` | 30 | Growing makes the cache empty again and slows decoding for a while, so growth must be sure the other workload is gone. Shorter dwells make it chase brief spikes |
