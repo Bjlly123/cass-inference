@@ -204,6 +204,25 @@ try {
   Remove-Item -LiteralPath $logf -ErrorAction SilentlyContinue
 } finally { Remove-TestRig $rig }
 
+Write-Host '[9b] auto + elastic through the session: the controller never grows past the measured cache'
+$rig = New-TestRig @{ FixedMib = 5000; TransientMib = 500; CeilingMib = 9472; InitialMib = 1024; TotalMib = 16000 }
+try {
+  $logf = Join-Path ([IO.Path]::GetTempPath()) ('cie-test-' + [guid]::NewGuid().ToString('N') + '.jsonl')
+  $rig.Ctx.JsonLog = $logf
+  $acfg = New-AutoCfg 10240
+  $ecfg = @{ Low = 1000; High = 3000; Dwell = 20; MinInterval = 10; ShrinkInterval = 5; MaxStep = 2000; ShrinkPad = 250; MinGrow = 256; Ceiling = $acfg.Ceiling; Budget = 10240; Margin = 768; Poll = 2; MaxGrows = 0; StopFile = $null; MaxRun = 200 }
+  $cfg = @{ Auto = $true; Elastic = $true; Detach = $false; OnExit = 'leave'; AutoCfg = $acfg; ElasticCfg = $ecfg }
+  $code = Invoke-CieSession $rig.Ctx $cfg
+  Assert-Eq $code 0 'session ok'
+  $autoCache = $rig.Ctx.Auto.cache_mib
+  $lines = @(Get-Content -LiteralPath $logf | ForEach-Object { $_ | ConvertFrom-Json })
+  $grows = @($lines | Where-Object { $_.event -eq 'resize' -and $_.action -eq 'grow' })
+  Assert-Eq $grows.Count 0 'no grow after auto-size (free VRAM is plentiful, but the cache is already as large as was measured)'
+  Assert-Eq $rig.S.cache_req_mib $autoCache 'cache unchanged'
+  Assert-That ((Get-MockOwnMib $rig.S) + 768 -le 10240) 'idle usage + margin within the budget'
+  Remove-Item -LiteralPath $logf -ErrorAction SilentlyContinue
+} finally { Remove-TestRig $rig }
+
 Write-Host '[10] elastic: stop file and dead server end the loop; the server is left alone'
 $rig = New-TestRig @{ FixedMib = 5000; TransientMib = 0; CeilingMib = 6000; InitialMib = 4000 }
 try {
@@ -232,6 +251,73 @@ $out = & $ps -NoProfile -ExecutionPolicy Bypass -File $cie run -Model x -VramBud
 Assert-That ($LASTEXITCODE -ne 0 -and $out -match 'do not pass --port') 'a conflicting -ServerArgs flag is refused'
 $out = & $ps -NoProfile -ExecutionPolicy Bypass -File $cie run -Model x -Auto -DryRun | Out-String
 Assert-That ($LASTEXITCODE -ne 0 -and $out -match 'VramBudgetMiB is required') 'missing budget is refused'
+
+Write-Host '[12] cie.ps1 run end to end against a stand-alone mock started through a .cmd stub'
+$work = Join-Path ([IO.Path]::GetTempPath()) ('cie-e2e-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Force -Path $work | Out-Null
+$mockMain = Join-Path $here 'mock-server-main.ps1'
+Set-Content -LiteralPath (Join-Path $work 'stub.cmd') -Encoding ASCII -Value ('@echo off' + "`r`n" + 'powershell -NoProfile -ExecutionPolicy Bypass -File "' + $mockMain + '" %*')
+Set-Content -LiteralPath (Join-Path $work 'exit7.cmd') -Encoding ASCII -Value ('@exit /b 7')
+function Invoke-CieChild {
+  # runs cie.ps1 as its own powershell with output in files; returns exit code and text, kills the child after $TimeoutSec
+  param([string[]]$CieArgs, [int]$TimeoutSec = 120)
+  $o = Join-Path $work ([guid]::NewGuid().ToString('N') + '.out')
+  $argLine = '-NoProfile -ExecutionPolicy Bypass -File "' + $cie + '" ' + ($CieArgs -join ' ')
+  $p = Start-Process powershell.exe -ArgumentList $argLine -RedirectStandardOutput $o -WindowStyle Hidden -PassThru
+  $null = $p.Handle
+  $done = $p.WaitForExit($TimeoutSec * 1000)
+  if (-not $done) { try { $p.Kill() } catch { } }
+  return @{ done = $done; code = $(if ($done) { $p.ExitCode } else { -1 }); text = (Get-Content -LiteralPath $o -Raw -ErrorAction SilentlyContinue) }
+}
+$env:CIE_MOCK_OUT = $work
+try {
+  $stub = Join-Path $work 'stub.cmd'
+  $port = $script:nextPort + 50
+  # A: no GPU counters for the stub's pids -> a clear error, exit 3, and the process it started is gone
+  $r = Invoke-CieChild @('run', '-Model', 'x.gguf', '-Server', ('"' + $stub + '"'), '-VramBudgetMiB', '10240', '-Auto', '-Port', $port, '-LogDir', ('"' + (Join-Path $work 'a') + '"'), '-StartTimeoutSec', '60')
+  Assert-That $r.done 'A: finished'
+  Assert-Eq $r.code 3 'A: exit code 3'
+  Assert-That ($r.text -match 'no GPU memory counter') 'A: says no GPU memory counter was found'
+  $mockPid = [int](Get-Content (Join-Path $work 'pid.txt'))
+  Start-Sleep -Seconds 2
+  Assert-That ($null -eq (Get-Process -Id $mockPid -ErrorAction SilentlyContinue)) 'A: the server process it started is stopped'
+  $args1 = Get-Content (Join-Path $work 'args.txt') -Raw; $tok = (Get-Content (Join-Path $work 'tok.txt') -Raw).Trim()
+  Assert-Eq $tok.Length 48 'A: the child received a 48-char token in its environment'
+  Assert-That ($args1 -notmatch [regex]::Escape($tok)) 'A: the token is not on the command line'
+  Assert-That ($args1 -match '--endpoint-moe-cache' -and $args1 -match '--cpu-moe' -and $args1 -match '--moe-cache-max-mib 9472' -and $args1 -match '--host 127.0.0.1') 'A: the child got the endpoint flags'
+  # B: a server that exits at start
+  $r = Invoke-CieChild @('run', '-Model', 'x.gguf', '-Server', ('"' + (Join-Path $work 'exit7.cmd') + '"'), '-VramBudgetMiB', '10240', '-Auto', '-Port', ($port + 1), '-LogDir', ('"' + (Join-Path $work 'b') + '"'), '-StartTimeoutSec', '60')
+  Assert-Eq $r.code 3 'B: exit code 3'
+  Assert-That ($r.text -match 'exited during start with code 7') 'B: reports the exit code'
+  # C: constants instead of the WDDM counters: the whole path runs, token authorises the POSTs, the loop ends at the ceiling
+  $env:CIE_TEST_FAKE_OWN_MIB = '5000'
+  $r = Invoke-CieChild @('run', '-Model', 'x.gguf', '-Server', ('"' + $stub + '"'), '-VramBudgetMiB', '10240', '-Auto', '-Port', ($port + 2), '-LogDir', ('"' + (Join-Path $work 'c') + '"'), '-StartTimeoutSec', '60', '-MaxRunSec', '3')
+  Assert-Eq $r.code 0 'C: exit code 0'
+  Assert-That ($r.text -match 'chosen expert cache: 9,472 MiB' -or $r.text -match 'chosen expert cache: 9472 MiB') 'C: grew to the ceiling with the token accepted by the server'
+  Assert-That (Test-Path (Join-Path $work 'c\decisions.jsonl')) 'C: decisions.jsonl written'
+  # D: -Detach leaves the server running, exits at once, and does not hang a caller that reads its output pipe
+  $psi = New-Object System.Diagnostics.ProcessStartInfo
+  $psi.FileName = 'powershell.exe'
+  $psi.Arguments = '-NoProfile -ExecutionPolicy Bypass -File "' + $cie + '" run -Model x.gguf -Server "' + $stub + '" -VramBudgetMiB 10240 -Auto -Port ' + ($port + 3) + ' -LogDir "' + (Join-Path $work 'd') + '" -StartTimeoutSec 60 -Detach'
+  $psi.UseShellExecute = $false; $psi.RedirectStandardOutput = $true; $psi.CreateNoWindow = $true
+  $pr = [System.Diagnostics.Process]::Start($psi)
+  $readTask = $pr.StandardOutput.ReadToEndAsync()
+  $exited = $pr.WaitForExit(120000)
+  $eof = $readTask.Wait(15000)
+  $txt = if ($eof) { $readTask.Result } else { '' }
+  Assert-That $exited 'D: -Detach returned'
+  Assert-That $eof 'D: a caller reading the output pipe sees EOF (the detached server does not inherit the pipe)'
+  Assert-That (Test-Path (Join-Path $work 'd\token.txt')) 'D: token.txt written'
+  $dpid = [int](Get-Content (Join-Path $work 'pid.txt'))
+  Assert-That ($null -ne (Get-Process -Id $dpid -ErrorAction SilentlyContinue)) 'D: the detached server is still running'
+  foreach ($q in @($dpid)) { Get-Process -Id $q -ErrorAction SilentlyContinue | Stop-Process -Force }   # cleanup of our own test process
+  if (-not $eof) { try { $pr.Kill() } catch { } }
+} finally {
+  Remove-Item Env:\CIE_TEST_FAKE_OWN_MIB -ErrorAction SilentlyContinue
+  Remove-Item Env:\CIE_MOCK_OUT -ErrorAction SilentlyContinue
+  Start-Sleep -Milliseconds 500
+  Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+}
 
 Write-Host ''
 Write-Host ('{0} passed, {1} failed' -f $script:pass, $script:fail)

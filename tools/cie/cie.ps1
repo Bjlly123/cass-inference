@@ -521,7 +521,7 @@ function Invoke-CieElastic {
   $lastAt = $null; $above = $null
   $growTimes = New-Object System.Collections.Generic.List[double]
   $start = & $Ctx.Now
-  $n = 0; $resizes = 0
+  $n = 0; $resizes = 0; $errs = 0
   & $say ('[elastic] low-water {0:N0} MiB, high-water {1:N0} MiB, dwell {2}s, ceiling {3:N0} MiB, poll {4}s; free = adapter total - max(adapter counter, sum of process counters)' -f $c.low, $c.high, $c.dwell, $c.ceiling, $Cfg.Poll)
   while ($true) {
     if ($Cfg.StopFile -and (Test-Path -LiteralPath $Cfg.StopFile)) { & $say '[elastic] stop file found, leaving the loop'; break }
@@ -529,6 +529,7 @@ function Invoke-CieElastic {
     $now = & $Ctx.Now
     if ($Cfg.MaxRun -gt 0 -and ($now - $start) -ge $Cfg.MaxRun) { & $say '[elastic] -MaxRunSec reached'; break }
     $n++
+    try {
     $own = (& $Ctx.ReadOwn)
     $ownMib = 0.0; if ($own.byLuid.ContainsKey($Ctx.Luid)) { $ownMib = [double]$own.byLuid[$Ctx.Luid] }
     $ad = & $Ctx.ReadAdapter $Ctx.Luid
@@ -552,6 +553,13 @@ function Invoke-CieElastic {
       & $say ('[elastic] free {0:N0} MiB, own {1:N0} MiB, other {2:N0} MiB, cache {3:N0} MiB: {4}' -f $free, $ownMib, ($ad.used_mib - $ownMib), $req, $d.reason)
     }
     Write-CieJsonLine $Ctx $line
+    } catch {
+      # a transient failure of one poll (counter read, HTTP) must not take the server down: log it and try again
+      $errs++
+      Write-CieJsonLine $Ctx @{ event = 'error'; reason = $_.Exception.Message }
+      & $say ('[elastic] poll failed: ' + $_.Exception.Message)
+      if ($errs -ge 30) { & $say '[elastic] 30 failed polls, leaving the loop (the server is left as it is)'; break }
+    }
     & $Ctx.Sleep $Cfg.Poll
   }
   return @{ polls = $n; resizes = $resizes }
@@ -590,6 +598,10 @@ function Invoke-CieSession {
       & $say ('[check] SAMPLED peak during warm-up: {0:N0} MiB (budget {1:N0} MiB, margin {2:N0} MiB) -> {3}' -f $wu.peak_mib, $b, $Cfg.AutoCfg.Margin, $(if ($b -gt 0 -and ($wu.peak_mib + $Cfg.AutoCfg.Margin) -gt $b) { 'OVER BUDGET' } else { 'within budget' }))
     }
     if ($Cfg.Elastic) {
+      # the controller may only give back what it took: its ceiling is the cache that was just measured (auto) or the one it was launched with
+      $cur = Get-CieCacheState $Ctx
+      $curMib = [int][math]::Floor($cur.requested_bytes / 1MB)
+      if ($curMib -lt $Cfg.ElasticCfg.Ceiling) { $Cfg.ElasticCfg.Ceiling = $curMib }
       $null = Invoke-CieElastic $Ctx $Cfg.ElasticCfg
     } elseif (-not $Cfg.Detach) {
       & $say ('server pid {0} on {1}; press Ctrl+C or create the stop file to {2} it' -f $Ctx.RootPid, $Ctx.Url, $Cfg.OnExit)
@@ -827,12 +839,16 @@ function New-CieContext {
 
 function Start-CieServerProcess {
   param([string]$Exe, [string[]]$ServerArgs, [string]$Token, [string]$OutFile, [string]$ErrFile)
+  foreach ($a in $ServerArgs + @($Exe, $OutFile, $ErrFile)) { if ($a -match '[%^]') { throw "argument contains a character that cmd.exe would expand (% or ^): $a" } }
   $oldPath = $env:PATH; $oldTok = $env:LLAMA_MOE_CACHE_TOKEN
   try {
     $hip = @(Get-CieHipBinDirs)
     if ($hip.Count -gt 0) { $env:PATH = ($hip -join ';') + ';' + $env:PATH }   # only this process and its children
     $env:LLAMA_MOE_CACHE_TOKEN = $Token
-    $p = Start-Process -FilePath $Exe -ArgumentList (ConvertTo-CieArgString $ServerArgs) -WorkingDirectory (Split-Path -Parent $Exe) -RedirectStandardOutput $OutFile -RedirectStandardError $ErrFile -WindowStyle Hidden -PassThru
+    # cmd.exe does the redirection to the log files and Start-Process uses ShellExecute, which does not hand our inheritable handles
+    # (for example the pipe of a caller that reads our output) to the server: a detached server must not keep that pipe open
+    $inner = '"' + $Exe + '" ' + (ConvertTo-CieArgString $ServerArgs) + ' >"' + $OutFile + '" 2>"' + $ErrFile + '"'
+    $p = Start-Process -FilePath ($env:ComSpec) -ArgumentList ('/d /s /c "' + $inner + '"') -WorkingDirectory (Split-Path -Parent $Exe) -WindowStyle Hidden -PassThru
     $null = $p.Handle   # keeps the exit code readable in PS 5.1
     return $p
   } finally {
@@ -908,11 +924,22 @@ function Invoke-CieRun {
     $luid = ''; if ($P.AdapterLuid) { $luid = ConvertTo-CieLuidKey $P.AdapterLuid }
     $ctx = New-CieContext $url $token @($proc.Id) $luid $say
     $ctx.JsonLog = Join-Path $logDir 'decisions.jsonl'
+    if ($env:CIE_TEST_FAKE_OWN_MIB) {   # test hook only (used by tools/cie/tests): replaces the WDDM counters with constants
+      $fv = [double]$env:CIE_TEST_FAKE_OWN_MIB
+      $ctx.ReadOwn = { @{ total = $fv; byLuid = @{ 'f1' = $fv } } }.GetNewClosure()
+      $ctx.ReadAdapter = { param($l) @{ used_mib = $fv; total_mib = 16000.0; name = 'fake' } }.GetNewClosure()
+    }
     $ctx.Alive = { -not $proc.HasExited }.GetNewClosure()
+    # only processes that this script started or that descend from the server it started, checked by start time so that a reused PID is never touched
+    $started = @{ ($proc.Id) = $proc.StartTime }
+    $ctx.Started = $started
     $ctx.StopServer = {
-      $tree = @(Get-CieProcessTree $proc.Id)
-      foreach ($id in $tree) { try { Stop-Process -Id $id -Force -ErrorAction Stop } catch { } }
-      Write-Host ('stopped server process tree (pids {0})' -f ($tree -join ','))
+      $killed = @()
+      foreach ($id in @($started.Keys)) {
+        $p = Get-Process -Id $id -ErrorAction SilentlyContinue
+        if ($null -ne $p -and $p.StartTime -eq $started[$id]) { try { $p.Kill(); $killed += $id } catch { } }
+      }
+      Write-Host ('stopped server process(es): {0}' -f $(if ($killed.Count) { $killed -join ',' } else { 'none left' }))
     }.GetNewClosure()
     # wait for /health while watching the process
     $deadline = (Get-Date).AddSeconds($P.StartTimeoutSec)
@@ -929,14 +956,15 @@ function Invoke-CieRun {
       if ($proc.HasExited) {
         $ec = $proc.ExitCode
         $hint = ''
-        if ($ec -eq -1073741515) { $hint = ' (0xC0000135, a DLL was not found: hipblas.dll or another HIP runtime DLL is not on PATH; run "cie.ps1 doctor")' }
-        elseif ($ec -eq -1073741701) { $hint = ' (0xC000007B, wrong-architecture or damaged DLL)' }
+        if ($ec -eq -1073741515 -or $ec -eq 3221225781) { $hint = ' (0xC0000135, a DLL was not found: hipblas.dll or another HIP runtime DLL is not on PATH; run "cie.ps1 doctor")' }
+        elseif ($ec -eq -1073741701 -or $ec -eq 3221225595) { $hint = ' (0xC000007B, wrong-architecture or damaged DLL)' }
         elseif ($tail -match 'out of memory|failed to allocate|hipMalloc') { $hint = ' (looks like an out-of-memory failure at load: the model, KV cache and compute buffers do not fit on the GPU even with the initial cache; lower -Context or -UBatch, or use a GPU with more memory)' }
         throw ("llama-server exited during start with code {0}{1}`n--- last log lines ---`n{2}" -f $ec, $hint, $tail)
       }
       throw ("llama-server did not become healthy within {0}s`n--- last log lines ---`n{1}" -f $P.StartTimeoutSec, $tail)
     }
     $ctx.Pids = @(Get-CieProcessTree $proc.Id)
+    foreach ($id in $ctx.Pids) { if (-not $started.ContainsKey($id)) { $gp = Get-Process -Id $id -ErrorAction SilentlyContinue; if ($null -ne $gp) { $started[$id] = $gp.StartTime } } }
     Write-Host ('server healthy (pids {0})' -f ($ctx.Pids -join ','))
     $stopFile = $P.StopFile; if (-not $stopFile) { $stopFile = Join-Path $logDir 'stop' }
     Write-Host ('stop file: {0}' -f $stopFile)
@@ -946,7 +974,7 @@ function Invoke-CieRun {
     return $code
   } catch {
     Write-Host ('[error] ' + $_.Exception.Message)
-    if ($null -ne $ctx -and $null -ne $ctx.StopServer) { & $ctx.StopServer } elseif ($proc -and -not $proc.HasExited) { try { Stop-Process -Id $proc.Id -Force } catch { } }
+    if ($null -ne $ctx -and $null -ne $ctx.StopServer) { & $ctx.StopServer } elseif ($proc -and -not $proc.HasExited) { try { $proc.Kill() } catch { } }
     return 3
   } finally {
     foreach ($pc in $script:CieProcCounters.Values) { try { $pc.Dispose() } catch { } }
