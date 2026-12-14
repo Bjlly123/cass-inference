@@ -1,0 +1,88 @@
+# Automatic memory configuration and elastic control (`tools/cie/cie.ps1`)
+
+Status: **experimental**, Windows only (Windows PowerShell 5.1, no admin rights, nothing to install). Written against the runtime resize in [moe-cache-resize.md](moe-cache-resize.md). The logic is covered by tests that use a mock server (no GPU); at the time of writing it has **not** been run against a real GPU build. Treat the first runs as experiments and read the explanation it prints.
+
+## What problem it solves
+
+With `--cpu-moe` the expert weights stay in host memory and a GPU **expert cache** (`--moe-cache-mib`) holds the hot ones. A bigger cache is faster, but the GPU memory a server really uses is more than the cache: non-expert weights, KV cache, compute buffers (also for a speculative draft context), backend and driver overhead, and transient peaks. A formula that adds these up in advance has been too optimistic by about 1 to 2 GiB in our own attempts. So this tool does not estimate. It **measures, then resizes**:
+
+1. start the server with a small cache (default 1024 MiB), the control endpoint on, a random per-launch token and a ceiling derived from the budget;
+2. run a warm-up that exercises the peak, and **sample** the server process's dedicated GPU memory while it runs;
+3. grow the cache by `(budget - sampled peak - margin) * 0.9` with `POST /moe-cache`, warm up again, measure again;
+4. shrink if the new measurement is over budget; repeat until the measurement is inside the budget and the remaining headroom is smaller than the minimum growth step.
+
+It then prints what it measured and why it chose the cache size it did.
+
+## The budget is a sampled target, not an enforced limit
+
+- The figure compared to `-VramBudgetMiB` is the **dedicated GPU memory of the server process (and its child processes) on one adapter**, read from the Windows counter `\GPU Process Memory(pid_<pid>_*)\Dedicated Usage`. It is labelled SAMPLED everywhere.
+- It is a lower bound of the true peak: the counter is read every 250 ms during the warm-up, so a transient shorter than that is invisible. The safety margin (`-MarginMiB`, default 768) is the allowance for that, for a longer prompt than the warm-up one, and for memory the counter does not show. It is not a guarantee.
+- Nothing stops the process from using more later (a longer context in use, another slot, the driver). The tool does not cap the server; it only chooses the cache size. The launch ceiling `--moe-cache-max-mib` (default `budget - margin`) caps what the endpoint may be told to grow to, nothing else.
+- Other processes' memory is never assumed to be reclaimable and the tool never touches other processes. It only stops the process tree that it started itself.
+- The adapter is the LUID where the server holds the most memory (or `-AdapterLuid`). Windows does not expose which LUID is `ROCm0` or `ROCm1`, so on a machine with several GPUs check the adapter it reports (`doctor` lists every adapter with its LUID and current use).
+
+## Commands
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\cie\cie.ps1 doctor [-Model model.gguf] [-Server llama-server.exe]
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\cie\cie.ps1 run -Model model.gguf -VramBudgetMiB 12288 -Auto [-Elastic] [-DryRun] [-Device ROCm1] [-UBatch 2048] [-Mtp] [-ServerArgs "raw args"]
+```
+
+Always try `-DryRun` first: it prints the exact server command line, the ceiling and the plan, and starts nothing.
+
+### `doctor`
+
+Prints each GPU (name, LUID, dedicated VRAM from the DirectX registry key, memory in use now), CPU cores, RAM, the HIP runtime and the model size. For the DLL check it reads the import tables (PE headers, no extra tools) of every `.dll`/`.exe` in the server directory, then the imports of `hipblas.dll`/`amdhip64*.dll`, and looks for each in the server directory, System32, `%HIP_PATH%\bin`, `C:\Program Files\AMD\ROCm\*\bin` and `PATH`. A HIP build normally needs `hipblas.dll`, `rocblas.dll` (plus the `rocblas\library` kernel directory) and `amdhip64_*.dll`. If one is missing it says so and what to do (install the AMD HIP SDK, then open a new shell). A `llama-server` that exits at start with code `0xC0000135` means a DLL such as `hipblas.dll` is not on `PATH`. `run` prepends the HIP SDK `bin` directory to `PATH` for the child process only. Exit code 1 if a problem was found.
+
+### `run`
+
+| Parameter | Meaning |
+|---|---|
+| `-Model`, `-VramBudgetMiB` | required |
+| `-Auto` | the closed loop above. Without it, give a fixed `-CacheMiB`; the tool still warms up once and says whether the sample is over budget |
+| `-Elastic` | after auto-sizing, run the controller until Ctrl+C or the stop file |
+| `-Context` (8192), `-Parallel` (1), `-UBatch` (server default 512), `-Device`, `-Mtp` | the first-class server options. `-Mtp` adds `--spec-type draft-mtp --spec-draft-n-max 1`. `-Parallel 1` is pinned because the server default is 4 slots sharing one unified KV |
+| `-ServerArgs "..."` | any other llama-server arguments, as one string (PowerShell 5.1 has no `--` separator). `-c`, `-np`, `-ub`, `-dev`, `--spec-type` there replace the first-class ones. `--port`, `--host`, `-m`, `--cpu-moe`, `--moe-cache-*`, `--endpoint-moe-cache` are refused: the tool owns them. Partial parameter names such as `-c` are ambiguous in PowerShell, so use `-ServerArgs "-c 8192"` |
+| `-InitialCacheMiB` (1024), `-CacheMaxMiB` (budget - margin), `-MarginMiB` (768), `-MinGrowMiB` (128), `-MaxIterations` (6), `-WarmupDecode` (48) | auto-sizing |
+| `-Port` (8080), `-Server`, `-LogDir`, `-StartTimeoutSec` (900), `-AdapterLuid` | plumbing. `-Server` defaults to `$env:CIE_SERVER`, then `build-hip\bin\llama-server.exe`, then `PATH` |
+| `-Detach`, `-OnExit stop\|leave`, `-StopFile` | what happens at the end: stop the server (default), or leave it running and write the token to `<LogDir>\token.txt` |
+
+The server is started with `--cpu-moe --moe-cache-mib <initial> --moe-cache-max-mib <ceiling> --endpoint-moe-cache --host 127.0.0.1 --no-webui -ngl 99`. The token is a random 48-hex-character value that is put in the child's environment (`LLAMA_MOE_CACHE_TOKEN`) and sent as `X-Moe-Cache-Token`; it never appears on a command line. The tool refuses to start if the port is already in use (otherwise it would measure a different server).
+
+### The warm-up
+
+Each warm-up sends `-Parallel` requests of a prompt of `ubatch + 64` tokens (counted with `POST /tokenize`), `cache_prompt: false` (so the prompt is really processed again every time) and `-WarmupDecode` generated tokens, using whatever speculative settings the server was started with. It checks that the server really evaluated at least one full ubatch and warns if it did not (for example because `-Context` is too small). The sampled figure is the maximum over the run plus one reading right after.
+
+### Failure handling
+
+- The server exits during start: the exit code and the last log lines are printed; `0xC0000135` gets the HIP hint, a log that mentions an allocation failure gets an out-of-memory hint.
+- Infeasible budget: when the measurement is over budget the cache is resized to 0 and measured again. If it still does not fit, the tool prints `INFEASIBLE` with the measured fixed cost, stops the process tree **it started** (never anything else) and exits with code 2. Lower `-Context` or `-UBatch`, drop `-Mtp`, or raise the budget.
+- A grow that the engine fails (the context keeps the previous size, see the resize document): the failed size is treated as too big, the working ceiling is lowered halfway and the loop continues.
+- After any HTTP error the cache state is read again with `GET /moe-cache`; a resize can be applied even when its answer was lost.
+
+## `-Elastic`
+
+A controller loop that follows free VRAM on the adapter, using only the server's own cache:
+
+- `free = adapter dedicated total - adapter dedicated in use` (all processes). It is sampled every `-PollSec` (2 s).
+- **Shrink** when `free < -LowWaterMiB` (1024): by `deficit + -ShrinkPadMiB` (256), at most `-MaxStepMiB` (2048), not more often than `-ShrinkIntervalSec` (5 s). If the cache is already 0 it only logs that nothing is left to release: other processes' memory is not ours to reclaim.
+- **Grow** only after `free >= -HighWaterMiB` (3072) has held continuously for `-DwellSec` (60 s), not more often than `-MinIntervalSec` (30 s). The step is `min(max step, free - high-water, ceiling - current, budget - margin - own usage)`, so the grow itself leaves free at the high-water mark, above the low-water mark (hysteresis band), and never passes the launch ceiling or the budget. A step smaller than `-ElasticMinGrowMiB` (256) is skipped.
+- Every poll and every resize is appended as a JSON line to `<LogDir>\decisions.jsonl` (`event`, `action`, `reason`, `free_mib`, `adapter_used_mib`, `own_mib`, `other_mib`, `cache_requested_mib`, `target_mib`, the HTTP result of a resize). The auto-sizing iterations are logged there too.
+- It stops on Ctrl+C, when the stop file (default `<LogDir>\stop`) appears, when the server exits, or after `-MaxRunSec`. It then stops the server unless `-OnExit leave` was given; the controller itself never kills anything else.
+
+Expect a slowdown right after every resize: the rebuilt cache starts empty and generation is paused while it is rebuilt (see the resize document).
+
+## Tests
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\cie\tests\test-auto-config.ps1
+```
+
+They start `tools/cie/tests/mock-llama-server.ps1` (an `HttpListener` on 127.0.0.1 that implements `/health`, `/moe-cache` with token and ceiling, `/tokenize`, `/completion`), inject a fake VRAM reader that is a function of the mock's state, and a fake clock for the elastic loop. They cover growth to the budget, starting over budget, a cache that costs more VRAM than requested, an infeasible budget, a failed grow, 403/500 handling, adapter choice, the elastic decision table (hysteresis, dwell, rate limits, ceiling, budget) and a two-workload elastic run. They do not test the Windows counters, the real server or any GPU.
+
+## Known limits
+
+- Sampling, not enforcement; see above. The margin is a default, not a proof: raise it when a workload has long prompts or many slots.
+- Peak coverage depends on the warm-up resembling real use. A prompt longer than `-Context` allows, more concurrent slots than `-Parallel`, or a different speculative setting later can use more memory than was measured.
+- Windows only. The counters are read by their English names; on a localized Windows the process counter may not be found and the tool then says so.
+- The cache starts empty after each resize, so decode speed right after a resize is not representative.
