@@ -188,7 +188,7 @@ function Find-Leaks([byte[]]$bytes, [string[]]$needles) {
 $needles = Get-LeakNeedles
 $leaks = New-Object System.Collections.ArrayList
 foreach ($f in $selected) {
-    $hits = Find-Leaks ([System.IO.File]::ReadAllBytes($f.FullName)) $needles
+    $hits = @(Find-Leaks ([System.IO.File]::ReadAllBytes($f.FullName)) $needles)
     if ($hits.Count -gt 0) { $null = $leaks.Add("$($f.Name): $($hits -join ' | ')") }
 }
 if ($leaks.Count -gt 0) {
