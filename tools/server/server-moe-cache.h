@@ -66,7 +66,7 @@ struct server_moe_cache_request {
 // checks a POST /moe-cache request, in this order:
 //   - the endpoint must be enabled (--endpoint-moe-cache)
 //   - the control token must be set in the environment of the server (env_token, fail closed) and equal the header
-//   - the body must be {"mib": N} with N an integer >= 0, or {"save_seed": true} when the server has a seed file (seed_file, from the environment at startup)
+//   - the body must be {"mib": N} with N an integer >= 0, or {"save_seed": true} when the server has a seed file (seed_file, from the environment at startup; without one the key is ignored as it always was)
 //     the body never names a path: a request cannot make the server write anywhere but the file its operator chose
 //   - N must not exceed the ceiling (ceiling_mib), the token is not a grant to grow the cache past it
 inline server_moe_cache_request server_moe_cache_check_post(
@@ -100,12 +100,11 @@ inline server_moe_cache_request server_moe_cache_check_post(
     } catch (const std::exception &) {
         return fail(ERROR_TYPE_INVALID_REQUEST, "Request body must be a JSON object {\"mib\": N}");
     }
-    if (parsed.is_object() && parsed.contains("save_seed")) {
-        if (parsed.contains("mib") || parsed.size() != 1 || !parsed.at("save_seed").is_boolean() || !parsed.at("save_seed").get<bool>()) {
+    // only {"save_seed": true}, and only on a server that has a seed file, is a save request; in every other case the key is not looked at, as before the seed file existed
+    // ({"mib": N, "save_seed": false} resizes, with or without a seed file)
+    if (!seed_file.empty() && parsed.is_object() && parsed.contains("save_seed") && parsed.at("save_seed").is_boolean() && parsed.at("save_seed").get<bool>()) {
+        if (parsed.size() != 1) {
             return fail(ERROR_TYPE_INVALID_REQUEST, "Request body must be exactly {\"save_seed\": true}");
-        }
-        if (seed_file.empty()) {
-            return fail(ERROR_TYPE_NOT_SUPPORTED, "save_seed disabled: LLAMA_MOE_CACHE_SEED_FILE is not set in the environment of the server");
         }
         out.ok        = true;
         out.save_seed = true;

@@ -1194,7 +1194,20 @@ static void test_moe_cache_post(testing & t) {
         t.assert_true("save_seed is accepted with a seed file", ok.ok && ok.save_seed);
         t.assert_true("save_seed needs the token", !seed(none, "{\"save_seed\": true}", "seed.bin").ok && !seed(wrong, "{\"save_seed\": true}", "seed.bin").ok);
         t.assert_true("save_seed without a seed file is refused", !seed(good, "{\"save_seed\": true}", "").ok);
-        t.assert_true("save_seed false is refused", !seed(good, "{\"save_seed\": false}", "seed.bin").ok);
+        t.assert_true("save_seed false alone is refused (it names no size)", !seed(good, "{\"save_seed\": false}", "seed.bin").ok);
+        // before the seed file existed the key was not looked at: a resize that carries it must still resize, with or without a seed file
+        for (const char * file : { "", "seed.bin" }) {
+            const auto r = seed(good, "{\"mib\":1024,\"save_seed\":false}", file);
+            t.assert_true("mib with save_seed false resizes", r.ok && !r.save_seed && r.mib == 1024);
+            const auto r2 = seed(good, "{\"save_seed\":false,\"mib\":0}", file);
+            t.assert_true("save_seed false, mib 0 resizes", r2.ok && !r2.save_seed && r2.mib == 0);
+        }
+        {
+            const auto r = seed(good, "{\"mib\":2048,\"save_seed\":true}", "");
+            t.assert_true("a server without a seed file ignores save_seed true next to mib", r.ok && !r.save_seed && r.mib == 2048);
+            const auto r2 = seed(good, "{\"mib\":2048,\"save_seed\":\"x\"}", "seed.bin");
+            t.assert_true("a save_seed that is not a boolean is ignored next to mib", r2.ok && !r2.save_seed && r2.mib == 2048);
+        }
         t.assert_true("save_seed with a path is refused", !seed(good, "{\"save_seed\": \"C:/x.bin\"}", "seed.bin").ok && !seed(good, "{\"save_seed\": true, \"path\": \"x\"}", "seed.bin").ok);
         t.assert_true("save_seed with mib is refused", !seed(good, "{\"save_seed\": true, \"mib\": 10}", "seed.bin").ok);
         t.assert_true("a resize is not a seed save", !check(true, "s3cret", good, body).save_seed);
