@@ -11,6 +11,8 @@ if ($a -contains '--list-devices') {
   $code = 0; if ($env:CIE_MOCK_LIST_EXIT) { $code = [int]$env:CIE_MOCK_LIST_EXIT }
   if ($env:CIE_MOCK_LIST_GARBAGE) { 'something went wrong'; exit $code }
   'Available devices:'
+  if ($env:CIE_MOCK_LIST_EMPTY) { exit $code }
+  if ($env:CIE_MOCK_LIST_BADLINE) { '  ROCm0: Mock GPU A (16368 MiB, 15000 MiB free)'; 'unexpected extra line'; exit $code }
   if ($env:CIE_MOCK_LIST_DEVICES) { foreach ($x in ($env:CIE_MOCK_LIST_DEVICES -split ';' | Where-Object { $_ })) { $kv = $x -split ':', 2; ('  {0}: {1} (16368 MiB, 15000 MiB free)' -f $kv[0], $kv[1]) } }
   else {
     '  ROCm0: Mock GPU A (16368 MiB, 15000 MiB free)'
@@ -26,6 +28,7 @@ if ($env:CIE_MOCK_OUT) {
   Set-Content -LiteralPath (Join-Path $env:CIE_MOCK_OUT 'args.txt') -Value ($a -join ' ')
   Set-Content -LiteralPath (Join-Path $env:CIE_MOCK_OUT 'tok.txt') -Value ([string]$env:LLAMA_MOE_CACHE_TOKEN)
   Set-Content -LiteralPath (Join-Path $env:CIE_MOCK_OUT 'pid.txt') -Value $PID
+  Set-Content -LiteralPath (Join-Path $env:CIE_MOCK_OUT 'env.txt') -Value ('HIP_VISIBLE_DEVICES={0} CUDA_VISIBLE_DEVICES={1} GGML_VK_VISIBLE_DEVICES={2}' -f $env:HIP_VISIBLE_DEVICES, $env:CUDA_VISIBLE_DEVICES, $env:GGML_VK_VISIBLE_DEVICES)
 }
 $S = New-MockState -Port $port -Token ([string]$env:LLAMA_MOE_CACHE_TOKEN) -CeilingMib $max -InitialMib $init -Ubatch $ub
 $null = Start-MockLlama $S
