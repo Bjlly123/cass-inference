@@ -8,7 +8,7 @@ function New-MockState {
   return [hashtable]::Synchronized(@{
     port = $Port; token = $Token; ceiling_mib = $CeilingMib; cache_req_mib = $InitialMib; fixed_mib = $FixedMib; transient_mib = $TransientMib
     ubatch = $Ubatch; factor = $Factor; total_mib = $TotalMib; completion_ms = $CompletionMs; slot_mib = 64; staging_mib = 64
-    other_mib = 0.0; inflight = 0; transient_active = $false; resizes = 0; failed = 0; fail_next_resize = $false
+    other_mib = 0.0; two_gpus = $false; inflight = 0; transient_active = $false; resizes = 0; failed = 0; fail_next_resize = $false
     log = [System.Collections.ArrayList]::Synchronized((New-Object System.Collections.ArrayList))
     listener = $null; ps = $null; stop = $false
   })
@@ -41,7 +41,7 @@ function Start-MockLlama {
       $c = Own-Cache
       $mib = if ($S.cache_req_mib -gt 0) { $c + $S.staging_mib } else { 0 }
       return @{ capable = $true; usable = $true; requested_bytes = [int64]$S.cache_req_mib * 1048576; cache_bytes = [int64]$mib * 1048576; cache_mib = [int]$mib
-                resizes = $S.resizes; failed = $S.failed; devices = @(@{ backend = 'ROCm1'; cache_bytes = [int64]$c * 1048576; compute_bytes = 600MB }) }
+                resizes = $S.resizes; failed = $S.failed; devices = $(if ($S.two_gpus) { @(@{ backend = 'ROCm0'; cache_bytes = [int64]($c / 2) * 1048576; compute_bytes = 600MB }, @{ backend = 'ROCm1'; cache_bytes = [int64]($c / 2) * 1048576; compute_bytes = 600MB }) } else { @(@{ backend = 'ROCm1'; cache_bytes = [int64]$c * 1048576; compute_bytes = 600MB }) }) }
     }
     function Reply($res, [int]$code, $obj) {
       $json = if ($obj -is [string]) { $obj } else { $obj | ConvertTo-Json -Compress -Depth 6 }

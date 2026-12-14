@@ -111,6 +111,31 @@ try {
   Assert-That ($r.cache_mib -gt 1024) 'it still grew after the failure, to a smaller size'
 } finally { Remove-TestRig $rig }
 
+Write-Host '[5c] an implausible fixed cost or a server on several GPUs is an internal error: stop and exit nonzero'
+foreach ($case in @(
+    @{ name = 'sampled peak below the cache the engine holds (negative fixed cost)'; own = 500.0; two = $false; want = 'implausible fixed cost' },
+    @{ name = 'sampled peak above the whole card'; own = 20000.0; two = $false; want = 'implausible fixed cost' },
+    @{ name = 'the server reports two GPUs in /moe-cache'; own = $null; two = $true; want = 'uses 2 GPUs' })) {
+  $rig = New-TestRig @{ FixedMib = 5000; TransientMib = 500; CeilingMib = 9472; InitialMib = 1024 }
+  try {
+    if ($null -ne $case.own) { $v = $case.own; $rig.Ctx.ReadOwn = { @{ total = $v; byLuid = @{ 'l1' = $v } } }.GetNewClosure() }
+    $rig.S.two_gpus = $case.two
+    $cfg = @{ Auto = $true; Elastic = $false; Detach = $false; OnExit = 'leave'; AutoCfg = (New-AutoCfg 10240); ElasticCfg = @{ StopFile = $null; MaxRun = 0 } }
+    $code = Invoke-CieSession $rig.Ctx $cfg
+    Assert-Eq $code 3 ($case.name + ': exit code 3')
+    Assert-Eq $rig.Stops.Count 1 ($case.name + ': the server is stopped')
+    Assert-That ((@($rig.Said) -join "`n") -match $case.want) ($case.name + ': message')
+    $posts = @($rig.S.log | Where-Object { $_.method -eq 'POST' -and $_.path -eq '/moe-cache' })
+    Assert-Eq $posts.Count 0 ($case.name + ': the loop did not continue (no resize)')
+  } finally { Remove-TestRig $rig }
+}
+$rig = New-TestRig @{ FixedMib = 5000; TransientMib = 500; CeilingMib = 9472; InitialMib = 1024 }
+try {
+  $cfg = @{ Auto = $true; Elastic = $false; Detach = $false; OnExit = 'leave'; AutoCfg = (New-AutoCfg 4096 768); ElasticCfg = @{ StopFile = $null; MaxRun = 0 } }
+  $code = Invoke-CieSession $rig.Ctx $cfg
+  Assert-Eq $code 2 'a legitimately too small budget (fixed cost above it but below the card) is still INFEASIBLE, exit 2'
+} finally { Remove-TestRig $rig }
+
 Write-Host '[6] endpoint refusals and failure reporting'
 $rig = New-TestRig @{ CeilingMib = 2000; InitialMib = 1024 }
 try {
@@ -248,7 +273,7 @@ Assert-That ($out -match '--cpu-moe' -and $out -match '--moe-cache-max-mib 11520
 Assert-That ($out -match '--spec-type draft-mtp' -and $out -match '-dev ROCm1' -and $out -match '-ub 2048' -and $out -match '-c 4096') 'DryRun prints MTP, device, ubatch and the context from -ServerArgs'
 Assert-That ($out -notmatch 'cache-ram') 'DryRun: no --cache-ram by default'
 Assert-That ($out -notmatch '-c 8192') 'a context in -ServerArgs replaces the default'
-$out = & $ps -NoProfile -ExecutionPolicy Bypass -File $cie run -Model x -VramBudgetMiB 8192 -Auto -DryRun -CacheRamMiB 0 -HostWsCapGiB 16 | Out-String
+$out = & $ps -NoProfile -ExecutionPolicy Bypass -File $cie run -Model x -VramBudgetMiB 8192 -Auto -DryRun -Device ROCm1 -CacheRamMiB 0 -HostWsCapGiB 16 | Out-String
 Assert-That ($out -match '--cache-ram 0' -and $out -match 'working-set cap: hard maximum of 16.0 GiB') 'DryRun: -CacheRamMiB and -HostWsCapGiB are shown'
 $out = & $ps -NoProfile -ExecutionPolicy Bypass -File $cie run -Model x -VramBudgetMiB 8192 -Auto -DryRun -CacheRamMiB 0 -ServerArgs '--cache-ram 5' | Out-String
 Assert-That ($LASTEXITCODE -ne 0 -and $out -match 'not both') 'both -CacheRamMiB and --cache-ram in -ServerArgs are refused'
@@ -273,6 +298,29 @@ try {
   Assert-That $rep.all_exited 'stopping an already exited process is fine'
 } finally { try { $bystander.Kill() } catch { }; try { $sleeper.Kill() } catch { } }
 
+Write-Host '[11c] -Auto/-Elastic need exactly one GPU (dry runs with injected device lists)'
+$psx = (Get-Command powershell.exe).Source
+function Invoke-CieDry { param([string]$Devices, [string[]]$More) $env:CIE_TEST_FAKE_DEVICES = $Devices; try { $o = & $psx -NoProfile -ExecutionPolicy Bypass -File $cie run -Model x -VramBudgetMiB 12288 -DryRun @More | Out-String; return @{ code = $LASTEXITCODE; text = $o } } finally { Remove-Item Env:\CIE_TEST_FAKE_DEVICES -ErrorAction SilentlyContinue } }
+$two = 'ROCm0:Mock GPU A;ROCm1:Mock GPU B'
+$r = Invoke-CieDry $two @('-Auto')
+Assert-Eq $r.code 2 'two GPUs, no -Device, -Auto: exit 2'
+Assert-That ($r.text -match 'ROCm0: Mock GPU A' -and $r.text -match 'ROCm1: Mock GPU B' -and $r.text -match 'Pass -Device' -and $r.text -match 'Nothing was started') 'the message lists the devices and says to pass -Device'
+Assert-That ($r.text -notmatch 'command: llama-server') 'no command line is printed (nothing would be started)'
+$r = Invoke-CieDry $two @('-Auto', '-Elastic')
+Assert-Eq $r.code 2 'two GPUs, -Auto -Elastic: exit 2'
+$r = Invoke-CieDry $two @('-Elastic', '-CacheMiB', '2048')
+Assert-Eq $r.code 2 'two GPUs, -Elastic alone: exit 2'
+$r = Invoke-CieDry $two @('-Auto', '-Device', 'ROCm1')
+Assert-That ($r.code -eq 0 -and $r.text -match '-dev ROCm1') 'with -Device ROCm1 the server gets -dev ROCm1 and the plan is accepted'
+$r = Invoke-CieDry $two @('-Auto', '-ServerArgs', '"-dev ROCm0"')
+Assert-That ($r.code -eq 0 -and $r.text -match '-dev ROCm0') '-dev in -ServerArgs counts as a device choice'
+$r = Invoke-CieDry $two @('-Auto', '-Device', '"ROCm0,ROCm1"')
+Assert-That ($r.code -eq 2 -and $r.text -match 'names several') '-Device naming two GPUs is refused'
+$r = Invoke-CieDry $two @('-CacheMiB', '2048')
+Assert-That ($r.code -eq 0 -and $r.text -notmatch '-dev ') 'a fixed-size run without -Auto/-Elastic is not restricted'
+$r = Invoke-CieDry 'ROCm0:Only GPU' @('-Auto')
+Assert-Eq $r.code 0 'a single GPU needs no -Device'
+
 Write-Host '[12] cie.ps1 run end to end against a stand-alone mock started through a .cmd stub'
 $work = Join-Path ([IO.Path]::GetTempPath()) ('cie-e2e-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force -Path $work | Out-Null
@@ -294,8 +342,13 @@ $env:CIE_MOCK_OUT = $work
 try {
   $stub = Join-Path $work 'stub.cmd'
   $port = $script:nextPort + 50
+  # 0: no -Device on a "machine" whose server lists two GPUs: refused before anything is started
+  $r = Invoke-CieChild @('run', '-Model', 'x.gguf', '-Server', ('"' + $stub + '"'), '-VramBudgetMiB', '10240', '-Auto', '-Port', $port, '-LogDir', ('"' + (Join-Path $work 'z') + '"'))
+  Assert-Eq $r.code 2 '0: exit code 2'
+  Assert-That ($r.text -match 'ROCm0: Mock GPU A' -and $r.text -match 'ROCm1: Mock GPU B' -and $r.text -match 'reports \(--list-devices\)') '0: the devices come from llama-server --list-devices'
+  Assert-That (-not (Test-Path (Join-Path $work 'args.txt'))) '0: no server was started'
   # A: no GPU counters for the stub's pids -> a clear error, exit 3, and the process it started is gone
-  $r = Invoke-CieChild @('run', '-Model', 'x.gguf', '-Server', ('"' + $stub + '"'), '-VramBudgetMiB', '10240', '-Auto', '-Port', $port, '-LogDir', ('"' + (Join-Path $work 'a') + '"'), '-StartTimeoutSec', '60')
+  $r = Invoke-CieChild @('run', '-Model', 'x.gguf', '-Server', ('"' + $stub + '"'), '-VramBudgetMiB', '10240', '-Auto', '-Device', 'mock0', '-Port', $port, '-LogDir', ('"' + (Join-Path $work 'a') + '"'), '-StartTimeoutSec', '60')
   Assert-That $r.done 'A: finished'
   Assert-Eq $r.code 3 'A: exit code 3'
   Assert-That ($r.text -match 'no GPU memory counter') 'A: says no GPU memory counter was found'
@@ -309,20 +362,21 @@ try {
   Assert-That ($args1 -notmatch 'cache-ram') 'A: --cache-ram is not passed by default'
   Assert-That ($args1 -match '--endpoint-moe-cache' -and $args1 -match '--cpu-moe' -and $args1 -match '--moe-cache-max-mib 9472' -and $args1 -match '--host 127.0.0.1') 'A: the child got the endpoint flags'
   # B: a server that exits at start
-  $r = Invoke-CieChild @('run', '-Model', 'x.gguf', '-Server', ('"' + (Join-Path $work 'exit7.cmd') + '"'), '-VramBudgetMiB', '10240', '-Auto', '-Port', ($port + 1), '-LogDir', ('"' + (Join-Path $work 'b') + '"'), '-StartTimeoutSec', '60')
+  $r = Invoke-CieChild @('run', '-Model', 'x.gguf', '-Server', ('"' + (Join-Path $work 'exit7.cmd') + '"'), '-VramBudgetMiB', '10240', '-Auto', '-Device', 'mock0', '-Port', ($port + 1), '-LogDir', ('"' + (Join-Path $work 'b') + '"'), '-StartTimeoutSec', '60')
   Assert-Eq $r.code 3 'B: exit code 3'
   Assert-That ($r.text -match 'exited during start with code 7') 'B: reports the exit code'
   # C: constants instead of the WDDM counters: the whole path runs, token authorises the POSTs, the loop ends at the ceiling
   $env:CIE_TEST_FAKE_OWN_MIB = '5000'
-  $r = Invoke-CieChild @('run', '-Model', 'x.gguf', '-Server', ('"' + $stub + '"'), '-VramBudgetMiB', '10240', '-Auto', '-Port', ($port + 2), '-LogDir', ('"' + (Join-Path $work 'c') + '"'), '-StartTimeoutSec', '60', '-MaxRunSec', '3')
+  $r = Invoke-CieChild @('run', '-Model', 'x.gguf', '-Server', ('"' + $stub + '"'), '-VramBudgetMiB', '10240', '-Auto', '-Device', 'mock0', '-Port', ($port + 2), '-LogDir', ('"' + (Join-Path $work 'c') + '"'), '-StartTimeoutSec', '60', '-MaxRunSec', '3')
   Assert-Eq $r.code 0 'C: exit code 0'
-  Assert-That ($r.text -match 'chosen expert cache: 9,472 MiB' -or $r.text -match 'chosen expert cache: 9472 MiB') 'C: grew to the ceiling with the token accepted by the server'
+  $chosen = 0; if ($r.text -match 'chosen expert cache: ([\d,]+) MiB') { $chosen = [int]($Matches[1] -replace ',', '') }
+  Assert-That ($chosen -gt 3500 -and $chosen -le 4472) ('C: grew from 1024 to fit the budget (fixed 5000 + cache <= 9472), token accepted by the server: ' + $chosen + ' MiB')
   Assert-That (Test-Path (Join-Path $work 'c\decisions.jsonl')) 'C: decisions.jsonl written'
   Assert-That ($null -eq (Get-Process -Id ([int](Get-Content (Join-Path $work 'pid.txt'))) -ErrorAction SilentlyContinue)) 'C: the server is gone when cie.ps1 returns after -MaxRunSec'
   # D: -Detach leaves the server running, exits at once, and does not hang a caller that reads its output pipe
   $psi = New-Object System.Diagnostics.ProcessStartInfo
   $psi.FileName = 'powershell.exe'
-  $psi.Arguments = '-NoProfile -ExecutionPolicy Bypass -File "' + $cie + '" run -Model x.gguf -Server "' + $stub + '" -VramBudgetMiB 10240 -Auto -Port ' + ($port + 3) + ' -LogDir "' + (Join-Path $work 'd') + '" -StartTimeoutSec 60 -Detach -HostWsCapGiB 2 -CacheRamMiB 0'
+  $psi.Arguments = '-NoProfile -ExecutionPolicy Bypass -File "' + $cie + '" run -Model x.gguf -Server "' + $stub + '" -VramBudgetMiB 10240 -Auto -Device mock0 -Port ' + ($port + 3) + ' -LogDir "' + (Join-Path $work 'd') + '" -StartTimeoutSec 60 -Detach -HostWsCapGiB 2 -CacheRamMiB 0'
   $psi.UseShellExecute = $false; $psi.RedirectStandardOutput = $true; $psi.CreateNoWindow = $true
   $pr = [System.Diagnostics.Process]::Start($psi)
   $readTask = $pr.StandardOutput.ReadToEndAsync()

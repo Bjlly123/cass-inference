@@ -399,10 +399,16 @@ function Invoke-CieAutoSize {
   param($Ctx, $Cfg)
   $say = $Ctx.Say
   $iters = @()
-  $res = @{ ok = $false; infeasible = $false; cache_mib = $null; peak_mib = $null; fixed_mib = $null; iterations = $iters; message = '' }
+  $res = @{ ok = $false; infeasible = $false; cache_mib = $null; peak_mib = $null; fixed_mib = $null; iterations = $iters; message = ''; internal = $false }
   $st = Get-CieCacheState $Ctx
   if (-not $st.capable -or -not $st.usable) {
     $res.message = 'the server reports no resizable expert cache (capable/usable false). The model needs MoE experts in host memory (--cpu-moe) and --moe-cache-mib > 0.'
+    return $res
+  }
+  $gpus = @($st.devices | Where-Object { $_.backend -notmatch '^CPU' -and ([double]$_.cache_bytes -gt 0 -or [double]$_.compute_bytes -gt 0) })
+  if ($gpus.Count -gt 1) {
+    $res.internal = $true
+    $res.message = ('INTERNAL ERROR: the server uses {0} GPUs ({1}); -Auto measures one adapter and needs exactly one. Start it with -Device <one device>.' -f $gpus.Count, (($gpus | ForEach-Object { $_.backend }) -join ', '))
     return $res
   }
   $cacheReq = [int][math]::Floor($st.requested_bytes / 1MB)
@@ -417,6 +423,13 @@ function Invoke-CieAutoSize {
     $st = Get-CieCacheState $Ctx
     $alloc = [double]$st.cache_mib
     $fixed = $peak - $alloc
+    $adTot = 0.0; try { $adm = & $Ctx.ReadAdapter $Ctx.Luid; if ($null -ne $adm) { $adTot = [double]$adm.total_mib } } catch { }
+    if ($fixed -lt 0 -or ($adTot -gt 0 -and $fixed -gt $adTot)) {
+      # the measured peak is smaller than the cache the engine says it holds, or larger than the whole card: the measurement does not describe this server
+      $res.internal = $true; $res.peak_mib = $peak; $res.cache_mib = $cacheReq; $res.fixed_mib = [math]::Round($fixed, 0)
+      $res.message = ('INTERNAL ERROR: implausible fixed cost {0:N0} MiB (sampled peak {1:N0} MiB minus allocated cache {2:N0} MiB; adapter size {3:N0} MiB). The sampled counter does not match the server (wrong adapter, or the server uses several GPUs). Not continuing.' -f $fixed, $peak, $alloc, $adTot)
+      return $res
+    }
     $dec = Get-CieAutoDecision @{ budget = $Cfg.Budget; margin = $Cfg.Margin; peak = $peak; cache_req = $cacheReq; ceiling = $ceil; min_grow = $Cfg.MinGrow; k = $k; gain = 0.9 }
     $over = ($peak + $Cfg.Margin) -gt $Cfg.Budget
     $rec = [ordered]@{ iter = $it; cache_requested_mib = $cacheReq; cache_allocated_mib = $alloc; sampled_peak_mib = [math]::Round($peak, 0); fixed_cost_mib = [math]::Round($fixed, 0); decode_tps = $wu.decode_tps; decision = $dec.action; target_mib = $dec.target; reason = $dec.reason }
@@ -583,7 +596,7 @@ function Invoke-CieSession {
       if (-not $auto.ok) {
         & $say ('[auto] FAILED: ' + $auto.message)
         $stopAtEnd = $true
-        $code = 2
+        $code = $(if ($auto.internal) { 3 } else { 2 })
         return $code
       }
       $Ctx.Auto = $auto
@@ -968,6 +981,58 @@ function Start-CieServerProcess {
   }
 }
 
+function ConvertFrom-CieDeviceList {
+  # parses the output of "llama-server --list-devices": lines such as "  ROCm1: AMD Radeon RX 6800 XT (16368 MiB, 15000 MiB free)"
+  param([string]$Text)
+  $out = @()
+  $in = $false
+  foreach ($line in ($Text -split "`r?`n")) {
+    if ($line -match 'Available devices') { $in = $true; continue }
+    if ($in -and $line -match '^\s+(\S+?):\s+(.+?)\s*$') { $out += @{ name = $Matches[1]; desc = $Matches[2] } }
+  }
+  return $out
+}
+
+function Get-CieGpuDevices {
+  # The devices that llama-server would use. Order of sources: the test hook, "llama-server --list-devices" (which initializes the
+  # GPU backend but loads no model; skipped with -NoServer, for example in a dry run), and last the GPU adapters that Windows lists.
+  param([string]$Exe, [switch]$NoServer)
+  if ($env:CIE_TEST_FAKE_DEVICES) {   # test hook: "name:description;name:description"
+    $d = @(); foreach ($x in ($env:CIE_TEST_FAKE_DEVICES -split ';' | Where-Object { $_ })) { $kv = $x -split ':', 2; $d += @{ name = $kv[0]; desc = $kv[1] } }
+    return @{ source = 'test'; devices = $d }
+  }
+  if (-not $NoServer -and $Exe -and (Test-Path -LiteralPath $Exe)) {
+    $tmp = Join-Path ([IO.Path]::GetTempPath()) ('cie-devs-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+    try {
+      $p = Start-CieServerProcess $Exe @('--list-devices') 'unused' (Join-Path $tmp 'o.txt') (Join-Path $tmp 'e.txt')
+      if (-not $p.WaitForExit(40000)) { try { $p.Kill() } catch { }; $p.WaitForExit(10000) | Out-Null }
+      $txt = ''
+      foreach ($f in @('o.txt', 'e.txt')) { $fp = Join-Path $tmp $f; if (Test-Path -LiteralPath $fp) { $txt += (Get-Content -LiteralPath $fp -Raw -ErrorAction SilentlyContinue) + "`n" } }
+      $d = @(ConvertFrom-CieDeviceList $txt | Where-Object { $_.name -notmatch '^CPU' })
+      if ($d.Count -gt 0) { return @{ source = 'server'; devices = $d } }
+    } catch { } finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+  }
+  $d = @()
+  try { foreach ($a in (Get-CieAdapters)) { if ($a.vendor -ne '1414' -and $a.total_mib -ge 1024) { $d += @{ name = ('luid 0x' + $a.luid); desc = ('{0} ({1:N0} MiB dedicated)' -f $a.name, $a.total_mib) } } } } catch { }
+  return @{ source = 'adapters'; devices = $d }
+}
+
+function Test-CieSingleGpu {
+  # -Auto and -Elastic measure one adapter, so they need exactly one target GPU. Returns $null when fine, else the refusal text.
+  param([hashtable]$P, [hashtable]$Plan, [string]$Exe)
+  if (-not ($P.Auto -or $P.Elastic)) { return $null }
+  if ($Plan.Device) {
+    if ($Plan.Device -match ',') { return ("-Auto and -Elastic need exactly one GPU per server instance, but -Device names several ({0}). Name one device, for example -Device ROCm1." -f $Plan.Device) }
+    return $null
+  }
+  $info = Get-CieGpuDevices $Exe -NoServer:([bool]$P.DryRun)
+  if ($info.devices.Count -le 1) { return $null }
+  $names = ($info.devices | ForEach-Object { '{0}: {1}' -f $_.name, $_.desc }) -join '; '
+  $what = switch ($info.source) { 'server' { 'devices that llama-server reports (--list-devices)' } 'test' { 'devices (test)' } default { 'GPU adapters that Windows lists (a dry run does not start the server to ask it; its device names are ROCm0, ROCm1, ... in the order of --list-devices)' } }
+  return ("-Auto and -Elastic need exactly one GPU per server instance. Without -Device, llama-server splits the model and the expert cache over all of its GPUs, and one process counter would be read for the budget. This machine has {0} GPUs (from the {3}): {1}.`nPass -Device <name> to choose one (for example -Device {2}). Nothing was started." -f $info.devices.Count, $names, $(if ($info.source -eq 'server' -or $info.source -eq 'test') { $info.devices[-1].name } else { 'ROCm1' }), $what)
+}
+
 function Get-CieRunPlan {
   # builds the server command line and the configuration of the run from the parameters (no side effects)
   param([hashtable]$P)
@@ -1000,7 +1065,7 @@ function Get-CieRunPlan {
   }
   if ($P.Mtp -and -not (Test-CieArgPresent $extra @('--spec-type'))) { $al.AddRange([string[]]@('--spec-type', 'draft-mtp', '--spec-draft-n-max', '1')) }
   if ($extra.Count -gt 0) { $al.AddRange([string[]]$extra) }
-  return @{ Args = $al.ToArray(); Context = $ctx; Parallel = $np; Ubatch = $ub; Initial = $initial; Ceiling = $ceiling; Budget = $budget; Margin = $margin }
+  return @{ Args = $al.ToArray(); Device = $dev; Context = $ctx; Parallel = $np; Ubatch = $ub; Initial = $initial; Ceiling = $ceiling; Budget = $budget; Margin = $margin }
 }
 
 function Invoke-CieRun {
@@ -1011,6 +1076,8 @@ function Invoke-CieRun {
   if ($P.Elastic -and $P.Detach) { throw '-Elastic needs the script to stay attached; do not combine it with -Detach' }
   $plan = Get-CieRunPlan $P
   $exe = Find-CieServer $P.Server
+  $refuse = Test-CieSingleGpu $P $plan $exe
+  if ($refuse) { Write-Host ('error: ' + $refuse); return 2 }
   if ($plan.Budget -lt ($plan.Margin + 64)) { throw ("the budget {0} MiB is not larger than the margin {1} MiB" -f $plan.Budget, $plan.Margin) }
   if ($P.DryRun) {
     Write-Host '== dry run: nothing is started =='
@@ -1043,7 +1110,7 @@ function Invoke-CieRun {
     $ctx.JsonLog = Join-Path $logDir 'decisions.jsonl'
     if ($env:CIE_TEST_FAKE_OWN_MIB) {   # test hook only (used by tools/cie/tests): replaces the WDDM counters with constants
       $fv = [double]$env:CIE_TEST_FAKE_OWN_MIB
-      $ctx.ReadOwn = { @{ total = $fv; byLuid = @{ 'f1' = $fv } } }.GetNewClosure()
+      $ctx.ReadOwn = { $v = $fv + [double](Get-CieCacheState $ctx).cache_mib; @{ total = $v; byLuid = @{ 'f1' = $v } } }.GetNewClosure()   # fixed cost + the cache the server holds
       $ctx.ReadAdapter = { param($l) @{ used_mib = $fv; total_mib = 16000.0; name = 'fake' } }.GetNewClosure()
     }
     $ctx.Alive = { -not $proc.HasExited }.GetNewClosure()

@@ -4,6 +4,12 @@
 . (Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'mock-llama-server.ps1')
 $a = @($args)
 function Arg-Val($n, $d) { $i = [array]::IndexOf($a, $n); if ($i -ge 0 -and $i + 1 -lt $a.Count) { return $a[$i + 1] }; return $d }
+if ($a -contains '--list-devices') {
+  'Available devices:'
+  '  ROCm0: Mock GPU A (16368 MiB, 15000 MiB free)'
+  '  ROCm1: Mock GPU B (16368 MiB, 16000 MiB free)'
+  exit 0
+}
 $port = [int](Arg-Val '--port' 8080)
 $init = [int](Arg-Val '--moe-cache-mib' 1024)
 $max = [int](Arg-Val '--moe-cache-max-mib' $init)

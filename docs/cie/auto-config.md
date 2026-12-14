@@ -19,6 +19,7 @@ It then prints what it measured and why it chose the cache size it did.
 - It is a lower bound of the true peak: the counter is read every 250 ms during the warm-up, so a transient shorter than that is invisible. The safety margin (`-MarginMiB`, default 768) is the allowance for that, for a longer prompt than the warm-up one, and for memory the counter does not show. It is not a guarantee.
 - Nothing stops the process from using more later (a longer context in use, another slot, the driver). The tool does not cap the server; it only chooses the cache size. The launch ceiling `--moe-cache-max-mib` (default `budget - margin`) caps what the endpoint may be told to grow to, nothing else.
 - Other processes' memory is never assumed to be reclaimable and the tool never touches other processes. It only stops the process tree that it started itself.
+- **Mapping a device to an adapter.** Windows does not tell which counter LUID belongs to `ROCm0`, `ROCm1`, etc. The tool passes `-dev <name>` to the server (from `-Device`, or the `-dev` in `-ServerArgs`) and measures the adapter where the started process then holds the most dedicated memory (or `-AdapterLuid` if given); a few hundred MiB that the process may hold on another adapter are ignored. With exactly one GPU in use this is unambiguous; that is why several GPUs are refused.
 - The adapter is the LUID where the server holds the most memory (or `-AdapterLuid`). Windows does not expose which LUID is `ROCm0` or `ROCm1`, so on a machine with several GPUs check the adapter it reports (`doctor` lists every adapter with its LUID and current use).
 
 ## Commands
@@ -65,7 +66,13 @@ Both are optional and off by default. They address host (CPU) memory growth with
 
 Each warm-up sends `-Parallel` requests of a prompt of `ubatch + 64` tokens (counted with `POST /tokenize`), `cache_prompt: false` (so the prompt is really processed again every time) and `-WarmupDecode` generated tokens, using whatever speculative settings the server was started with. It checks that the server really evaluated at least one full ubatch and warns if it did not (for example because `-Context` is too small). The sampled figure is the maximum over the run plus one reading right after.
 
+### Exit codes of `run`
+
+0 success, 1 a usage or configuration error (a message is printed), 2 refused or infeasible (several GPUs without `-Device`, a budget that cannot hold the model, a failed auto-size), 3 an internal or runtime error (the server did not start, or the measurement is not plausible). In every non-zero case after the server was started, the process it started is stopped and waited for.
+
 ### Failure handling
+
+- **Implausible measurement.** The fixed cost is the sampled peak minus the cache the engine says it holds. If that is negative, or larger than the whole adapter, the sampled counter does not describe this server (wrong adapter, several GPUs): the tool prints `INTERNAL ERROR`, stops the server and exits with 3 instead of continuing. A fixed cost above the budget but within the card is not an error: it is an infeasible budget (exit 2).
 
 - The server exits during start: the exit code and the last log lines are printed; `0xC0000135` gets the HIP hint, a log that mentions an allocation failure gets an out-of-memory hint.
 - Infeasible budget: when the measurement is over budget the cache is resized to 0 and measured again. If it still does not fit, the tool prints `INFEASIBLE` with the measured fixed cost, stops the process tree **it started** (never anything else) and exits with code 2. Lower `-Context` or `-UBatch`, drop `-Mtp`, or raise the budget.
@@ -114,7 +121,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\cie\tests\test-auto-co
 
 They start `tools/cie/tests/mock-llama-server.ps1` (an `HttpListener` on 127.0.0.1 that implements `/health`, `/moe-cache` with token and ceiling, `/tokenize`, `/completion`), inject a fake VRAM reader that is a function of the mock's state, and a fake clock for the elastic loop. They cover growth to the budget, starting over budget, a cache that costs more VRAM than requested, an infeasible budget, a failed grow, 403/500 handling, adapter choice, the elastic decision table (hysteresis, dwell, rate limits, ceiling, budget) and a two-workload elastic run. The test script also starts `cie.ps1 run` as a child process against a stand-alone copy of the mock behind a `.cmd` stub (start failure, missing counters, token delivery through the environment, `-Detach`), with `CIE_TEST_FAKE_OWN_MIB` standing in for the counters (a test hook). They also check that the process is gone when `cie.ps1` returns, that the working-set cap is read back from the OS on the started process, and that `--cache-ram` reaches the server. They do not test the Windows counters (beyond reading them in `doctor`), the real server or any GPU.
 
-## Known limits
+## Limitations
+
+- **One GPU per instance.** `-Auto` and `-Elastic` budget and measure exactly one GPU. Without `-Device`, llama-server splits the model and the expert cache over all of its GPUs, and one adapter's counter would not describe the process. So when `-Auto` or `-Elastic` is used without `-Device` (and without `-dev` in `-ServerArgs`) and more than one GPU is visible, the tool refuses before starting anything (exit code 2) and lists the devices; `-Device` naming several GPUs is refused too. The list comes from `llama-server --list-devices` (which initializes the GPU backend but loads no model); a `-DryRun` does not start the server and lists the Windows GPU adapters instead. A fixed-size run (no `-Auto`, no `-Elastic`) is not restricted. If a started server still turns out to use several GPUs (`GET /moe-cache` lists more than one GPU backend), `-Auto` stops with an internal error.
 
 - Sampling, not enforcement; see above. The margin is a default, not a proof: raise it when a workload has long prompts or many slots.
 - Peak coverage depends on the warm-up resembling real use. A prompt longer than `-Context` allows, more concurrent slots than `-Parallel`, or a different speculative setting later can use more memory than was measured.
