@@ -1,0 +1,221 @@
+# Tests for tools/cie/cie.ps1 without a GPU: a mock llama-server (HttpListener on 127.0.0.1) plus an injected VRAM reader and clock.
+#   powershell -NoProfile -ExecutionPolicy Bypass -File tools\cie\tests\test-auto-config.ps1
+# Exit code 0 = all passed.
+$ErrorActionPreference = 'Stop'
+$here = Split-Path -Parent $MyInvocation.MyCommand.Path
+$cie = Join-Path (Split-Path -Parent $here) 'cie.ps1'
+. $cie -NoMain
+. (Join-Path $here 'mock-llama-server.ps1')
+
+$script:fail = 0; $script:pass = 0
+function Assert-That { param([bool]$Cond, [string]$Name) if ($Cond) { $script:pass++; Write-Host ('  ok   ' + $Name) } else { $script:fail++; Write-Host ('  FAIL ' + $Name) } }
+function Assert-Eq { param($Got, $Want, [string]$Name) Assert-That ($Got -eq $Want) ('{0} (got {1}, want {2})' -f $Name, $Got, $Want) }
+
+$script:nextPort = 18400 + (Get-Random -Minimum 0 -Maximum 400)
+function New-TestRig {
+  param([hashtable]$Mock, [string]$Luid = 'l1')
+  $script:nextPort++
+  $S = New-MockState -Port $script:nextPort @Mock
+  $null = Start-MockLlama $S
+  $said = New-Object System.Collections.ArrayList
+  $ctx = New-CieContext ('http://127.0.0.1:{0}' -f $S.port) $S.token @(4242) $Luid { param($m) [void]$said.Add($m) }.GetNewClosure()
+  $ctx.SampleMs = 30
+  $ctx.ReadOwn = { $v = Get-MockOwnMib $S; @{ total = $v; byLuid = @{ 'l1' = $v; 'l0' = 150.0 } } }.GetNewClosure()
+  $ctx.ReadAdapter = { param($l) @{ used_mib = (Get-MockOwnMib $S) + $S.other_mib; total_mib = [double]$S.total_mib; name = 'mock' } }.GetNewClosure()
+  $clock = @{ t = 0.0; hook = $null }
+  $ctx.Now = { $clock.t }.GetNewClosure()
+  $ctx.Sleep = { param($s) $clock.t += $s; if ($clock.hook) { & $clock.hook $clock.t } }.GetNewClosure()
+  $ctx.Alive = { $true }
+  $stops = New-Object System.Collections.ArrayList
+  $ctx.StopServer = { [void]$stops.Add(1) }.GetNewClosure()
+  return @{ S = $S; Ctx = $ctx; Said = $said; Clock = $clock; Stops = $stops }
+}
+function Remove-TestRig { param($Rig) Stop-MockLlama $Rig.S }
+function New-AutoCfg { param([int]$Budget, [int]$Margin = 768, [int]$Ubatch = 2048) @{ Budget = $Budget; Margin = $Margin; Ceiling = ($Budget - $Margin); MinGrow = 128; MaxIter = 6; Ubatch = $Ubatch; NPredict = 8; Parallel = 1; SlotContext = 8192 } }
+
+Write-Host '[1] pure auto decision'
+$d = Get-CieAutoDecision @{ budget = 10000; margin = 800; peak = 6000; cache_req = 1000; ceiling = 9000; min_grow = 128; k = 1.0; gain = 0.9 }
+Assert-Eq $d.action 'grow' 'headroom 3200 -> grow'
+Assert-Eq $d.target 3880 'grow by 0.9 * 3200 = 2880'
+$d = Get-CieAutoDecision @{ budget = 10000; margin = 800; peak = 6000; cache_req = 1000; ceiling = 9000; min_grow = 128; k = 1.5; gain = 0.9 }
+Assert-Eq $d.target 2920 'k = 1.5 divides the growth'
+$d = Get-CieAutoDecision @{ budget = 10000; margin = 800; peak = 9500; cache_req = 3000; ceiling = 9000; min_grow = 128; k = 1.0; gain = 0.9 }
+Assert-Eq $d.action 'shrink' 'over budget -> shrink'
+Assert-That ($d.target -le 3000 - 300) 'shrinks by at least the overshoot (300)'
+$d = Get-CieAutoDecision @{ budget = 10000; margin = 800; peak = 9500; cache_req = 100; ceiling = 9000; min_grow = 128; k = 1.0; gain = 0.9 }
+Assert-Eq $d.target 0 'shrink never goes below 0'
+$d = Get-CieAutoDecision @{ budget = 10000; margin = 800; peak = 9500; cache_req = 0; ceiling = 9000; min_grow = 128; k = 1.0; gain = 0.9 }
+Assert-Eq $d.action 'infeasible' 'over budget with the cache at 0 -> infeasible'
+$d = Get-CieAutoDecision @{ budget = 10000; margin = 800; peak = 9100; cache_req = 500; ceiling = 9000; min_grow = 128; k = 1.0; gain = 0.9 }
+Assert-Eq $d.action 'done' 'headroom 100 < min grow -> done'
+$d = Get-CieAutoDecision @{ budget = 20000; margin = 800; peak = 6000; cache_req = 4000; ceiling = 4000; min_grow = 128; k = 1.0; gain = 0.9 }
+Assert-Eq $d.action 'done' 'at the ceiling -> done'
+
+Write-Host '[2] auto growth to the budget (fixed 5000, transient 500, budget 10240)'
+$rig = New-TestRig @{ FixedMib = 5000; TransientMib = 500; CeilingMib = 9472; InitialMib = 1024 }
+try {
+  $cfg = New-AutoCfg 10240
+  $r = Invoke-CieAutoSize $rig.Ctx $cfg
+  Assert-That $r.ok 'auto-size ok'
+  Assert-That ($r.cache_mib -gt 1024) ('cache grew from 1024 to ' + $r.cache_mib)
+  Assert-That (($r.peak_mib + 768) -le 10240) ('final sampled peak ' + $r.peak_mib + ' + margin is within the budget')
+  Assert-That (($r.peak_mib + 768) -ge 10240 - 400) 'final peak is within ~400 MiB of the target (does not under-fill)'
+  $posts = @($rig.S.log | Where-Object { $_.method -eq 'POST' -and $_.path -eq '/moe-cache' })
+  Assert-That ($posts.Count -ge 1) ('resize POSTs sent: ' + $posts.Count)
+  Assert-That (-not ($posts | Where-Object { $_.token -ne 'tok' })) 'every POST carried the token'
+  $comps = @($rig.S.log | Where-Object { $_.path -eq '/completion' })
+  Assert-That (-not ($comps | Where-Object { $_.body -notmatch '"cache_prompt":false' })) 'every warm-up sent cache_prompt:false'
+  Assert-That ($rig.Ctx.Luid -eq 'l1') 'primary adapter kept'
+  Assert-That ($rig.Stops.Count -eq 0) 'the helper did not stop the server on success'
+} finally { Remove-TestRig $rig }
+
+Write-Host '[3] start over budget -> shrink'
+$rig = New-TestRig @{ FixedMib = 8500; TransientMib = 400; CeilingMib = 9472; InitialMib = 1024 }
+try {
+  $r = Invoke-CieAutoSize $rig.Ctx (New-AutoCfg 10240)
+  Assert-That $r.ok 'auto-size ok'
+  Assert-That (($r.peak_mib + 768) -le 10240) ('final sampled peak ' + $r.peak_mib + ' + margin is within the budget')
+  Assert-That ($r.cache_mib -lt 1024) ('cache shrank below the start: ' + $r.cache_mib)
+  Assert-That (@($r.iterations | Where-Object { $_.decision -eq 'shrink' }).Count -ge 1) 'a shrink was decided'
+} finally { Remove-TestRig $rig }
+
+Write-Host '[4] cache costs 1.3 MiB of VRAM per MiB: the first growth overshoots and the loop corrects it'
+$rig = New-TestRig @{ FixedMib = 5000; TransientMib = 500; CeilingMib = 9472; InitialMib = 1024; Factor = 1.3 }
+try {
+  $r = Invoke-CieAutoSize $rig.Ctx (New-AutoCfg 10240)
+  Assert-That $r.ok 'auto-size ok'
+  Assert-That (($r.peak_mib + 768) -le 10240) ('final sampled peak ' + $r.peak_mib + ' + margin is within the budget')
+  Assert-That ($r.iterations.Count -ge 2) ('needed more than one iteration: ' + $r.iterations.Count)
+} finally { Remove-TestRig $rig }
+
+Write-Host '[5] infeasible budget stops the server and reports it'
+$rig = New-TestRig @{ FixedMib = 9800; TransientMib = 300; CeilingMib = 9472; InitialMib = 1024 }
+try {
+  $cfg = @{ Auto = $true; Elastic = $false; Detach = $false; OnExit = 'leave'; AutoCfg = (New-AutoCfg 10240); ElasticCfg = @{ StopFile = $null; MaxRun = 0 } }
+  $code = Invoke-CieSession $rig.Ctx $cfg
+  Assert-Eq $code 2 'session exit code 2'
+  Assert-Eq $rig.Stops.Count 1 'the server it started was stopped exactly once (even with -OnExit leave)'
+  Assert-That ((@($rig.Said) -join "`n") -match 'INFEASIBLE') 'message says INFEASIBLE'
+  $last = @($rig.S.log | Where-Object { $_.method -eq 'POST' -and $_.path -eq '/moe-cache' }) | Select-Object -Last 1
+  Assert-That ($last.body -match '"mib":0') 'the cache was resized to 0 and measured before giving up'
+} finally { Remove-TestRig $rig }
+
+Write-Host '[6] endpoint refusals and failure reporting'
+$rig = New-TestRig @{ CeilingMib = 2000; InitialMib = 1024 }
+try {
+  $r = Set-CieCache $rig.Ctx 3000
+  Assert-That ((-not $r.ok) -and $r.http -eq 403) 'above the ceiling -> 403, not ok'
+  $r = Set-CieCache $rig.Ctx 1500
+  Assert-That ($r.ok -and $r.status -eq 1) 'within the ceiling -> status 1'
+  $r = Set-CieCache $rig.Ctx 1500
+  Assert-That ($r.ok -and $r.status -eq 0) 'same size -> status 0'
+  $rig.S.fail_next_resize = $true
+  $r = Set-CieCache $rig.Ctx 1200
+  Assert-That ((-not $r.ok) -and $r.http -eq 500 -and $null -ne $r.after) 'engine failure -> 500 and the state is read back'
+  $bad = $rig.Ctx.Clone(); $bad.Token = 'nope'
+  $r = Set-CieCache $bad 1000
+  Assert-That ((-not $r.ok) -and $r.http -eq 403) 'wrong token -> 403'
+} finally { Remove-TestRig $rig }
+
+Write-Host '[7] primary adapter is chosen by the largest sampled usage'
+$rig = New-TestRig @{ FixedMib = 5000; TransientMib = 500; CeilingMib = 9472 } ''
+try {
+  $r = Invoke-CieAutoSize $rig.Ctx (New-AutoCfg 10240)
+  Assert-That ($rig.Ctx.Luid -eq 'l1') 'chose l1 (the 150 MiB on l0 is ignored for the budget)'
+  Assert-That (($r.peak_mib) -gt 5000) 'peak is the l1 figure'
+} finally { Remove-TestRig $rig }
+
+Write-Host '[8] elastic decision table'
+$c = @{ low = 1000; high = 3000; dwell = 60; min_interval = 30; shrink_interval = 5; max_step = 2000; shrink_pad = 250; min_grow = 256; ceiling = 8000; budget = 0; margin = 0 }
+function Step { param($o) $s = @{ now = 100.0; free_mib = 2000.0; own_mib = 6000.0; cache_req = 4000; last_resize_at = $null; above_since = $null }; foreach ($k in $o.Keys) { $s[$k] = $o[$k] }; return Get-CieElasticDecision $c $s }
+$d = Step @{ free_mib = 500.0 }
+Assert-Eq $d.action 'shrink' 'free below low-water -> shrink'
+Assert-Eq $d.target 3250 'shrink by deficit 500 + pad 250 = 750'
+$d = Step @{ free_mib = -3000.0 }
+Assert-Eq $d.target 2000 'shrink is capped by the max step'
+$d = Step @{ free_mib = 500.0; cache_req = 0 }
+Assert-Eq $d.action 'none' 'cache already 0 -> nothing to release'
+$d = Step @{ free_mib = 500.0; last_resize_at = 97.0 }
+Assert-Eq $d.action 'none' 'shrink rate-limited inside the shrink interval'
+$d = Step @{ free_mib = 2000.0; above_since = 50.0 }
+Assert-Eq $d.action 'none' 'inside the band: no action'
+Assert-That ($null -eq $d.above_since) 'inside the band the dwell timer resets'
+$d = Step @{ free_mib = 5000.0 }
+Assert-That ($d.action -eq 'none' -and $d.above_since -eq 100.0) 'above high-water starts the dwell timer, no action'
+$d = Step @{ free_mib = 5000.0; above_since = 30.0 }
+Assert-Eq $d.action 'grow' 'dwell elapsed -> grow'
+Assert-Eq $d.target 6000 'grow by room = free 5000 - high 3000 = 2000 (the max step)'
+$d = Step @{ free_mib = 3600.0; above_since = 30.0 }
+Assert-Eq $d.action 'grow' 'small room still grows'
+Assert-Eq $d.target 4600 'grow leaves free at the high-water mark (room 600)'
+$d = Step @{ free_mib = 3100.0; above_since = 30.0 }
+Assert-Eq $d.action 'none' 'room 100 < min grow 256 -> none'
+$d = Step @{ free_mib = 5000.0; above_since = 30.0; last_resize_at = 85.0 }
+Assert-Eq $d.action 'none' 'grow rate-limited inside the min interval'
+$d = Step @{ free_mib = 9000.0; above_since = 30.0; cache_req = 7500 }
+Assert-Eq $d.target 8000 'grow never exceeds the ceiling'
+$d = Step @{ free_mib = 9000.0; above_since = 30.0; cache_req = 8000 }
+Assert-Eq $d.action 'none' 'at the ceiling -> none'
+$c.budget = 10000; $c.margin = 700
+$d = Step @{ free_mib = 9000.0; above_since = 30.0; own_mib = 8900.0; cache_req = 3000 }
+Assert-Eq $d.target 3400 'grow is capped by the budget headroom (10000 - 700 - 8900 = 400)'
+$c.budget = 0; $c.margin = 0
+
+Write-Host '[9] elastic loop with a second workload (fake clock, mock server)'
+$rig = New-TestRig @{ FixedMib = 5000; TransientMib = 0; CeilingMib = 6000; InitialMib = 4000; TotalMib = 16000 }
+try {
+  $logf = Join-Path ([IO.Path]::GetTempPath()) ('cie-test-' + [guid]::NewGuid().ToString('N') + '.jsonl')
+  $rig.Ctx.JsonLog = $logf
+  $S = $rig.S
+  # t=40 another process takes 6000 MiB (free 16000-9000-6000 = 1000 -> not below 1000 yet, so 7000), t=400 it leaves
+  $rig.Clock.hook = { param($t) if ($t -ge 40 -and $t -lt 400) { $S.other_mib = 7000.0 } elseif ($t -ge 400) { $S.other_mib = 0.0 } }.GetNewClosure()
+  $ecfg = @{ Low = 1000; High = 3000; Dwell = 60; MinInterval = 30; ShrinkInterval = 5; MaxStep = 2000; ShrinkPad = 250; MinGrow = 256; Ceiling = 6000; Budget = 0; Margin = 0; Poll = 2; StopFile = $null; MaxRun = 900 }
+  $r = Invoke-CieElastic $rig.Ctx $ecfg
+  $lines = @(Get-Content -LiteralPath $logf | ForEach-Object { $_ | ConvertFrom-Json })
+  $rs = @($lines | Where-Object { $_.event -eq 'resize' })
+  Assert-That ($rs.Count -ge 2) ('at least one shrink and one grow: ' + $rs.Count + ' resizes')
+  Assert-That ($rs[0].action -eq 'shrink') 'the first resize is a shrink'
+  Assert-That (-not ($rs | Where-Object { -not $_.ok })) 'every resize succeeded'
+  $times = @(); $t = 0
+  $mx = ($rs | ForEach-Object { $_.target_mib } | Measure-Object -Maximum).Maximum
+  Assert-That ($mx -le 6000) ('never above the ceiling (max target ' + $mx + ')')
+  Assert-That ($rs.Count -le 8) 'no oscillation (few resizes)'
+  Assert-That ($S.cache_req_mib -gt 4000 -or $S.cache_req_mib -eq 6000 -or $S.cache_req_mib -ge 3000) 'cache ended in range'
+  $afterShrinkMin = ($rs | ForEach-Object { $_.cache_requested_mib } | Measure-Object -Minimum).Minimum
+  Assert-That ($S.cache_req_mib -gt $afterShrinkMin) ('grew back after the other workload left (final ' + $S.cache_req_mib + ')')
+  Assert-That (@($lines | Where-Object { $_.event -eq 'poll' -and $_.action -eq 'none' }).Count -gt 5) 'quiet polls are logged too'
+  Remove-Item -LiteralPath $logf -ErrorAction SilentlyContinue
+} finally { Remove-TestRig $rig }
+
+Write-Host '[10] elastic: stop file and dead server end the loop; the server is left alone'
+$rig = New-TestRig @{ FixedMib = 5000; TransientMib = 0; CeilingMib = 6000; InitialMib = 4000 }
+try {
+  $sf = Join-Path ([IO.Path]::GetTempPath()) ('cie-stop-' + [guid]::NewGuid().ToString('N'))
+  $S = $rig.S
+  $rig.Clock.hook = { param($t) if ($t -ge 20) { Set-Content -LiteralPath $sf -Value 'x' } }.GetNewClosure()
+  $ecfg = @{ Low = 1000; High = 3000; Dwell = 60; MinInterval = 30; ShrinkInterval = 5; MaxStep = 2000; ShrinkPad = 250; MinGrow = 256; Ceiling = 6000; Budget = 0; Margin = 0; Poll = 2; StopFile = $sf; MaxRun = 0 }
+  $r = Invoke-CieElastic $rig.Ctx $ecfg
+  Assert-That ($r.polls -le 15) ('stopped after the stop file appeared (' + $r.polls + ' polls)')
+  Assert-Eq $rig.Stops.Count 0 'elastic itself never stops the server'
+  Remove-Item -LiteralPath $sf -ErrorAction SilentlyContinue
+} finally { Remove-TestRig $rig }
+
+Write-Host '[11] helpers and CLI'
+Assert-Eq (ConvertTo-CieArgString @('-m', 'D:\a b\m.gguf', '--x', '')) '-m "D:\a b\m.gguf" --x ""' 'argument quoting'
+Assert-Eq ((Split-CieArgString '-c 4096 --name "a b"') -join '|') '-c|4096|--name|a b' 'ServerArgs splitting'
+$imp = Get-CiePeImports (Join-Path $env:SystemRoot 'System32\kernel32.dll')
+Assert-That ($imp.Count -gt 0) ('PE import parser reads kernel32.dll (' + $imp.Count + ' imports)')
+$ps = (Get-Command powershell.exe).Source
+$out = & $ps -NoProfile -ExecutionPolicy Bypass -File $cie run -Model 'C:\m x.gguf' -VramBudgetMiB 12288 -Auto -Elastic -DryRun -Device ROCm1 -UBatch 2048 -Mtp -ServerArgs '-c 4096' | Out-String
+Assert-That ($LASTEXITCODE -eq 0) 'DryRun exits 0'
+Assert-That ($out -match '--cpu-moe' -and $out -match '--moe-cache-max-mib 11520' -and $out -match '--endpoint-moe-cache' -and $out -match '--moe-cache-mib 1024') 'DryRun prints the cache flags and the ceiling'
+Assert-That ($out -match '--spec-type draft-mtp' -and $out -match '-dev ROCm1' -and $out -match '-ub 2048' -and $out -match '-c 4096') 'DryRun prints MTP, device, ubatch and the context from -ServerArgs'
+Assert-That ($out -notmatch '-c 8192') 'a context in -ServerArgs replaces the default'
+$out = & $ps -NoProfile -ExecutionPolicy Bypass -File $cie run -Model x -VramBudgetMiB 8192 -Auto -DryRun -ServerArgs '--port 9' | Out-String
+Assert-That ($LASTEXITCODE -ne 0 -and $out -match 'do not pass --port') 'a conflicting -ServerArgs flag is refused'
+$out = & $ps -NoProfile -ExecutionPolicy Bypass -File $cie run -Model x -Auto -DryRun | Out-String
+Assert-That ($LASTEXITCODE -ne 0 -and $out -match 'VramBudgetMiB is required') 'missing budget is refused'
+
+Write-Host ''
+Write-Host ('{0} passed, {1} failed' -f $script:pass, $script:fail)
+exit $(if ($script:fail -gt 0) { 1 } else { 0 })

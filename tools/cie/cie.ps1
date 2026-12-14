@@ -224,7 +224,7 @@ function New-CieHttpClient {
 }
 
 function Send-CieHttp {
-  param($Client, [string]$Method, [string]$Url, [string]$Body = $null, [hashtable]$Headers = @{})
+  param($Client, [string]$Method, [string]$Url, $Body = $null, [hashtable]$Headers = @{})
   $req = New-Object System.Net.Http.HttpRequestMessage((New-Object System.Net.Http.HttpMethod($Method)), $Url)
   foreach ($k in $Headers.Keys) { [void]$req.Headers.TryAddWithoutValidation($k, [string]$Headers[$k]) }
   if ($null -ne $Body) { $req.Content = New-Object System.Net.Http.StringContent($Body, [Text.Encoding]::UTF8, 'application/json') }
@@ -248,7 +248,7 @@ function Receive-CieHttp {
 }
 
 function Invoke-CieHttp {
-  param($Ctx, [string]$Method, [string]$Path, [string]$Body = $null, [hashtable]$Headers = @{})
+  param($Ctx, [string]$Method, [string]$Path, $Body = $null, [hashtable]$Headers = @{})
   return Receive-CieHttp (Send-CieHttp $Ctx.Http $Method ($Ctx.Url + $Path) $Body $Headers)
 }
 
