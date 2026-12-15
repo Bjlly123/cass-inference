@@ -455,8 +455,17 @@ try { $okTree4 = Stop-CieProbeTree $sl4 } finally { Stop-Process -Id $sl4id -For
 Assert-That (-not $okTree4) 'Stop-CieProbeTree: a root whose wait throws is not verified'
 
 Write-Host '[12] cie.ps1 run end to end against a stand-alone mock started through a .cmd stub'
+function New-CieOwnDir([string]$Path) {
+  # a folder only this user, SYSTEM and Administrators can change (TEMP on a shared PC can grant other accounts Modify, and cie.ps1
+  # refuses a server folder that another account can change)
+  $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+  $acl = New-Object System.Security.AccessControl.DirectorySecurity; $acl.SetAccessRuleProtection($true, $false)
+  $inh = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
+  foreach ($sid in $me, (New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18')), (New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544'))) { $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sid, 'FullControl', $inh, 'None', 'Allow'))) }
+  $acl.SetOwner($me); $null = [System.IO.Directory]::CreateDirectory($Path, $acl)
+}
 $work = Join-Path ([IO.Path]::GetTempPath()) ('cie-e2e-' + [guid]::NewGuid().ToString('N'))
-New-Item -ItemType Directory -Force -Path $work | Out-Null
+New-CieOwnDir $work
 $mockMain = Join-Path $here 'mock-server-main.ps1'
 Set-Content -LiteralPath (Join-Path $work 'stub.cmd') -Encoding ASCII -Value ('@echo off' + "`r`n" + 'powershell -NoProfile -ExecutionPolicy Bypass -File "' + $mockMain + '" %*')
 Set-Content -LiteralPath (Join-Path $work 'exit7.cmd') -Encoding ASCII -Value ('@exit /b 7')
@@ -568,9 +577,15 @@ try {
       $savedHip = $env:HIP_PATH; $savedPath = $env:PATH
       try {
         $env:HIP_PATH = $env:TEMP; $env:PATH = (Join-Path $env:TEMP 'cie-nonexistent-dir') + ';' + $env:PATH
-        $cp = Get-CieChildPath 'C:\x\bin\llama-server.exe'
-        Assert-That ($cp -notmatch [regex]::Escape($env:TEMP) -and (Test-CieAdminOnlyWritable $env:TEMP) -eq $false) 'child PATH: no inherited PATH entry and no HIP_PATH folder that other accounts can write to (TEMP is refused)'
-        Assert-That (($cp -split ';')[0] -eq 'C:\x\bin' -and $cp -match [regex]::Escape([Environment]::SystemDirectory)) 'child PATH starts with the server folder and has the system folder'
+        $cp = Get-CieChildPath (Join-Path $work 'llama-server.exe')
+        Assert-That ($cp -notmatch 'cie-nonexistent-dir' -and @($cp -split ';') -notcontains (Join-Path $env:TEMP 'bin') -and (Test-CieAdminOnlyWritable $env:TEMP) -eq $false) 'child PATH: no inherited PATH entry and no HIP_PATH folder that other accounts can write to (TEMP is refused)'
+        Assert-That (($cp -split ';')[0] -eq $work -and $cp -match [regex]::Escape([Environment]::SystemDirectory)) 'child PATH starts with the server folder and has the system folder'
+        $shared = Join-Path $env:TEMP ('cie-shared-' + [guid]::NewGuid().ToString('N')); New-Item -ItemType Directory $shared | Out-Null
+        try {
+          $sharedOk = Test-CieAdminOnlyWritable $shared -AllowCurrentUser
+          $threw = $false; try { $null = Get-CieChildPath (Join-Path $shared 'llama-server.exe') } catch { $threw = $_.Exception.Message -match 'can be changed by another account' }
+          Assert-That ($sharedOk -or $threw) ('a server folder that another account can change is refused (TEMP here: other accounts can write = ' + (-not $sharedOk) + ')')
+        } finally { [System.IO.Directory]::Delete($shared, $true) }
       } finally { $env:HIP_PATH = $savedHip; $env:PATH = $savedPath }
       $env:GGML_BACKEND_PATH = 'C:\nonexistent\backend.dll'
       try { $g = Get-GateText @{ Device = 'ROCm1' }; Assert-That ($null -ne $g.text -and $g.code -eq 2 -and $g.text -match 'GGML_BACKEND_PATH') 'GGML_BACKEND_PATH set: refused (exit 2) with one isolated GPU' } finally { Remove-Item Env:\GGML_BACKEND_PATH -ErrorAction SilentlyContinue }

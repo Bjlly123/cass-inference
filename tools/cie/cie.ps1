@@ -720,11 +720,13 @@ function Test-CieAdminOnlyWritable {
   # $true when only SYSTEM, Administrators and TrustedInstaller own, or may write, delete or re-permission, the folder, every DLL in it
   # (hidden ones included) and every folder above it up to and including $StopAt; no item on the way may be a reparse point (junction,
   # symbolic link). An unreadable access list counts as writable.
-  param([string]$Dir, [string]$StopAt = '')
+  param([string]$Dir, [string]$StopAt = '', [switch]$AllowCurrentUser)
   $trusted = @('S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
+  if ($AllowCurrentUser) { $trusted += [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value }
   $w = [System.Security.AccessControl.FileSystemRights]'WriteData, AppendData, WriteExtendedAttributes, WriteAttributes, Delete, DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership'
   try {
-    $items = @((Get-Item -LiteralPath $Dir -Force -ErrorAction Stop)) + @(Get-ChildItem -LiteralPath $Dir -Filter '*.dll' -File -Force -ErrorAction Stop)
+    # DLLs and programs (the server can start helpers such as ffmpeg/ffprobe found on its PATH)
+    $items = @((Get-Item -LiteralPath $Dir -Force -ErrorAction Stop)) + @(Get-ChildItem -LiteralPath $Dir -File -Force -ErrorAction Stop | Where-Object { $_.Extension -in '.dll', '.exe' })
     if ($StopAt) {
       $cur = Split-Path -Parent $Dir
       while ($cur -and ($cur.TrimEnd('\') + '\').StartsWith($StopAt.TrimEnd('\') + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
@@ -765,12 +767,15 @@ function Get-CieTrustedHipBin {
 }
 
 function Get-CieChildPath {
+  # The server's own folder is first on PATH and is where Windows looks for its DLLs first: it may be the user's own folder (same-user
+  # code is out of scope) but no other account may be able to change it, its DLLs or its programs.
   # PATH for the probe and the server: the server's folder, the checked HIP SDK bin folder and the Windows system folders, nothing
   # inherited (a folder on the caller's PATH could hold a DLL that the server would load before any of its checks run)
   param([string]$Exe)
   $sys = [Environment]::SystemDirectory; $win = Split-Path -Parent $sys
   $parts = @((Split-Path -Parent $Exe))
   if ($parts[0].Contains(';')) { throw ('the server folder contains a ";", which would split the PATH: {0}' -f $parts[0]) }
+  if (-not (Test-CieAdminOnlyWritable $parts[0] -AllowCurrentUser)) { throw ('the server folder {0} (or a DLL or program in it) can be changed by another account, or is a link; copy the package to a folder of your own' -f $parts[0]) }
   $hip = Get-CieTrustedHipBin; if ($hip) { $parts += $hip }
   $parts += @($sys, $win, (Join-Path $sys 'Wbem'), (Join-Path $sys 'WindowsPowerShell\v1.0'))
   return ($parts -join ';')
