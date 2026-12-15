@@ -3487,6 +3487,9 @@ ggml_status llama_context::graph_compute(
     }
 
     copy_experts.reset();
+    if (moe_cache) {
+        moe_cache->begin_graph();
+    }
 
     // LLAMA_MOE_PREFILL_PROFILE: the host expert copies of a large ubatch are counted by sched_copy_experts and the MoE cache
     llama_moe_prefill_profile * moe_prof = moe_cache ? moe_cache->prefill_profile() : nullptr;
@@ -3675,6 +3678,9 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     const int64_t t_flush = prof ? ggml_time_us() : 0;
     if (lctx->moe_cache) {
         lctx->moe_cache->flush_uploads(backend);
+
+        // the experts of the batch are in dst, after the uploads on the stream of the device
+        lctx->moe_cache->prefill_fill(backend, src, dst, st.ids_data.data(), ids->ne[0], ids->ne[1], ids->nb[0]/sizeof(int32_t), ids->nb[1]/sizeof(int32_t));
     }
     if (prof) {
         prof->us_copy  += t_flush - t_copy;

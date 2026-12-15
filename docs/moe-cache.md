@@ -39,6 +39,14 @@ A large batch (prompt processing) copies the experts of each expert tensor after
 - `LLAMA_MOE_PREFILL_READAHEAD_MIB=N` is the pinned memory of the read-ahead (default 1024, 4 buffers of one expert tensor at most, at least 2 needed).
 - `LLAMA_MOE_PREFILL_READAHEAD_VERIFY=1` compares every staged upload with the mapping before it is issued (for tests: it reads the whole mapping).
 
+## Filling the cache after a long prompt
+
+A batch of more than 32 tokens (prompt processing) uploads the experts it uses and reads the cache, but never puts them in it, so that the experts used in generation stay. After a long prompt the cache holds only what the last few tokens of the prompt looked up, and the first tokens of the generation miss often.
+
+`LLAMA_MOE_CACHE_PREFILL_FILL=1` (default: off; any other value is off) puts the most used experts of each layer of a large batch into the empty slots of the cache, by copying them on the device from the copy the batch already has, so the generation starts with a warm cache. The experts of the last `LLAMA_MOE_CACHE_PREFILL_LAST` tokens of the batch (default 128) rank first, then the uses in the batch. A layer fills up to its share of the slots (the slots of its group divided by the layers of the group, `LLAMA_MOE_CACHE_PREFILL_SHARE` sets the percentage, default 100), and never evicts a slot that holds an expert. With a prompt of several large batches, the first batch fills the share, so the cache is warmed from the first batch. The fill is off with `--moe-cache-cpu-share` and for batches of up to 32 tokens.
+
+`LLAMA_MOE_CACHE_PREFILL_FILL_VERIFY=1` compares the bytes of every filled slot on the device with the host experts before the next graph (and at exit for the last one), and logs the number of mismatches and of slots written and checked. The fill is a copy of the bytes: the output does not change.
+
 ## Picking the arguments
 
 Put the script in front of your server command:

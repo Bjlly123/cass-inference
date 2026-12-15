@@ -159,6 +159,14 @@ public:
     // after the graph is issued: releases the read-ahead jobs that are left (waits for the uploads from them), for the profile
     void readahead_finish();
 
+    // for large batches, with LLAMA_MOE_CACHE_PREFILL_FILL: after the experts that the batch uses in w are in the copy dst of w and their uploads are issued,
+    // copy the most used of them into empty slots of the cache (ids: the selected experts, [n_used, n_tokens] with these strides in elements), so that the next small ubatches hit
+    // the cache state changes when all the tensors of the layer of w are done; does nothing if the variable is not set
+    void prefill_fill(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, const int32_t * ids, int64_t n_used, int64_t n_tokens, size_t stride_used, size_t stride_token);
+
+    // before each graph is computed: reports (and with LLAMA_MOE_CACHE_PREFILL_FILL_VERIFY checks) the fills of the previous graph
+    void begin_graph();
+
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
     // resize support: call snapshot() on the old cache between decodes (it brings the state of the device to the host), then seed() the new cache, before its first decode

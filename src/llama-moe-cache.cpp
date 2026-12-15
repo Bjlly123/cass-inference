@@ -1485,6 +1485,36 @@ struct llama_moe_cache::impl {
     stats stats_large;
     stats stats_copy;  // experts copied from the cache for large batches
 
+    // LLAMA_MOE_CACHE_PREFILL_FILL=1: a large batch puts the experts that it used the most into empty slots of the cache, see prefill_fill
+    bool    prefill_mode   = false;
+    bool    prefill_verify = false; // LLAMA_MOE_CACHE_PREFILL_FILL_VERIFY: compare the bytes of the filled slots with the host experts before the next graph
+    int32_t prefill_share  = 100; // LLAMA_MOE_CACHE_PREFILL_SHARE: percent of its share of the slots (slots of the group / layers of the group) that a layer may hold after a fill
+    int32_t prefill_last   = 128; // LLAMA_MOE_CACHE_PREFILL_LAST: the experts of this many tokens at the end of a batch rank first
+
+    struct prefill_plan {
+        bool valid = false;                     // a plan for layer il exists (or, with dead, the layer is given up for this graph)
+        bool dead  = false;                     // the layer is given up: its callbacks copy nothing
+        int32_t il = -1;
+        uint32_t done = 0;                      // bit ip: tensor ip of the layer is copied to its slots
+        std::vector<int32_t> ids;               // the selected experts the plan was made from, token by token, and their shape
+        int64_t ids_n_used   = 0;
+        int64_t ids_n_tokens = 0;
+        std::vector<moe_cache_lru::fill> fills; // by expert, all in empty slots
+    } pf_plan;
+
+    struct prefill_stats {
+        size_t  layers   = 0; // layers filled
+        size_t  experts  = 0; // experts put in a slot, visible in the lookup state
+        size_t  dropped  = 0; // plans that were given up, nothing of them is visible
+        size_t  unpublished = 0; // slots that the copies of a given up plan wrote, empty slots that no lookup refers to
+        size_t  bytes    = 0; // copied on the device
+        int64_t us       = 0; // time to issue the copies
+    } pf_graph, pf_total;
+    std::vector<std::pair<int32_t, int32_t>> pf_touched; // (group, slot) of the fills of this graph that are not checked yet
+    size_t pf_written  = 0; // slots made visible
+    size_t pf_checked  = 0; // slots whose bytes were compared (LLAMA_MOE_CACHE_PREFILL_FILL_VERIFY)
+    size_t pf_mismatch = 0;
+
     std::vector<device> devices;
     std::vector<group> groups;
     std::vector<layer> layers;
@@ -1668,6 +1698,32 @@ struct llama_moe_cache::impl {
             }
             write_trace_header(split_sum);
         }
+        if (const char * v = getenv("LLAMA_MOE_CACHE_PREFILL_FILL"); v != nullptr && *v != '\0') {
+            prefill_mode = atoi(v) == 1; // only 1 is on
+        }
+        if (const char * v = getenv("LLAMA_MOE_CACHE_PREFILL_FILL_VERIFY"); v != nullptr && *v != '\0') {
+            prefill_verify = atoi(v) != 0;
+        }
+        if (const char * v = getenv("LLAMA_MOE_CACHE_PREFILL_SHARE"); v != nullptr && *v != '\0') {
+            prefill_share = std::clamp(atoi(v), 0, 100);
+        }
+        if (const char * v = getenv("LLAMA_MOE_CACHE_PREFILL_LAST"); v != nullptr && *v != '\0') {
+            prefill_last = std::max(1, atoi(v));
+        }
+        if (prefill_mode && trace != nullptr) {
+            prefill_mode = false; // the trace is for a simulator of the cache, which does not fill it from a large batch
+            LLAMA_LOG_WARN("%s: LLAMA_MOE_CACHE_PREFILL_FILL is off with LLAMA_MOE_CACHE_TRACE\n", __func__);
+        }
+        if (prefill_mode && n_zero > 0) {
+            // with a CPU share, which expert is a miss, and so where it is computed, depends on how full the cache is
+            prefill_mode = false;
+            LLAMA_LOG_WARN("%s: LLAMA_MOE_CACHE_PREFILL_FILL is off with a CPU share\n", __func__);
+        }
+        if (prefill_mode) {
+            LLAMA_LOG_INFO("%s: large batches fill empty slots (LLAMA_MOE_CACHE_PREFILL_FILL=1), up to %d%% of the share of a layer, the last %d tokens rank first%s\n", __func__,
+                prefill_share, prefill_last, prefill_verify ? ", verified" : "");
+        }
+
         // small ubatches look up and fill the cache within the graph (see build_lookup), but not with a CPU share (the CPU needs the misses)
         // or Hadamard-folded experts, and the trace needs the selected experts on the host
         // LLAMA_MOE_CACHE_IN_GRAPH=0 keeps the lookup of the host for all ubatches
@@ -2022,6 +2078,14 @@ struct llama_moe_cache::impl {
     ~impl() {
         for (group & g : groups) {
             download(g);
+        }
+        if (prefill_verify && !pf_touched.empty()) {
+            // the fills of the last graph, no graph has run since
+            try {
+                prefill_check();
+            } catch (const std::exception & e) {
+                LLAMA_LOG_WARN("llama_moe_cache: prefill fill check failed: %s\n", e.what());
+            }
         }
         log_stats();
         if (trace != nullptr) {
@@ -2606,6 +2670,285 @@ struct llama_moe_cache::impl {
         ra_cur = -1;
     }
 
+    // post-prefill warm fill
+    // a large batch reads the cache but never fills it (see get_slot_map), so the experts of a long prompt leave the cache as it was, usually empty at the start of the generation
+    // with LLAMA_MOE_CACHE_PREFILL_FILL=1, after all the experts that a large batch uses in a layer are in the copy dst of the scheduler, the most used of them are copied
+    // on the device into empty slots of the cache, and the lookup state is changed as a fill of a small ubatch would: crf, last use, the lists, the slot map
+    // - only empty slots are written, never a slot that holds an expert, so the experts that the generation uses stay and a plan that is given up leaves nothing behind
+    // - the slots of a group are shared by its layers, so a layer fills up to the slots of the group divided by its layers (minus what it holds)
+    // - ranking: the experts of the last LLAMA_MOE_CACHE_PREFILL_LAST tokens of the batch first (the generation routes like the end of the prompt), then by the uses in the batch
+    // - one plan per layer, made at its first tensor from the selected experts of that tensor; each tensor copies its experts to the planned slots (the callbacks of a layer
+    //   come one after the other) and the lookup state changes only after the last tensor is copied, so no half-filled slot is visible
+    // - a tensor whose selected experts are not those of the plan (the experts uploaded to its dst are the ones it selects), a tensor seen twice, or a plan that
+    //   does not get all its tensors before the next layer or graph: the layer is given up, nothing is copied for it and nothing is published
+    // - the copies follow the uploads of the large batch on the stream of the device (call after flush_uploads), and the next graph follows the copies
+    void prefill_fill(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, const int32_t * ids, int64_t n_used, int64_t n_tokens, size_t stride_used, size_t stride_token) {
+        if (!prefill_mode) {
+            return;
+        }
+        const auto it = bindings.find(w);
+        if (it == bindings.end()) {
+            return;
+        }
+        const binding & b = it->second;
+        layer & l = layers[b.il];
+        group & g = groups[l.ig];
+        // the ubatches of up to max_batch tokens look up the cache (get_slot_map); a smaller one that gets here could not (the cache is too small for it) and does not fill
+        if (n_tokens <= max_batch || backend != devices[g.id].backend || g.dev.dev_newer || g.lru.slot_map[b.il] == nullptr || n_used <= 0 || b.ip >= 32) {
+            return; // the host does not know the cache if a graph looked it up on the device
+        }
+        const int64_t t0 = ggml_time_us();
+
+        if (!pf_plan.valid || pf_plan.il != b.il) {
+            // the first tensor of a layer; the plan before it, if it was not finished, is given up
+            prefill_give_up();
+            prefill_make_plan(g, b.il, ids, n_used, n_tokens, stride_used, stride_token);
+        } else if (!pf_plan.dead) {
+            // a later tensor of the layer: its dst has the experts that it selects, which must be exactly the ones that the plan was made from
+            bool same = !(pf_plan.done >> b.ip & 1) && pf_plan.ids_n_used == n_used && pf_plan.ids_n_tokens == n_tokens;
+            for (int64_t t = 0; same && t < n_tokens; ++t) {
+                for (int64_t k = 0; same && k < n_used; ++k) {
+                    same = pf_plan.ids[t*n_used + k] == ids[t*stride_token + k*stride_used];
+                }
+            }
+            if (!same) {
+                prefill_give_up();
+            }
+        }
+        if (pf_plan.dead) {
+            pf_graph.us += ggml_time_us() - t0;
+            return;
+        }
+
+        const std::vector<moe_cache_lru::fill> & fl = pf_plan.fills;
+        ggml_tensor * bank = g.banks[b.ip];
+        for (size_t i = 0; i < fl.size();) {
+            size_t n = 1;
+            while (i + n < fl.size() && fl[i + n].expert == fl[i].expert + (int32_t) n && fl[i + n].slot == fl[i].slot + (int32_t) n) {
+                n++;
+            }
+            ggml_reset(ctx_views.get());
+            ggml_tensor * src_view = ggml_view_3d(ctx_views.get(), dst,  dst->ne[0],  dst->ne[1],  n, dst->nb[1],  dst->nb[2],  fl[i].expert*dst->nb[2]);
+            ggml_tensor * dst_view = ggml_view_3d(ctx_views.get(), bank, bank->ne[0], bank->ne[1], n, bank->nb[1], bank->nb[2], fl[i].slot*bank->nb[2]);
+            ggml_backend_view_init(src_view);
+            ggml_backend_view_init(dst_view);
+            ggml_backend_tensor_copy_async(backend, backend, src_view, dst_view);
+            pf_graph.bytes += ggml_nbytes(dst_view);
+            for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
+                if (ggml_tensor * scale_bank = g.scale_banks[b.ip][k]) {
+                    const int64_t rows = g.scale_rows[b.ip][k];
+                    const size_t scale_size = rows*sizeof(float);
+                    ggml_backend_tensor_set_async(backend, scale_bank, l.scales[b.ip][k].data() + fl[i].expert*rows, fl[i].slot*scale_size, n*scale_size);
+                    pf_graph.bytes += n*scale_size;
+                }
+            }
+            i += n;
+        }
+        pf_plan.done |= 1u << b.ip;
+
+        if (pf_plan.done == (1u << l.experts.size()) - 1) {
+            prefill_commit(g, b.il);
+        }
+        pf_graph.us += ggml_time_us() - t0;
+    }
+
+    // which experts of layer il get which empty slots: reads the lookup state, changes nothing
+    void prefill_make_plan(const group & g, int32_t il, const int32_t * ids, int64_t n_used, int64_t n_tokens, size_t stride_used, size_t stride_token) {
+        const moe_cache_lru & lru = g.lru;
+        const int32_t n_expert = lru.n_expert;
+
+        pf_plan.valid = true;
+        pf_plan.dead  = false;
+        pf_plan.il    = il;
+        pf_plan.done  = 0;
+        pf_plan.fills.clear();
+
+        std::vector<int32_t> n_all(n_expert, 0);
+        std::vector<int32_t> n_last(n_expert, 0);
+        const int64_t first_last = std::max<int64_t>(0, n_tokens - prefill_last);
+        pf_plan.ids_n_used   = n_used;
+        pf_plan.ids_n_tokens = n_tokens;
+        pf_plan.ids.resize((size_t) (n_used*n_tokens));
+        for (int64_t t = 0; t < n_tokens; ++t) {
+            for (int64_t k = 0; k < n_used; ++k) {
+                const int32_t e = ids[t*stride_token + k*stride_used];
+                GGML_ASSERT(e >= 0 && e < n_expert);
+                pf_plan.ids[t*n_used + k] = e;
+                n_all[e]++;
+                n_last[e] += t >= first_last;
+            }
+        }
+        std::vector<int32_t> order;
+        for (int32_t e = 0; e < n_expert; ++e) {
+            if (n_all[e] > 0) {
+                order.push_back(e);
+            }
+        }
+        std::sort(order.begin(), order.end(), [&](int32_t a, int32_t c) {
+            if (n_last[a] != n_last[c]) {
+                return n_last[a] > n_last[c];
+            }
+            return n_all[a] != n_all[c] ? n_all[a] > n_all[c] : a < c;
+        });
+
+        const int32_t * slots = lru.slot_map[il];
+        const int32_t share = (int32_t) ((int64_t) g.n_slots*prefill_share/100/(int64_t) g.layers.size());
+        int32_t n_resident = 0;
+        for (int32_t e = 0; e < n_expert; ++e) {
+            n_resident += slots[e] < g.n_slots;
+        }
+
+        // the experts of the layer that this batch wants resident, the ones that are not are to be filled (only experts that the batch selects)
+        const size_t n_want = std::min<size_t>(order.size(), (size_t) share);
+        std::vector<int32_t> need;
+        for (size_t i = 0; i < n_want; ++i) {
+            if (slots[order[i]] >= g.n_slots) {
+                need.push_back(order[i]);
+            }
+        }
+
+        // empty slots are at the head of the first list: take them from there
+        const size_t n_budget = (size_t) std::max(0, share - n_resident);
+        std::vector<int32_t> empty_slots;
+        for (int32_t s = lru.head[0]; s >= 0 && empty_slots.size() < std::min(need.size(), n_budget) && lru.key_of[s] < 0; s = lru.next[s]) {
+            empty_slots.push_back(s);
+        }
+        need.resize(empty_slots.size());
+
+        // consecutive experts get consecutive slots where there are any, and are copied together
+        std::sort(empty_slots.begin(), empty_slots.end());
+        std::sort(need.begin(), need.end());
+        for (size_t i = 0; i < need.size(); ++i) {
+            pf_plan.fills.push_back({ need[i], empty_slots[i] });
+        }
+    }
+
+    // the plan is given up: what its copies wrote is in empty slots that no lookup refers to, and the layer copies nothing more in this graph
+    void prefill_give_up() {
+        if (pf_plan.valid && !pf_plan.dead && pf_plan.done != 0) {
+            pf_graph.dropped++;
+            pf_graph.unpublished += pf_plan.fills.size();
+        }
+        pf_plan.dead = true;
+    }
+
+    // all the tensors of the plan are copied: the experts are in their slots (the next graph follows the copies on the stream), make them visible
+    void prefill_commit(group & g, int32_t il) {
+        moe_cache_lru & lru = g.lru;
+        int32_t * slots = lru.slot_map[il];
+
+        // what the plan saw is still the state (nothing else changes the cache between the tensors of a layer): if not, publish nothing
+        for (const auto & f : pf_plan.fills) {
+            if (lru.key_of[f.slot] >= 0 || slots[f.expert] < g.n_slots) {
+                prefill_give_up();
+                return;
+            }
+        }
+        for (const auto & f : pf_plan.fills) {
+            const int32_t key = lru.make_key(il, f.expert);
+            lru.n_filled++;
+            lru.use(il, key); // as a fill of a ubatch: the CRF is at least 1
+            lru.key_of[f.slot] = key;
+            slots[f.expert]    = f.slot;
+            lru.move(f.slot, lru.class_of(key));
+            pf_touched.emplace_back((int32_t) (&g - groups.data()), f.slot);
+        }
+        if (!pf_plan.fills.empty()) {
+            g.dev.host_newer = true;
+            pf_graph.layers++;
+            pf_graph.experts += pf_plan.fills.size();
+            pf_written += pf_plan.fills.size();
+        }
+        pf_plan.valid = false;
+    }
+
+    // before a graph is computed: report and check the fills of the previous one, drop a plan that was not completed
+    void begin_graph() {
+        if (!prefill_mode) {
+            return;
+        }
+        prefill_give_up();
+        pf_plan.valid = false;
+        pf_plan.dead  = false;
+        if (pf_graph.experts == 0 && pf_graph.dropped == 0) {
+            return;
+        }
+        if (prefill_verify && !pf_touched.empty()) {
+            prefill_check();
+        }
+        LLAMA_LOG_INFO("llama_moe_cache: prefill fill: %zu experts in %zu layers (%zu plans dropped, %zu slots written but unpublished), %.2f MiB copied on the device, %.1f ms to issue\n",
+            pf_graph.experts, pf_graph.layers, pf_graph.dropped, pf_graph.unpublished, pf_graph.bytes/1024.0/1024.0, pf_graph.us/1000.0);
+        pf_total.layers  += pf_graph.layers;
+        pf_total.experts += pf_graph.experts;
+        pf_total.dropped += pf_graph.dropped;
+        pf_total.unpublished += pf_graph.unpublished;
+        pf_total.bytes   += pf_graph.bytes;
+        pf_total.us      += pf_graph.us;
+        pf_graph = {};
+        pf_touched.clear();
+    }
+
+    // the bytes of every slot that was filled and not checked yet, on the device, against the host experts; and that the lookup state agrees with the slots
+    // the lookup state is the state at the fill: no graph has run since (see begin_graph, and the destructor)
+    void prefill_check() {
+        std::sort(pf_touched.begin(), pf_touched.end());
+        pf_touched.erase(std::unique(pf_touched.begin(), pf_touched.end()), pf_touched.end());
+        for (const auto & d : devices) {
+            ggml_backend_synchronize(d.backend);
+        }
+        size_t checked = 0;
+        size_t mismatch = 0;
+        size_t state = 0;
+        std::vector<uint8_t> buf;
+        for (const auto & [ig, s] : pf_touched) {
+            const group & g = groups[ig];
+            const int32_t key = g.lru.key_of[s];
+            if (key < 0) {
+                mismatch++; // a filled slot that is empty
+                continue;
+            }
+            const int32_t il = g.lru.key_layer(key);
+            const int32_t e  = g.lru.key_expert(key);
+            const layer & l  = layers[il];
+            state += g.lru.slot_map[il][e] != s;
+            for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                const size_t size = l.experts[ip]->nb[2];
+                buf.resize(size);
+                ggml_backend_tensor_get(g.banks[ip], buf.data(), (size_t) s*size, size);
+                bool same = memcmp(buf.data(), (const uint8_t *) l.experts[ip]->data + (size_t) e*size, size) == 0;
+                for (int c = 0; c < LLAMA_MOE_CACHE_SCALE_COUNT; ++c) {
+                    if (ggml_tensor * scale_bank = g.scale_banks[ip][c]) {
+                        const int64_t rows = g.scale_rows[ip][c];
+                        std::vector<float> sc(rows);
+                        ggml_backend_tensor_get(scale_bank, sc.data(), (size_t) s*rows*sizeof(float), rows*sizeof(float));
+                        same = same && memcmp(sc.data(), l.scales[ip][c].data() + (size_t) e*rows, rows*sizeof(float)) == 0;
+                    }
+                }
+                checked++;
+                mismatch += !same;
+            }
+        }
+        // every resident expert of every group is in the slot that the slot map says, and the count of filled slots is right
+        for (const group & g : groups) {
+            if (g.n_slots == 0) {
+                continue;
+            }
+            int32_t n = 0;
+            for (int32_t s = 0; s < g.n_slots; ++s) {
+                const int32_t key = g.lru.key_of[s];
+                if (key >= 0) {
+                    n++;
+                    state += g.lru.slot_map[g.lru.key_layer(key)][g.lru.key_expert(key)] != s;
+                }
+            }
+            state += n != g.lru.n_filled;
+        }
+        pf_checked  += pf_touched.size();
+        pf_mismatch += mismatch + state;
+        LLAMA_LOG_INFO("llama_moe_cache: prefill fill check: slots=%zu tensors checked=%zu mismatches=%zu state errors=%zu (host bytes)\n", pf_touched.size(), checked, mismatch, state);
+        pf_touched.clear();
+    }
+
     // upload the experts of layer l to their slots, consecutive experts going to consecutive slots are uploaded together
     // returns the bytes uploaded; with flush = false the reads through the direct I/O reader stay queued in uploads, see flush_uploads
     size_t upload_fills(ggml_backend_t backend, const group & g, const layer & l, const std::vector<moe_cache_lru::fill> & fl, bool flush = true) {
@@ -3047,6 +3390,26 @@ struct llama_moe_cache::impl {
         };
         log("ubatch <= 8", stats_small);
         log("ubatch  > 8", stats_large);
+        if (pf_total.experts > 0 || pf_graph.experts > 0 || pf_total.unpublished + pf_graph.unpublished > 0) {
+            const size_t unpublished = pf_total.unpublished + pf_graph.unpublished;
+            const char * verdict = "";
+            char buf[200];
+            if (prefill_verify) {
+                if (pf_mismatch > 0) {
+                    verdict = ", CHECK FAILED";
+                } else if (pf_checked != pf_written) {
+                    snprintf(buf, sizeof(buf), ", CHECK INCOMPLETE: %zu published slots, %zu checked, %zu unchecked", pf_written, pf_checked, pf_written - std::min(pf_written, pf_checked));
+                    verdict = buf;
+                } else {
+                    // the slots that a given up plan wrote are never published and not checked: say so, never "all written slots"
+                    snprintf(buf, sizeof(buf), ", %zu published slots checked, no mismatch%s", pf_written, unpublished > 0 ? " (the slots written but unpublished are not checked)" : "");
+                    verdict = buf;
+                }
+            }
+            LLAMA_LOG_INFO("llama_moe_cache: prefill fill: %zu experts in %zu layer fills (%zu plans dropped, %zu slots written but unpublished), %.2f MiB copied on the device%s\n",
+                pf_total.experts + pf_graph.experts, pf_total.layers + pf_graph.layers, pf_total.dropped + pf_graph.dropped, unpublished,
+                (pf_total.bytes + pf_graph.bytes)/1024.0/1024.0, verdict);
+        }
         if (stats_copy.hits > 0) {
             LLAMA_LOG_INFO("llama_moe_cache: large batches: %zu experts copied from the cache, %.2f MiB\n", stats_copy.hits, stats_copy.bytes/1024.0/1024.0);
         }
@@ -3213,6 +3576,14 @@ bool llama_moe_cache::copy(ggml_backend_t backend, const ggml_tensor * src, ggml
 
 int64_t llama_moe_cache::copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last) {
     return pimpl->copy_experts(backend, w, dst, e, last);
+}
+
+void llama_moe_cache::prefill_fill(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, const int32_t * ids, int64_t n_used, int64_t n_tokens, size_t stride_used, size_t stride_token) {
+    pimpl->prefill_fill(backend, w, dst, ids, n_used, n_tokens, stride_used, stride_token);
+}
+
+void llama_moe_cache::begin_graph() {
+    pimpl->begin_graph();
 }
 
 bool llama_moe_cache::upload_experts(const ggml_tensor * w, ggml_tensor * dst, size_t offset, size_t size) {
