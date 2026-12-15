@@ -988,6 +988,9 @@ static bool server_standalone_inputs_ok(const common_params & params, server_rol
     if (!params.server_tools.empty() || !params.server_tools_runtime.empty() || !params.mcp_servers_config.empty() || !params.mcp_servers_json.empty()) {
         return server_standalone_refuse("built-in tools and MCP servers (--tools, --tools-runtime, --mcp-servers-*) are refused, they start other programs");
     }
+    if (!params.video_ffmpeg_bin_dir.empty()) {
+        return server_standalone_refuse("--video-ffmpeg-dir is refused, it names programs the server would start (ffmpeg/ffprobe are looked up on PATH)");
+    }
     return true;
 }
 

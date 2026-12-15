@@ -699,11 +699,10 @@ function Find-CieServer {
   if ($Explicit) { if (Test-Path -LiteralPath $Explicit) { return (Resolve-Path -LiteralPath $Explicit).Path }; return $null }
   if ($env:CIE_SERVER -and (Test-Path -LiteralPath $env:CIE_SERVER)) { return (Resolve-Path -LiteralPath $env:CIE_SERVER).Path }
   $root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
-  foreach ($c in @((Join-Path $root 'build-hip\bin\llama-server.exe'), (Join-Path $root 'build\bin\llama-server.exe'), (Join-Path $root 'build\bin\Release\llama-server.exe'))) {
+  foreach ($c in @((Join-Path $PSScriptRoot 'bin\llama-server.exe'), (Join-Path $root 'build-hip\bin\llama-server.exe'), (Join-Path $root 'build\bin\llama-server.exe'), (Join-Path $root 'build\bin\Release\llama-server.exe'))) {
     if (Test-Path -LiteralPath $c) { return $c }
   }
-  $g = Get-Command llama-server.exe -ErrorAction SilentlyContinue
-  if ($null -ne $g) { return $g.Source }
+  # no search of PATH: a llama-server.exe in a folder on PATH that another account can write to would become the probe and the server
   return $null
 }
 
@@ -718,15 +717,27 @@ function Get-CieHipBinDirs {
 }
 
 function Test-CieAdminOnlyWritable {
-  # $true when no account other than SYSTEM, Administrators and TrustedInstaller may write, delete or re-permission the folder or the
-  # DLLs in it (the default for C:\Program Files). An unreadable access list counts as writable.
-  param([string]$Dir)
+  # $true when only SYSTEM, Administrators and TrustedInstaller own, or may write, delete or re-permission, the folder, every DLL in it
+  # (hidden ones included) and every folder above it up to and including $StopAt; no item on the way may be a reparse point (junction,
+  # symbolic link). An unreadable access list counts as writable.
+  param([string]$Dir, [string]$StopAt = '')
   $trusted = @('S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
   $w = [System.Security.AccessControl.FileSystemRights]'WriteData, AppendData, WriteExtendedAttributes, WriteAttributes, Delete, DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership'
   try {
-    $items = @((Get-Item -LiteralPath $Dir -ErrorAction Stop)) + @(Get-ChildItem -LiteralPath $Dir -Filter '*.dll' -File -ErrorAction Stop)
+    $items = @((Get-Item -LiteralPath $Dir -Force -ErrorAction Stop)) + @(Get-ChildItem -LiteralPath $Dir -Filter '*.dll' -File -Force -ErrorAction Stop)
+    if ($StopAt) {
+      $cur = Split-Path -Parent $Dir
+      while ($cur -and ($cur.TrimEnd('\') + '\').StartsWith($StopAt.TrimEnd('\') + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+        $items += @(Get-Item -LiteralPath $cur -Force -ErrorAction Stop)
+        if ($cur.TrimEnd('\') -ieq $StopAt.TrimEnd('\')) { break }
+        $cur = Split-Path -Parent $cur
+      }
+    }
     foreach ($it in $items) {
-      $acl = $it.GetAccessControl('Access')
+      if (($it.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { return $false }
+      $acl = $it.GetAccessControl('Access, Owner')
+      $own = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+      if ($trusted -notcontains $own) { return $false }
       foreach ($r in $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {
         if ($r.AccessControlType -ne 'Allow') { continue }
         if (($r.PropagationFlags -band [System.Security.AccessControl.PropagationFlags]::InheritOnly) -ne 0) { continue }   # applies to children only
@@ -739,13 +750,16 @@ function Test-CieAdminOnlyWritable {
 }
 
 function Get-CieTrustedHipBin {
-  # The one HIP SDK bin folder the probe and the server may load DLLs from (hipblas.dll, rocblas.dll, ...): under Program Files and not
-  # writable by other accounts. HIP_PATH is only a hint: a folder that fails the check is not used. Returns '' when none qualifies.
-  $pf = [Environment]::GetFolderPath('ProgramFiles').TrimEnd('\') + '\'
+  # The one HIP SDK bin folder the probe and the server may load DLLs from (hipblas.dll, rocblas.dll, ...): under Program Files, holding
+  # hipblas.dll, with no ';' in its path, and passing Test-CieAdminOnlyWritable from the folder up to Program Files. HIP_PATH is only a
+  # hint: the first candidate that passes is used. Returns '' when none qualifies.
+  $pf = [Environment]::GetFolderPath('ProgramFiles').TrimEnd('\')
   foreach ($b in (Get-CieHipBinDirs)) {
     try { $full = [System.IO.Path]::GetFullPath($b).TrimEnd('\') } catch { continue }
-    if (-not ($full + '\').StartsWith($pf, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
-    if (Test-CieAdminOnlyWritable $full) { return $full }
+    if ($full.Contains(';')) { continue }
+    if (-not ($full + '\').StartsWith($pf + '\', [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+    if (-not (Test-Path -LiteralPath (Join-Path $full 'hipblas.dll'))) { continue }
+    if (Test-CieAdminOnlyWritable $full $pf) { return $full }
   }
   return ''
 }
@@ -756,6 +770,7 @@ function Get-CieChildPath {
   param([string]$Exe)
   $sys = [Environment]::SystemDirectory; $win = Split-Path -Parent $sys
   $parts = @((Split-Path -Parent $Exe))
+  if ($parts[0].Contains(';')) { throw ('the server folder contains a ";", which would split the PATH: {0}' -f $parts[0]) }
   $hip = Get-CieTrustedHipBin; if ($hip) { $parts += $hip }
   $parts += @($sys, $win, (Join-Path $sys 'Wbem'), (Join-Path $sys 'WindowsPowerShell\v1.0'))
   return ($parts -join ';')
@@ -1073,6 +1088,7 @@ function Start-CieServerProcess {
   $oldEnv = @{}; foreach ($k in $ExtraEnv.Keys) { $oldEnv[$k] = [Environment]::GetEnvironmentVariable($k, 'Process') }
   try {
     $env:PATH = Get-CieChildPath $Exe   # only for the start of this child (restored below); the inherited PATH is not used
+    $oldPw = $env:ProgramW6432; $env:ProgramW6432 = [Environment]::GetFolderPath('ProgramFiles')   # CUDA builds look for NVML there
     $env:LLAMA_MOE_CACHE_TOKEN = $Token
     foreach ($k in $ExtraEnv.Keys) { [Environment]::SetEnvironmentVariable($k, [string]$ExtraEnv[$k], 'Process') }
     # cmd.exe does the redirection to the log files and Start-Process uses ShellExecute, which does not hand our inheritable handles
@@ -1084,7 +1100,7 @@ function Start-CieServerProcess {
     $null = $p.Handle   # keeps the exit code readable in PS 5.1
     return $p
   } finally {
-    $env:PATH = $oldPath
+    $env:PATH = $oldPath; if ($null -ne $oldPw) { $env:ProgramW6432 = $oldPw }
     if ($null -eq $oldTok) { Remove-Item Env:\LLAMA_MOE_CACHE_TOKEN -ErrorAction SilentlyContinue } else { $env:LLAMA_MOE_CACHE_TOKEN = $oldTok }
     foreach ($k in $oldEnv.Keys) { [Environment]::SetEnvironmentVariable($k, $oldEnv[$k], 'Process') }
   }
@@ -1209,6 +1225,7 @@ function Invoke-CieDeviceProbe {
     $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
     $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
     $psi.EnvironmentVariables['PATH'] = Get-CieChildPath $Exe
+    $psi.EnvironmentVariables['ProgramW6432'] = [Environment]::GetFolderPath('ProgramFiles')   # CUDA builds look for NVML there
     $p = [System.Diagnostics.Process]::Start($psi)
     $outT = $p.StandardOutput.ReadToEndAsync(); $errT = $p.StandardError.ReadToEndAsync()
     $exited = $false
