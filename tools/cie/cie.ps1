@@ -1035,7 +1035,9 @@ function Start-CieServerProcess {
     # cmd.exe does the redirection to the log files and Start-Process uses ShellExecute, which does not hand our inheritable handles
     # (for example the pipe of a caller that reads our output) to the server: a detached server must not keep that pipe open
     $inner = '"' + $Exe + '" ' + (ConvertTo-CieArgString $ServerArgs) + ' >"' + $OutFile + '" 2>"' + $ErrFile + '"'
-    $p = Start-Process -FilePath ($env:ComSpec) -ArgumentList ('/d /v:off /s /c "' + $inner + '"') -WorkingDirectory (Split-Path -Parent $Exe) -WindowStyle Hidden -PassThru
+    # the system's own cmd.exe (from the Windows API, not the inheritable ComSpec variable)
+    $cmdExe = Join-Path ([Environment]::SystemDirectory) 'cmd.exe'
+    $p = Start-Process -FilePath $cmdExe -ArgumentList ('/d /v:off /s /c "' + $inner + '"') -WorkingDirectory (Split-Path -Parent $Exe) -WindowStyle Hidden -PassThru
     $null = $p.Handle   # keeps the exit code readable in PS 5.1
     return $p
   } finally {
@@ -1192,7 +1194,8 @@ function Get-CieGpuDevices {
   param([string]$Exe, [switch]$NoServer)
   $fake = Get-CieTestHook 'CIE_TEST_FAKE_DEVICES'
   if ($fake) {   # test hook: "name:description;name:description"
-    $d = @(); foreach ($x in ($fake -split ';' | Where-Object { $_ })) { $kv = $x -split ':', 2; $d += @{ name = $kv[0]; desc = $kv[1] } }
+    # a fake device has a fake PCI identity, so a real server refuses it (--standalone checks LLAMA_STANDALONE_DEVICE_ID)
+    $d = @(); foreach ($x in ($fake -split ';' | Where-Object { $_ })) { $kv = $x -split ':', 2; $d += @{ name = $kv[0]; desc = $kv[1]; id = ('test-hook-' + $kv[0]) } }
     return @{ source = 'test'; devices = @($d | Where-Object { Test-CieGpuDeviceName $_.name }); names = @($d | ForEach-Object { $_.name }); authoritative = $true; reason = ''; leftover = $false }
   }
   $reason = ''
@@ -1313,7 +1316,7 @@ function Resolve-CieLaunchDevice {
   if ($all) { return @{ ok = $true; ChildDevice = $chosen; Env = @{}; Note = ('-AllDevices: the server gets -dev {0} and sees every GPU (no isolation)' -f $chosen); Authoritative = $complete } }
   if (-not (Test-CieGpuDeviceName $chosen)) { return @{ ok = $true; ChildDevice = $chosen; Env = @{}; Note = ('-dev {0}: not a GPU' -f $chosen); Authoritative = $complete } }
   $pci = ''
-  if ($complete -and $info.source -eq 'server') {
+  if ($complete) {
     $row = @($info.devices | Where-Object { $_.name -eq $chosen } | Select-Object -First 1)
     if ($row.Count -gt 0 -and $row[0].ContainsKey('id')) { $pci = [string]$row[0].id }
     if (-not $pci) { return (& $no ("llama-server did not report the PCI identity of {0} (llama-server --standalone --list-devices), so the launcher cannot check that the server gets that GPU. Use -AllDevices or start llama-server yourself. Nothing was started." -f $chosen)) }

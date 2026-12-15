@@ -984,6 +984,10 @@ static bool server_standalone_inputs_ok(const common_params & params, server_rol
     if (!params.models_preset.empty() || !params.models_dir.empty() || !params.service_sock.empty()) {
         return server_standalone_refuse("router options (--models-preset, --models-dir, --service-sock) are refused");
     }
+    // built-in tools and MCP servers start other programs from this process, which could start a server of their own
+    if (!params.server_tools.empty() || !params.server_tools_runtime.empty() || !params.mcp_servers_config.empty() || !params.mcp_servers_json.empty()) {
+        return server_standalone_refuse("built-in tools and MCP servers (--tools, --tools-runtime, --mcp-servers-*) are refused, they start other programs");
+    }
     return true;
 }
 
