@@ -17,7 +17,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <fstream>
+#include <functional>
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
@@ -710,12 +712,56 @@ struct moe_cache_reader {
         }
     }
 
+    // the counters of the large ubatch being copied, nullptr unless LLAMA_MOE_PREFILL_PROFILE is set
+    llama_moe_prefill_profile * prof = nullptr;
+
+    // set by the read-ahead: uploads the range from staging memory that holds its bytes and returns true, or returns false
+    std::function<bool(ggml_backend_t, const range &)> staged;
+    // called when upload() returns or throws after it may have served ranges: records when the uploads from the staging memory are done
+    std::function<void(ggml_backend_t)> staged_fence;
+
+    // files whose staged bytes differed from the mapping (read-ahead verification): nothing is read from them with direct I/O or staged any more,
+    // their uploads come from the mapping, also after the read-ahead is switched off and for ranges that were queued before the file was rejected
+    // owned here, not by the read-ahead, so that tearing the read-ahead down cannot forget a rejection; used only by the thread that issues the uploads
+    std::unordered_set<const file *> bad_files;
+
     // the ranges outside of the mappings with direct I/O are uploaded from their source
-    void upload(ggml_backend_t backend, const std::vector<range> & ranges) {
+    void upload(ggml_backend_t backend, const std::vector<range> & all_ranges) {
+        const bool pf = prof != nullptr;
+
+        // the ranges whose bytes the read-ahead has read (or is reading) are uploaded from its staging memory, the others are read below
+        std::vector<range> rest;
+        const std::vector<range> * todo = &all_ranges;
+        struct fence_guard {
+            moe_cache_reader & r;
+            ggml_backend_t     be;
+            bool               on;
+            ~fence_guard() {
+                if (on && r.staged_fence) {
+                    r.staged_fence(be);
+                }
+            }
+        } fence{ *this, backend, (bool) staged && ok };
+        if (staged && ok) {
+            for (const range & r : all_ranges) {
+                if (!staged(backend, r)) {
+                    rest.push_back(r);
+                }
+            }
+            if (rest.empty()) {
+                return;
+            }
+            todo = &rest;
+        }
+        const std::vector<range> & ranges = *todo;
+
         const auto it = stages.find(backend);
         if (!ok || it == stages.end()) {
             for (const range & r : ranges) {
                 ggml_backend_tensor_set_async(backend, r.dst, r.src, r.offs, r.size);
+                if (pf) {
+                    prof->bytes_mmap += r.size;
+                }
             }
             return;
         }
@@ -725,8 +771,11 @@ struct moe_cache_reader {
         pieces.clear();
         for (const range & r : ranges) {
             const file * f = find(r.src, r.size);
-            if (f == nullptr) {
+            if (f == nullptr || bad_files.count(f) > 0) {
                 ggml_backend_tensor_set_async(backend, r.dst, r.src, r.offs, r.size);
+                if (pf) {
+                    prof->bytes_mmap += r.size;
+                }
                 continue;
             }
             for (size_t done = 0; done < r.size; ) {
@@ -759,12 +808,16 @@ struct moe_cache_reader {
             while (ok && n_disp < pieces.size() && n_disp < i + st.slots.size()) {
                 slot & s = st.slots[(st.next + n_disp) % st.slots.size()];
                 if (s.busy) {
+                    const int64_t t_slot = pf ? ggml_time_us() : 0;
                     if (s.event) {
                         ggml_backend_event_synchronize(s.event);
                     } else {
                         ggml_backend_synchronize(backend);
                     }
                     s.busy = false;
+                    if (pf) {
+                        prof->us_slot_wait += ggml_time_us() - t_slot;
+                    }
                 }
                 pieces[n_disp].buf = s.data;
                 {
@@ -776,11 +829,15 @@ struct moe_cache_reader {
 
             const piece & p = pieces[i];
             if (p.buf != nullptr) {
+                const int64_t t_read = pf ? ggml_time_us() : 0;
                 std::unique_lock<std::mutex> lock(mutex);
                 cv_done.wait(lock, [&] { return state[i] != 0; });
                 if (state[i] == 2 && ok) {
                     LLAMA_LOG_WARN("%s: direct I/O read failed, reading the experts through mmap from now on\n", __func__);
                     ok = false;
+                }
+                if (pf) {
+                    prof->us_read_wait += ggml_time_us() - t_read;
                 }
             }
             if (p.buf != nullptr && state[i] == 1) {
@@ -791,12 +848,404 @@ struct moe_cache_reader {
                 }
                 s.busy = true;
                 bytes += p.n;
+                if (pf) {
+                    prof->bytes_direct += p.n;
+                }
             } else {
                 ggml_backend_tensor_set_async(backend, p.dst, p.src, p.dst_offs, p.n);
+                if (pf) {
+                    prof->bytes_mmap += p.n;
+                }
             }
         }
 
         st.next = (st.next + n_disp) % st.slots.size();
+    }
+};
+
+// reads the host experts of the next expert tensors of a large ubatch from the model files into pinned staging memory, before their copy starts
+// the device copy of an expert tensor is reused by the next one, so its upload cannot start before the compute that reads the previous one is done,
+// but the SSD read can run during that compute: the upload then comes from RAM, and the reads of the other tensors overlap it
+// a job is the extents of one tensor in an arena of the staging buffer, read by its own threads, in the order they were planned
+// an upload is served from a job only if the host bytes it uploads lie in an extent of the job (same mapping address), so what is staged and
+// when it was planned cannot change the bytes that are uploaded
+struct moe_cache_readahead {
+    static constexpr int32_t n_threads = 8;
+
+    struct run {
+        const uint8_t * src;    // the extent in the mapping
+        size_t          len;
+        size_t          skew;   // of src in the aligned read
+        size_t          off;    // of the aligned read in the arena
+        size_t          piece0; // first piece of the extent
+    };
+
+    struct job {
+        int64_t             pos   = -1;      // of the tensor in the order of the large-batch copies, -1 if the job is free
+        const ggml_tensor * w     = nullptr;
+        uint8_t           * arena = nullptr;
+        std::vector<run>    runs;
+        std::vector<moe_cache_reader::piece> pieces;
+        std::vector<uint8_t> state;          // of each piece: 0 = pending, 1 = read, 2 = failed or cancelled
+        size_t n_taken = 0;
+        size_t n_done  = 0;
+        size_t planned = 0;                  // bytes of the extents
+        size_t used    = 0;                  // of which uploaded
+        bool   queued  = false;              // has pieces that no thread has taken
+        bool   issued  = false;              // an upload from the arena was issued since the job started
+        bool   ev_rec  = false;              // ev was recorded after the uploads
+        bool   unfenced = false;             // uploads from the arena were issued after the last record of ev
+        ggml_backend_event_t ev = nullptr;   // done when the uploads from the arena are done
+    };
+
+    moe_cache_reader & rd;
+    ggml_backend_t backend;
+    ggml_backend_buffer_ptr buf;
+    uint8_t * base       = nullptr;
+    size_t    arena_size = 0;
+    size_t    align      = 1;
+    bool      ok         = false;
+    std::vector<job> jobs; // never resized after the constructor, the threads keep pointers to them
+    job * cur = nullptr;   // the job of the tensor being copied
+    llama_moe_prefill_profile * prof = nullptr;
+
+    // LLAMA_MOE_PREFILL_READAHEAD_VERIFY: compare the staged bytes with the mapping before uploading them, for tests (it reads the mapping)
+    bool   verify    = false;
+    size_t n_checked = 0;
+    size_t n_bad     = 0;
+
+    std::vector<std::thread> workers;
+    std::mutex mutex;
+    std::condition_variable cv_work;
+    std::condition_variable cv_done;
+    std::deque<job *> queue;
+    bool stop = false;
+
+    moe_cache_readahead(moe_cache_reader & rd, ggml_backend_t backend, size_t arena_bytes, int32_t n_jobs) : rd(rd), backend(backend) {
+        try {
+            init(arena_bytes, n_jobs);
+        } catch (...) {
+            // no thread is left running and no event is kept: the caller sees ok = false and goes on with the plain reader
+            shutdown();
+            ok = false;
+        }
+    }
+
+    void init(size_t arena_bytes, int32_t n_jobs) {
+        for (const auto & f : rd.files) {
+            align = std::max(align, f.align);
+        }
+        arena_size = GGML_PAD(arena_bytes, align);
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+        ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(dev);
+        if (buft == nullptr || n_jobs < 1) {
+            return;
+        }
+        buf.reset(ggml_backend_buft_alloc_buffer(buft, n_jobs*arena_size + align));
+        uint8_t * p = buf ? (uint8_t *) ggml_backend_buffer_get_base(buf.get()) : nullptr;
+        if (p == nullptr) {
+            buf.reset();
+            return;
+        }
+        base = (uint8_t *) GGML_PAD((uintptr_t) p, align);
+        jobs.resize(n_jobs);
+        for (int32_t i = 0; i < n_jobs; ++i) {
+            jobs[i].arena = base + (size_t) i*arena_size;
+            jobs[i].ev    = ggml_backend_event_new(dev);
+            if (jobs[i].ev == nullptr) {
+                // the arena cannot be reused without knowing when its uploads are done
+                shutdown();
+                return;
+            }
+        }
+        for (int32_t i = 0; i < n_threads; ++i) {
+            workers.emplace_back([this] { worker(); });
+        }
+        ok = true;
+    }
+
+    // stops and joins the threads that were started, frees the events
+    void shutdown() {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            stop = true;
+        }
+        cv_work.notify_all();
+        for (auto & t : workers) {
+            if (t.joinable()) {
+                t.join();
+            }
+        }
+        workers.clear();
+        // the backend may already be freed, the events belong to the device
+        for (job & j : jobs) {
+            if (j.ev) {
+                if (j.ev_rec) {
+                    ggml_backend_event_synchronize(j.ev);
+                }
+                ggml_backend_event_free(j.ev);
+                j.ev = nullptr;
+            }
+        }
+    }
+
+    ~moe_cache_readahead() {
+        if (verify) {
+            LLAMA_LOG_INFO("%s: read-ahead verify: %zu uploads compared with the mapping, %zu different\n", __func__, n_checked, n_bad);
+        }
+        shutdown();
+    }
+
+    void worker() {
+        std::unique_lock<std::mutex> lock(mutex);
+        for (;;) {
+            cv_work.wait(lock, [this] { return stop || !queue.empty(); });
+            if (stop) {
+                return;
+            }
+            job * j = queue.front();
+            const size_t i = j->n_taken++;
+            if (j->n_taken == j->pieces.size()) {
+                queue.pop_front();
+                j->queued = false;
+            }
+            const moe_cache_reader::piece p = j->pieces[i];
+            lock.unlock();
+            const bool res = moe_cache_reader::read_piece(p);
+            lock.lock();
+            j->state[i] = res ? 1 : 2;
+            j->n_done++;
+            cv_done.notify_all();
+        }
+    }
+
+    job * find(int64_t pos) {
+        for (job & j : jobs) {
+            if (j.pos == pos) {
+                return &j;
+            }
+        }
+        return nullptr;
+    }
+
+    job * acquire() {
+        return find(-1);
+    }
+
+    // starts reading the extents (addresses in the mappings, and their sizes) into the arena of j, the first ones that fit
+    // returns false if there is nothing to read (or if the job could not be prepared: it is then free)
+    // the job is published to the threads only after everything that can throw is done
+    bool submit(job & j, int64_t pos, const ggml_tensor * w, const std::vector<std::pair<const uint8_t *, size_t>> & extents) {
+        try {
+            j.runs.clear();
+            j.pieces.clear();
+            j.planned = 0;
+            j.used    = 0;
+            j.n_taken = 0;
+            j.n_done  = 0;
+            j.issued  = false;
+            size_t off = 0;
+            for (const auto & [src, len] : extents) {
+                const moe_cache_reader::file * f = rd.find(src, len);
+                if (f == nullptr || len == 0 || rd.bad_files.count(f) > 0) {
+                    continue;
+                }
+                const size_t offs   = (size_t) (src - f->addr);
+                const size_t skew   = offs & (f->align - 1);
+                const size_t start  = offs - skew;
+                const size_t n_read = GGML_PAD(skew + len, f->align);
+                if (off + n_read > arena_size) {
+                    break;
+                }
+                j.runs.push_back({ src, len, skew, off, j.pieces.size() });
+                for (size_t done = 0; done < n_read; done += moe_cache_reader::slot_size) {
+                    const size_t n = std::min(moe_cache_reader::slot_size, n_read - done);
+                    j.pieces.push_back({ f->fd, start + done, n, std::min(n, f->size - (start + done)), f->align, j.arena + off + done, nullptr, 0, nullptr, 0, 0 });
+                }
+                j.planned += len;
+                off = GGML_PAD(off + n_read, align);
+            }
+            if (j.pieces.empty()) {
+                j.runs.clear();
+                return false;
+            }
+            std::vector<uint8_t> state(j.pieces.size(), 0);
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                queue.push_back(&j); // may throw: nothing is published yet
+                j.state  = std::move(state);
+                j.queued = true;
+                j.pos    = pos;
+                j.w      = w;
+            }
+        } catch (...) {
+            j.runs.clear();
+            j.pieces.clear();
+            j.state.clear();
+            j.queued = false;
+            j.pos    = -1;
+            j.w      = nullptr;
+            return false;
+        }
+        cv_work.notify_all();
+        return true;
+    }
+
+    // uploads r from the arena of the current job if the bytes of r are in one of its extents, false if not (or if their read failed)
+    bool serve(ggml_backend_t be, const moe_cache_reader::range & r) {
+        if (be != backend || r.size == 0) {
+            return false;
+        }
+        if (!rd.bad_files.empty()) {
+            const moe_cache_reader::file * f = rd.find(r.src, r.size);
+            if (f != nullptr && rd.bad_files.count(f) > 0) {
+                ggml_backend_tensor_set_async(be, r.dst, r.src, r.offs, r.size);
+                if (prof) {
+                    prof->bytes_mmap += r.size;
+                }
+                return true;
+            }
+        }
+        if (cur == nullptr) {
+            return false;
+        }
+        job & j = *cur;
+        const run * rn = nullptr;
+        for (const run & x : j.runs) {
+            if (r.src >= x.src && r.src + r.size <= x.src + x.len) {
+                rn = &x;
+                break;
+            }
+        }
+        if (rn == nullptr) {
+            return false;
+        }
+        const size_t a  = rn->skew + (size_t) (r.src - rn->src);
+        const size_t p0 = rn->piece0 + a / moe_cache_reader::slot_size;
+        const size_t p1 = rn->piece0 + (a + r.size - 1) / moe_cache_reader::slot_size;
+        {
+            const int64_t t0 = prof ? ggml_time_us() : 0;
+            bool late = false;
+            std::unique_lock<std::mutex> lock(mutex);
+            cv_done.wait(lock, [&] {
+                for (size_t i = p0; i <= p1; ++i) {
+                    if (j.state[i] == 0) {
+                        late = true;
+                        return false;
+                    }
+                }
+                return true;
+            });
+            for (size_t i = p0; i <= p1; ++i) {
+                if (j.state[i] != 1) {
+                    return false;
+                }
+            }
+            if (prof) {
+                prof->us_stage_wait += ggml_time_us() - t0;
+                prof->n_ra_late += late ? 1 : 0;
+            }
+        }
+        if (verify) {
+            n_checked++;
+            if (memcmp(j.arena + rn->off + a, r.src, r.size) != 0) {
+                n_bad++;
+                LLAMA_LOG_ERROR("%s: the staged bytes of %s differ from the mapping at offset %zu, size %zu, uploading from the mapping and no longer staging this file\n", __func__, j.w->name, r.offs, r.size);
+                if (const moe_cache_reader::file * f = rd.find(r.src, r.size)) {
+                    rd.bad_files.insert(f);
+                }
+                ggml_backend_tensor_set_async(be, r.dst, r.src, r.offs, r.size);
+                if (prof) {
+                    prof->bytes_mmap += r.size;
+                }
+                return true;
+            }
+        }
+        ggml_backend_tensor_set_async(be, r.dst, j.arena + rn->off + a, r.offs, r.size);
+        j.used    += r.size;
+        j.issued   = true;
+        j.unfenced = true;
+        if (prof) {
+            prof->bytes_staged += r.size;
+        }
+        return true;
+    }
+
+    // records, on the stream of the uploads, when the uploads issued from the arena of the current job are done: the arena is not reused before
+    // called on every way out of the copy of a tensor, with or without an error
+    void fence(ggml_backend_t be) {
+        if (cur != nullptr && cur->unfenced) {
+            ggml_backend_event_record(cur->ev, be);
+            cur->ev_rec   = true;
+            cur->unfenced = false;
+        }
+    }
+
+    // after the copy of a tensor
+    void done(ggml_backend_t be) {
+        fence(be);
+        cur = nullptr;
+    }
+
+    // takes the reads that no thread has started off the queue, without waiting
+    void cancel_queued() {
+        std::lock_guard<std::mutex> lock(mutex);
+        for (job & j : jobs) {
+            if (j.pos >= 0 && j.queued) {
+                queue.erase(std::find(queue.begin(), queue.end(), &j));
+                for (size_t i = j.n_taken; i < j.pieces.size(); ++i) {
+                    j.state[i] = 2;
+                }
+                j.n_done += j.pieces.size() - j.n_taken;
+                j.n_taken = j.pieces.size();
+                j.queued  = false;
+            }
+        }
+        cv_done.notify_all();
+    }
+
+    // waits for the reads and the uploads of j, cancels the reads that did not start
+    void release(job & j) {
+        if (j.pos < 0) {
+            return;
+        }
+        {
+            std::unique_lock<std::mutex> lock(mutex);
+            if (j.queued) {
+                queue.erase(std::find(queue.begin(), queue.end(), &j));
+                for (size_t i = j.n_taken; i < j.pieces.size(); ++i) {
+                    j.state[i] = 2;
+                }
+                j.n_done += j.pieces.size() - j.n_taken;
+                j.n_taken = j.pieces.size();
+                j.queued  = false;
+            }
+            cv_done.wait(lock, [&] { return j.n_done == j.pieces.size(); });
+        }
+        if (j.ev_rec) {
+            ggml_backend_event_synchronize(j.ev);
+            j.ev_rec = false;
+        }
+        j.unfenced = false;
+        if (prof) {
+            prof->bytes_ra_planned += j.planned;
+            prof->bytes_ra_used    += j.used;
+            prof->n_ra_jobs++;
+        }
+        if (cur == &j) {
+            cur = nullptr;
+        }
+        j.pos = -1;
+        j.w   = nullptr;
+        j.runs.clear();
+        j.pieces.clear();
+        j.state.clear();
+    }
+
+    void release_all() {
+        for (job & j : jobs) {
+            release(j);
+        }
     }
 };
 
@@ -1053,6 +1502,33 @@ struct llama_moe_cache::impl {
     std::unique_ptr<moe_cache_reader> reader;
     std::vector<moe_cache_reader::range> uploads;
     moe_cache_pins pins;
+
+    // LLAMA_MOE_PREFILL_PROFILE: counters of the large ubatch being copied
+    llama_moe_prefill_profile prof;
+    bool prof_on = false;
+
+    // LLAMA_MOE_PREFILL_READAHEAD: 0 = off, 1 = read ahead the other tensors of the layer, 2 = also the first tensor of the next layer
+    // after the reader: it uses the files of the reader
+    std::unique_ptr<moe_cache_readahead> ra;
+    int32_t ra_level = 0;
+    std::vector<const ggml_tensor *> ra_order; // the host experts of the layers in order, a layer's tensors together (in any order within the layer)
+    std::unordered_map<const ggml_tensor *, int64_t> ra_pos;
+    std::vector<std::vector<int64_t>> ra_layer_pos; // positions in ra_order of each layer
+    std::vector<int32_t> ra_layer_of;          // layer of each position
+    std::unordered_set<int64_t> ra_seen;       // positions copied by the current ubatch
+    int32_t ra_last_il = -1;                   // layer of the previous copy
+    size_t  ra_first_k = 0;                    // index in its layer of the tensor that a layer copies first (learned, the same in every layer)
+    int64_t ra_cur    = -1; // position of the tensor being copied, -1 if there is no read-ahead for it
+    int32_t ra_il     = -1;
+    int64_t ra_tokens = 0;
+    std::vector<bool> ra_used; // the experts the ubatch selects in layer ra_il
+
+    // a ubatch reads ahead if it has at least ra_min_tokens tokens and selects experts at least ra_min_sel times per expert of the layer
+    static constexpr int64_t ra_min_tokens  = 64;
+    static constexpr int64_t ra_min_sel     = 2;
+    // and reads the next layer ahead before its selection is known with at least ra_spec_tokens tokens and ra_spec_sel selections per expert
+    static constexpr int64_t ra_spec_tokens = 256;
+    static constexpr int64_t ra_spec_sel    = 8;
 
     // LLAMA_MOE_CACHE_TRACE: the selected experts of each slot lookup, for a simulator of the cache
     FILE * trace = nullptr;
@@ -1496,6 +1972,7 @@ struct llama_moe_cache::impl {
                     }
                 }
             }
+            setup_prefill_env();
         }
     }
 
@@ -1793,12 +2270,9 @@ struct llama_moe_cache::impl {
         return it != bindings.end() ? it->second.scales[kind] : nullptr;
     }
 
-    int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last) {
-        const auto it = bindings.find(w);
-        if (it == bindings.end()) {
-            return 0;
-        }
-        const binding & b = it->second;
+    // the experts of the host tensor w that a large ubatch copies from the cache, starting at expert e and up to expert last, as consecutive slots of the cache
+    // 0 if expert e is not copied: not in the cache, or the cache is not read from the host (see copy_experts)
+    int64_t cached_run(const binding & b, ggml_backend_t backend, int64_t e, int64_t last) const {
         const group & g = groups[layers[b.il].ig];
         if (backend != devices[g.id].backend) {
             return 0;
@@ -1809,6 +2283,9 @@ struct llama_moe_cache::impl {
         }
 
         // large batches only read the cache, so the experts used in generation stay in it
+        if ((size_t) b.il >= g.lru.slot_map.size()) {
+            return 0;
+        }
         const int32_t * slots = g.lru.slot_map[b.il];
         if (slots == nullptr || slots[e] >= g.n_slots) {
             return 0;
@@ -1817,6 +2294,21 @@ struct llama_moe_cache::impl {
         while (e + n <= last && slots[e + n] < g.n_slots && slots[e + n] == slots[e] + n) {
             n++;
         }
+        return n;
+    }
+
+    int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last) {
+        const auto it = bindings.find(w);
+        if (it == bindings.end()) {
+            return 0;
+        }
+        const binding & b = it->second;
+        const int64_t n = cached_run(b, backend, e, last);
+        if (n == 0) {
+            return 0;
+        }
+        const group & g = groups[layers[b.il].ig];
+        const int32_t * slots = g.lru.slot_map[b.il];
 
         ggml_tensor * bank = g.banks[b.ip];
         ggml_reset(ctx_views.get());
@@ -1828,8 +2320,290 @@ struct llama_moe_cache::impl {
 
         stats_copy.hits  += n;
         stats_copy.bytes += ggml_nbytes(src_view);
+        if (prof_on) {
+            prof.bytes_d2d += ggml_nbytes(src_view);
+        }
 
         return n;
+    }
+
+    // LLAMA_MOE_PREFILL_PROFILE and LLAMA_MOE_PREFILL_READAHEAD, see llama_moe_cache::prefill_profile and readahead_begin
+    void setup_prefill_env() {
+        const char * env_prof = getenv("LLAMA_MOE_PREFILL_PROFILE");
+        prof_on = env_prof != nullptr && atoi(env_prof) != 0;
+        if (reader && prof_on) {
+            reader->prof = &prof;
+        }
+
+        const char * env_ra = getenv("LLAMA_MOE_PREFILL_READAHEAD");
+        ra_level = env_ra != nullptr && *env_ra != '\0' ? std::clamp(atoi(env_ra), 0, 2) : 0;
+        if (ra_level == 0 || !reader) {
+            return;
+        }
+        if (reader->stages.size() != 1) {
+            LLAMA_LOG_WARN("%s: no read-ahead of the large-batch uploads, it supports one device\n", __func__);
+            return;
+        }
+
+        // the order of the copies of a graph: the layers, and in a layer the tensors of the cache
+        size_t max_bytes = 0;
+        for (const layer & l : layers) {
+            if (l.ig < 0) {
+                continue;
+            }
+            for (const ggml_tensor * w : l.experts) {
+                if (!pins.has(w)) {
+                    ra_pos[w] = (int64_t) ra_order.size();
+                    ra_layer_pos.resize(layers.size());
+                    ra_layer_pos[&l - layers.data()].push_back((int64_t) ra_order.size());
+                    ra_layer_of.push_back((int32_t) (&l - layers.data()));
+                    ra_order.push_back(w);
+                    max_bytes = std::max(max_bytes, ggml_nbytes(w));
+                }
+            }
+        }
+        if (ra_order.empty()) {
+            return;
+        }
+
+        // an arena holds the experts of one tensor, plus the alignment of the reads of each run of experts
+        const char * env_mib = getenv("LLAMA_MOE_PREFILL_READAHEAD_MIB");
+        const size_t budget  = (size_t) std::max(0, env_mib != nullptr && *env_mib != '\0' ? atoi(env_mib) : 1024)*1024*1024; // bytes
+        const size_t arena   = max_bytes + 8*1024*1024;
+        const int32_t n_jobs = (int32_t) std::min<size_t>(4, budget/arena);
+        if (n_jobs < 2) {
+            LLAMA_LOG_WARN("%s: no read-ahead of the large-batch uploads, %zu MiB of staging memory is below two jobs of %.1f MiB\n", __func__, budget/1024/1024, arena/1024.0/1024.0);
+            return;
+        }
+        try {
+            ra = std::make_unique<moe_cache_readahead>(*reader, reader->stages.begin()->first, arena, n_jobs);
+        } catch (...) {
+            ra.reset();
+        }
+        if (!ra || !ra->ok) {
+            LLAMA_LOG_WARN("%s: no read-ahead of the large-batch uploads, no pinned buffer or no events\n", __func__);
+            ra.reset();
+            return;
+        }
+        ra->prof = prof_on ? &prof : nullptr;
+        const char * env_verify = getenv("LLAMA_MOE_PREFILL_READAHEAD_VERIFY");
+        ra->verify = env_verify != nullptr && atoi(env_verify) != 0;
+        reader->staged = [this](ggml_backend_t be, const moe_cache_reader::range & r) {
+            return ra != nullptr && ra->serve(be, r);
+        };
+        reader->staged_fence = [this](ggml_backend_t be) {
+            if (ra != nullptr) {
+                ra->fence(be);
+            }
+        };
+        LLAMA_LOG_INFO("%s: read-ahead of the large-batch uploads, level %d: %d jobs of %.1f MiB of pinned memory\n", __func__, ra_level, n_jobs, ra->arena_size/1024.0/1024.0);
+    }
+
+    // the experts of the host tensor w that a large ubatch uploads: (address in the mapping, bytes) of each run of experts that are used and not copied from
+    // the cache, with the padding the copy callback adds after the last expert of a run of used experts (see llama_context::sched_copy_experts)
+    // used = nullptr: all the experts are taken as used, for a tensor whose ubatch has not selected its experts yet
+    void ra_extents(const ggml_tensor * w, const std::vector<bool> * used, ggml_backend_t backend, std::vector<std::pair<const uint8_t *, size_t>> & out) const {
+        const auto it = bindings.find(w);
+        if (it == bindings.end() || pins.has(w)) {
+            return;
+        }
+        const binding & b = it->second;
+        const int64_t n_expert    = w->ne[2];
+        const size_t  expert_size = w->nb[2];
+        const size_t  pad         = std::min<size_t>(expert_size, 512);
+        const uint8_t * data      = (const uint8_t *) w->data;
+
+        int64_t start = -1; // of the run of used experts that are not in the cache
+        auto close = [&](int64_t last) {
+            if (start >= 0) {
+                out.emplace_back(data + start*expert_size, (last + 1 - start)*expert_size + (last < n_expert - 1 ? pad : 0));
+                start = -1;
+            }
+        };
+        auto is_used = [&](int64_t e) { return used == nullptr || (*used)[e]; };
+        auto is_hit  = [&](int64_t e) { return cached_run(b, backend, e, e) > 0; };
+        for (int64_t e = 0; e < n_expert; ++e) {
+            if (is_used(e) && !is_hit(e)) {
+                if (start < 0) {
+                    start = e;
+                }
+                continue;
+            }
+            close(e - 1);
+            // the padding after a run of used experts that ends with an expert copied from the cache
+            if (used != nullptr && e > 0 && !is_used(e) && is_used(e - 1) && is_hit(e - 1)) {
+                out.emplace_back(data + e*expert_size, pad);
+            }
+        }
+        close(n_expert - 1);
+    }
+
+    // at the end of a graph: reads that nobody started are dropped whatever the profile setting, the others finish and are released by the next ubatch
+    void ra_cancel() {
+        if (ra) {
+            ra->cancel_queued();
+        }
+    }
+
+    // the copy of a tensor was left by an exception: its pending uploads are dropped, the uploads already issued from the staging memory get their fence
+    void abort_copy(ggml_backend_t backend) {
+        uploads.clear();
+        if (ra) {
+            ra->done(backend);
+        }
+        ra_cur = -1;
+    }
+
+    // an error in the read-ahead (an allocation): it is switched off, the plain reader goes on
+    void ra_fail(ggml_backend_t backend) noexcept {
+        try {
+            uploads.clear();
+            if (ra) {
+                ra->done(backend);
+                ra->release_all();
+                ra.reset();
+            }
+            if (reader) {
+                reader->staged       = nullptr;
+                reader->staged_fence = nullptr;
+            }
+        } catch (...) {
+        }
+        ra_cur = -1;
+    }
+
+    void ra_finish() {
+        if (ra) {
+            const int64_t t0 = prof_on ? ggml_time_us() : 0;
+            ra->release_all();
+            if (prof_on) {
+                prof.us_ra_plan += ggml_time_us() - t0;
+            }
+        }
+        ra_seen.clear();
+        ra_last_il = -1;
+        ra_cur     = -1;
+    }
+
+    void ra_begin(const ggml_tensor * w, const std::vector<bool> & used, int64_t n_tokens) {
+        ra_cur = -1;
+        if (!ra) {
+            return;
+        }
+        ra->cur = nullptr;
+        if (!reader || !reader->ok) {
+            // direct I/O was disabled: nothing more is read ahead, what is queued is dropped
+            ra->cancel_queued();
+            return;
+        }
+        const int64_t t_begin = prof_on ? ggml_time_us() : 0;
+        struct timer {
+            int64_t & acc;
+            int64_t   t0;
+            bool      on;
+            ~timer() {
+                if (on) {
+                    acc += ggml_time_us() - t0;
+                }
+            }
+        } t_guard{ prof.us_ra_plan, t_begin, prof_on };
+        const auto itp = ra_pos.find(w);
+        const auto itb = bindings.find(w);
+        if (itp == ra_pos.end() || itb == bindings.end()) {
+            return;
+        }
+        const int64_t pos = itp->second;
+        const int32_t il  = itb->second.il;
+        if (n_tokens < ra_min_tokens || n_tokens*n_expert_used < ra_min_sel*(int64_t) used.size()) {
+            ra->release_all();
+            ra_seen.clear();
+            ra_last_il = -1;
+            return;
+        }
+        // an earlier layer, or a tensor that was already copied, starts a new ubatch: what was read ahead was planned for the previous one
+        // the tensors of a layer may come in any order, they are matched by what they are, not by when they come
+        if (il < ra_last_il || ra_seen.count(pos) > 0) {
+            ra->release_all();
+            ra_seen.clear();
+        }
+        if (il != ra_last_il) {
+            // the first tensor copied in this layer
+            const auto & lp = ra_layer_pos[il];
+            ra_first_k = (size_t) (std::find(lp.begin(), lp.end(), pos) - lp.begin());
+        }
+        ra_seen.insert(pos);
+        ra_last_il = il;
+        // the uploads of the tensors copied before are done: the scheduler synchronized the device before this copy
+        for (auto & j : ra->jobs) {
+            if (j.pos >= 0 && (j.issued || ra_layer_of[j.pos] < il)) {
+                ra->release(j);
+            }
+        }
+        auto * j = ra->find(pos);
+        if (j != nullptr && j->w != w) {
+            ra->release(*j);
+            j = nullptr;
+        }
+        ra->cur   = j;
+        ra_cur    = pos;
+        ra_il     = il;
+        ra_tokens = n_tokens;
+        ra_used   = used;
+    }
+
+    void ra_end(ggml_backend_t backend) {
+        if (!ra || ra_cur < 0) {
+            return;
+        }
+        const int64_t t_end = prof_on ? ggml_time_us() : 0;
+        struct timer {
+            int64_t & acc;
+            int64_t   t0;
+            bool      on;
+            ~timer() {
+                if (on) {
+                    acc += ggml_time_us() - t0;
+                }
+            }
+        } t_guard{ prof.us_ra_plan, t_end, prof_on };
+        ra->done(backend);
+        if (!reader || !reader->ok) {
+            ra->cancel_queued();
+            ra_cur = -1;
+            return;
+        }
+
+        // the other tensors of the layer are read for the experts the ubatch selects; the first tensor of the next layer, if the batch is large enough, for all
+        // the experts that are not in the cache: its ubatch has not selected them yet, that wastes reads (see the profile) but they are done during the compute
+        std::vector<std::pair<int64_t, bool>> todo; // position, speculative
+        for (int64_t p : ra_layer_pos[ra_il]) {
+            if (ra_seen.count(p) == 0 && ra->find(p) == nullptr) {
+                todo.emplace_back(p, false);
+            }
+        }
+        if (ra_level >= 2 && ra_tokens >= ra_spec_tokens && ra_tokens*n_expert_used >= ra_spec_sel*(int64_t) ra_used.size()) {
+            for (size_t il = ra_il + 1; il < ra_layer_pos.size(); ++il) {
+                if (!ra_layer_pos[il].empty()) {
+                    const int64_t p = ra_layer_pos[il][std::min(ra_first_k, ra_layer_pos[il].size() - 1)];
+                    if (ra->find(p) == nullptr) {
+                        todo.emplace_back(p, true);
+                    }
+                    break;
+                }
+            }
+        }
+        for (const auto & [pos, spec] : todo) {
+            auto * j = ra->acquire();
+            if (j == nullptr) {
+                break;
+            }
+            std::vector<std::pair<const uint8_t *, size_t>> extents;
+            ra_extents(ra_order[pos], spec ? nullptr : &ra_used, backend, extents);
+            if (!extents.empty()) {
+                ra->submit(*j, pos, ra_order[pos], extents);
+            }
+        }
+        ra_cur = -1;
     }
 
     // upload the experts of layer l to their slots, consecutive experts going to consecutive slots are uploaded together
@@ -2450,10 +3224,58 @@ bool llama_moe_cache::upload_experts(const ggml_tensor * w, ggml_tensor * dst, s
 }
 
 void llama_moe_cache::flush_uploads(ggml_backend_t backend) {
-    if (!pimpl->uploads.empty()) {
-        pimpl->reader->upload(backend, pimpl->uploads);
-        pimpl->uploads.clear();
+    // this flush owns its ranges: whatever happens in upload, none is left for a later flush
+    std::vector<moe_cache_reader::range> pending;
+    pending.swap(pimpl->uploads);
+    // the storage goes back to the queue when the flush ends, whichever way, so that the next tensor does not allocate it again
+    struct give_back {
+        std::vector<moe_cache_reader::range> & pending;
+        std::vector<moe_cache_reader::range> & uploads;
+        ~give_back() {
+            pending.clear();
+            if (uploads.empty() && uploads.capacity() < pending.capacity()) {
+                uploads.swap(pending);
+            }
+        }
+    } back{ pending, pimpl->uploads };
+    if (!pending.empty()) {
+        pimpl->reader->upload(backend, pending);
     }
+}
+
+void llama_moe_cache::abort_copy(ggml_backend_t backend) {
+    pimpl->abort_copy(backend);
+}
+
+void llama_moe_cache::readahead_cancel() noexcept {
+    try {
+        pimpl->ra_cancel();
+    } catch (...) {
+    }
+}
+
+llama_moe_prefill_profile * llama_moe_cache::prefill_profile() {
+    return pimpl->prof_on ? &pimpl->prof : nullptr;
+}
+
+void llama_moe_cache::readahead_begin(const ggml_tensor * w, const std::vector<bool> & used, int64_t n_tokens, ggml_backend_t backend) {
+    try {
+        pimpl->ra_begin(w, used, n_tokens);
+    } catch (...) {
+        pimpl->ra_fail(backend);
+    }
+}
+
+void llama_moe_cache::readahead_end(ggml_backend_t backend) {
+    try {
+        pimpl->ra_end(backend);
+    } catch (...) {
+        pimpl->ra_fail(backend);
+    }
+}
+
+void llama_moe_cache::readahead_finish() {
+    pimpl->ra_finish();
 }
 
 llama_moe_cache_snapshot llama_moe_cache::snapshot(bool hash_experts) {
@@ -2490,6 +3312,9 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown()
         for (const auto & [backend, st] : pimpl->reader->stages) {
             res[ggml_backend_buffer_get_type(st.buf.get())] += ggml_backend_buffer_get_size(st.buf.get());
         }
+    }
+    if (pimpl->ra && pimpl->ra->buf) {
+        res[ggml_backend_buffer_get_type(pimpl->ra->buf.get())] += ggml_backend_buffer_get_size(pimpl->ra->buf.get());
     }
     return res;
 }

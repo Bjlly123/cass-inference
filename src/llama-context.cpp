@@ -3488,9 +3488,52 @@ ggml_status llama_context::graph_compute(
 
     copy_experts.reset();
 
+    // LLAMA_MOE_PREFILL_PROFILE: the host expert copies of a large ubatch are counted by sched_copy_experts and the MoE cache
+    llama_moe_prefill_profile * moe_prof = moe_cache ? moe_cache->prefill_profile() : nullptr;
+    if (moe_prof) {
+        moe_prof->reset();
+        moe_prof->t_start_us = ggml_time_us();
+    }
+
+    // an exception from the graph call leaves no speculative reads queued either
+    struct cancel_guard {
+        llama_moe_cache * cache;
+        ~cancel_guard() {
+            if (cache != nullptr) {
+                cache->readahead_cancel();
+            }
+        }
+    } cancel{ moe_cache.get() };
+
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
+    }
+
+    // reads that no thread has started are of no use once the graph is issued (it may have stopped before its last layer)
+    cancel.cache = nullptr;
+    if (moe_cache) {
+        moe_cache->readahead_cancel();
+    }
+
+    if (moe_prof) {
+        const int64_t t_wall = ggml_time_us() - moe_prof->t_start_us;
+        if (moe_prof->n_callbacks > 0) {
+            moe_cache->readahead_finish();
+            const double ms  = 1e-3;
+            const double mib = 1.0/(1024.0*1024.0);
+            LLAMA_LOG_INFO("moe prefill profile: tokens = %d, layers = %d, copies = %d, experts used = %.1f%%, issue wall = %.1f ms | "
+                    "between copies (compute + scheduler wait) = %.1f ms, ids = %.1f ms, copy = %.1f ms, flush = %.1f ms "
+                    "(ssd wait = %.1f ms, slot wait = %.1f ms, read-ahead wait = %.1f ms), read-ahead plan = %.1f ms | "
+                    "MiB: cache d2d = %.1f, direct I/O = %.1f, mmap = %.1f, read-ahead = %.1f | "
+                    "read-ahead jobs = %d, late = %d, read %.1f MiB, uploaded %.1f MiB\n",
+                    (int) moe_prof->n_tokens, (int) moe_prof->n_layers, (int) moe_prof->n_callbacks,
+                    moe_prof->n_total > 0 ? 100.0*moe_prof->n_used/moe_prof->n_total : 0.0, t_wall*ms,
+                    moe_prof->us_gap*ms, moe_prof->us_ids*ms, moe_prof->us_copy*ms, moe_prof->us_flush*ms,
+                    moe_prof->us_read_wait*ms, moe_prof->us_slot_wait*ms, moe_prof->us_stage_wait*ms, moe_prof->us_ra_plan*ms,
+                    moe_prof->bytes_d2d*mib, moe_prof->bytes_direct*mib, moe_prof->bytes_mmap*mib, moe_prof->bytes_staged*mib,
+                    (int) moe_prof->n_ra_jobs, (int) moe_prof->n_ra_late, moe_prof->bytes_ra_planned*mib, moe_prof->bytes_ra_used*mib);
+        }
     }
 
     // stop polling while the other backends wrap up
@@ -3535,6 +3578,15 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     const int64_t n_expert    = src->ne[2];
     const size_t  expert_size = src->nb[2];
 
+    // LLAMA_MOE_PREFILL_PROFILE
+    llama_moe_prefill_profile * prof = lctx->moe_cache ? lctx->moe_cache->prefill_profile() : nullptr;
+    const int64_t t_cb = prof ? ggml_time_us() : 0;
+    if (prof) {
+        prof->n_callbacks++;
+        prof->n_tokens = ids->ne[1];
+        prof->us_gap  += t_cb - (prof->t_prev_us != 0 ? prof->t_prev_us : prof->t_start_us);
+    }
+
     if (ids != st.ids || (int64_t) st.used.size() != n_expert) {
         st.ids_data.resize(ggml_nbytes(ids)/sizeof(int32_t));
         ggml_backend_tensor_get_async(backend, ids, st.ids_data.data(), 0, ggml_nbytes(ids));
@@ -3550,7 +3602,32 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         }
 
         st.ids = ids;
+
+        if (prof) {
+            prof->us_ids += ggml_time_us() - t_cb;
+            prof->n_layers++;
+            prof->n_used  += std::count(st.used.begin(), st.used.end(), true);
+            prof->n_total += n_expert;
+        }
     }
+
+    // an exception leaves no pending uploads behind and fences the uploads that were issued from the read-ahead staging memory
+    struct copy_guard {
+        llama_moe_cache * cache;
+        ggml_backend_t    be;
+        bool              done = false;
+        ~copy_guard() {
+            if (cache != nullptr && !done) {
+                cache->abort_copy(be);
+            }
+        }
+    } guard{ lctx->moe_cache.get(), backend };
+
+    // read the experts of the next tensors while the device computes this one
+    if (lctx->moe_cache) {
+        lctx->moe_cache->readahead_begin(src, st.used, ids->ne[1], backend);
+    }
+    const int64_t t_copy = prof ? ggml_time_us() : 0;
 
     // group consecutive experts and copy them together
     for (int64_t first = 0; first < n_expert; ) {
@@ -3573,6 +3650,9 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
             }
             if (next < e && !lctx->moe_cache->upload_experts(src, dst, next*expert_size, (e - next)*expert_size)) {
                 ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + next*expert_size, next*expert_size, (e - next)*expert_size);
+                if (prof) {
+                    prof->bytes_mmap += (e - next)*expert_size;
+                }
             }
             e   += n;
             next = e;
@@ -3584,13 +3664,30 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         const size_t size    = (last + 1 - next)*expert_size + padding;
         if (size > 0 && !(lctx->moe_cache && lctx->moe_cache->upload_experts(src, dst, offset, size))) {
             ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, size);
+            if (prof) {
+                prof->bytes_mmap += size;
+            }
         }
 
         first = last + 1;
     }
 
+    const int64_t t_flush = prof ? ggml_time_us() : 0;
     if (lctx->moe_cache) {
         lctx->moe_cache->flush_uploads(backend);
+    }
+    if (prof) {
+        prof->us_copy  += t_flush - t_copy;
+        prof->us_flush += ggml_time_us() - t_flush;
+    }
+
+    // the uploads are issued: start the reads of the next tensors
+    if (lctx->moe_cache) {
+        lctx->moe_cache->readahead_end(backend);
+    }
+    guard.done = true;
+    if (prof) {
+        prof->t_prev_us = ggml_time_us();
     }
 
     return true;

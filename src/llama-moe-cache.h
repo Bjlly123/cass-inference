@@ -67,6 +67,36 @@ struct llama_moe_cache_seed_result {
     int64_t us        = 0;
 };
 
+// counters of the host-expert copies of one large ubatch, for LLAMA_MOE_PREFILL_PROFILE, see llama_moe_cache::prefill_profile
+// times in microseconds, accumulated by the copy callback and the direct I/O reader, bytes are of expert data
+struct llama_moe_prefill_profile {
+    int64_t n_callbacks = 0;  // expert tensors copied (several per layer)
+    int64_t n_layers    = 0;  // layers, counted by a change of the selected experts
+    int64_t n_tokens    = 0;  // of the ubatch
+    int64_t n_used      = 0;  // experts used, summed over the layers
+    int64_t n_total     = 0;  // experts, summed over the layers
+    int64_t t_start_us  = 0;  // of the graph compute, set by the caller
+    int64_t t_prev_us   = 0;  // end of the previous callback, 0 before the first
+    int64_t us_gap      = 0;  // between callbacks: what the GPU computes plus the scheduler waits for it
+    int64_t us_ids      = 0;  // reading the selected experts back and waiting for the device
+    int64_t us_copy     = 0;  // issuing the copies of the cached experts and queueing the uploads
+    int64_t us_flush    = 0;  // flush_uploads: reads, waits and uploads of the direct I/O reader
+    int64_t us_read_wait = 0; // of us_flush: waiting for a read of the SSD to finish
+    int64_t us_slot_wait = 0; // of us_flush: waiting for an earlier upload from a staging slot to finish
+    int64_t us_stage_wait = 0; // of us_flush: waiting for a read-ahead read to finish
+    int64_t us_ra_plan  = 0;  // planning and starting the reads of the read-ahead, and releasing its jobs
+    size_t  bytes_d2d    = 0; // copied from the cache on the device
+    size_t  bytes_direct = 0; // uploaded after a direct I/O read in the foreground
+    size_t  bytes_mmap   = 0; // uploaded from the mapping (not read through direct I/O)
+    size_t  bytes_staged = 0; // uploaded from the read-ahead staging buffer
+    size_t  bytes_ra_planned = 0; // read ahead into the staging buffer and released since the last report
+    size_t  bytes_ra_used    = 0; // of which uploaded
+    int64_t n_ra_jobs    = 0; // read-ahead jobs released
+    int64_t n_ra_late    = 0; // uploads that waited for a read-ahead read
+
+    void reset() { *this = llama_moe_prefill_profile(); }
+};
+
 // keeps recently and repeatedly used experts of host-resident MoE layers in a device buffer
 // each layer has a slot map in host memory: when the scheduler copies it to the device, the copy callback uploads the missing experts
 // for small ubatches the device does both within the graph, if it implements the ops and can read the host experts
@@ -108,6 +138,26 @@ public:
 
     // issue the queued uploads, so that the reads of all of them are pipelined with their uploads
     void flush_uploads(ggml_backend_t backend);
+
+    // LLAMA_MOE_PREFILL_PROFILE=1: the counters of the large ubatch being copied, nullptr if the profile is off (the default)
+    // the caller logs and resets them after the graph is issued
+    llama_moe_prefill_profile * prefill_profile();
+
+    // LLAMA_MOE_PREFILL_READAHEAD=1 or 2 (default off): for large ubatches, read the experts of the next expert tensors from the model files into
+    // pinned staging memory while the device computes the current one, so that their uploads do not wait for the SSD
+    // readahead_begin: the copy of the host experts w to dst starts, used = the experts the ubatch selects in this layer; the uploads queued until
+    // readahead_end may be served from staging memory
+    // readahead_end: after flush_uploads, plans and starts the reads of the next tensors
+    // both do nothing if the read-ahead is off or the ubatch is small (fewer than 64 tokens, or fewer than 2 selections per expert; the next layer is read
+// before its selection is known only from 256 tokens and 8 selections per expert); an error inside them switches the read-ahead off
+    void readahead_begin(const ggml_tensor * w, const std::vector<bool> & used, int64_t n_tokens, ggml_backend_t backend);
+    void readahead_end(ggml_backend_t backend);
+    // the copy of a tensor is left by an exception: drops its pending uploads and fences the ones already issued from staging memory
+    void abort_copy(ggml_backend_t backend);
+    // the end of a graph: drops the reads that no thread has started, with or without the profile
+    void readahead_cancel() noexcept;
+    // after the graph is issued: releases the read-ahead jobs that are left (waits for the uploads from them), for the profile
+    void readahead_finish();
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 

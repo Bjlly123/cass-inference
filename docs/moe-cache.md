@@ -30,6 +30,15 @@ Closer to the limit, the page cache still holds most of the experts used in deco
 - `LLAMA_MOE_CACHE_DIRECT_IO=0` keeps the reads through mmap
 - `LLAMA_MOE_CACHE_DIRECT_IO=1` uses direct I/O for the unpinned experts whatever the model size
 
+### Large batches: profile and read-ahead
+
+A large batch (prompt processing) copies the experts of each expert tensor after the device has finished the previous one: the device waits while the host reads and uploads the experts, then the host waits while the device computes. Two variables, both off by default, measure and shorten that:
+
+- `LLAMA_MOE_PREFILL_PROFILE=1` logs one line per large batch (`moe prefill profile: ...`): the time between the copies (device compute plus the wait for it), the time to read back the selected experts, to issue the copies, and in the direct I/O reader waiting for the disk (`ssd wait`) and for the staging slots, the share of the experts that the batch selects, and the bytes copied from the cache, read with direct I/O, uploaded from the mapping and from the read-ahead.
+- `LLAMA_MOE_PREFILL_READAHEAD=1` reads the experts of the other expert tensors of the layer into pinned memory while the device computes the current one, so that their uploads come from RAM. `=2` also reads the first tensor of the next layer (all its experts that are not in the cache, before the batch has selected them). It needs direct I/O and one device, applies to batches of at least 64 tokens (256 for the next layer), and does not change what is uploaded: an upload is served from the read-ahead only if its bytes are in an extent that was read from the same place of the model file, and is read as before otherwise.
+- `LLAMA_MOE_PREFILL_READAHEAD_MIB=N` is the pinned memory of the read-ahead (default 1024, 4 buffers of one expert tensor at most, at least 2 needed).
+- `LLAMA_MOE_PREFILL_READAHEAD_VERIFY=1` compares every staged upload with the mapping before it is issued (for tests: it reads the whole mapping).
+
 ## Picking the arguments
 
 Put the script in front of your server command:
