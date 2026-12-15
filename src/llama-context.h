@@ -63,6 +63,10 @@ struct llama_context {
     // rebuild the MoE cache at a new size on the live context, see llama_moe_cache_resize
     int32_t moe_cache_resize(size_t size);
     const char * moe_cache_info();
+
+    // rebuild the memory module (KV cache, recurrent state, indexer cache) at a new capacity on the live context, keeping what is in it, see llama_context_resize_ctx
+    int32_t memory_resize(uint32_t n_ctx_new, bool dry_run);
+    const char * memory_resize_info();
     int64_t moe_cache_save_seed(const char * path);
 
     const llama_model   & get_model()   const;
@@ -366,6 +370,18 @@ private:
     size_t  moe_resize_last_before = 0;
     size_t  moe_resize_last_after  = 0;
     std::string moe_info_json;
+
+    // run-time resize of the memory module, see memory_resize
+    llama_memory_params mem_params = {};       // what the memory module was created with, kept to create it again
+    bool        mem_unusable = false;          // a resize failed down to no memory at all: decode and encode refuse until a resize succeeds
+    int64_t     mem_resizes = 0;               // successful run-time resizes
+    int64_t     mem_resize_fails = 0;          // refused or failed resizes
+    int64_t     mem_resize_last_us = 0;
+    size_t      mem_resize_last_before = 0;    // memory bytes before and after the last resize
+    size_t      mem_resize_last_after  = 0;
+    size_t      mem_resize_last_copy   = 0;    // host bytes the state took on the way
+    std::string mem_resize_last_error;
+    std::string mem_info_json;
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};

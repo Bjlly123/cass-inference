@@ -190,6 +190,7 @@ static void usage(char ** argv) {
     LOG("  -b, --backend <backend>  Run only on the given backend device\n");
     LOG("  --rpc <endpoints>        Add RPC servers (comma-separated host:port), must precede -b\n");
     LOG("  --kv-shift               Check K-shift against a decode at the shifted positions (CPU only)\n");
+    LOG("  --ctx-resize             Check the run-time resize of the context capacity against a context made at the final size (CPU only)\n");
     LOG("  -h, --help               Show this help message\n\n");
     LOG("Examples:\n");
     LOG("  %s\n", argv[0]);
@@ -1712,8 +1713,15 @@ struct kv_shift_move {
     llama_pos delta;
 };
 
-static void decode_range(llama_context * lctx, const llama_token * tokens, uint32_t n_tokens, llama_pos pos0, llama_seq_id seq_id, bool output) {
-    common_batch batch(lctx);
+// batch_in: a batch that the caller keeps (the server keeps one for the life of the context), by default a new one
+static void decode_range(llama_context * lctx, const llama_token * tokens, uint32_t n_tokens, llama_pos pos0, llama_seq_id seq_id, bool output, common_batch * batch_in = nullptr) {
+    common_batch batch_own;
+    if (batch_in == nullptr) {
+        batch_own = common_batch(lctx);
+    } else {
+        batch_in->clear();
+    }
+    common_batch & batch = batch_in != nullptr ? *batch_in : batch_own;
     for (uint32_t i = 0; i < n_tokens; i++) {
         batch.add(tokens[i], pos0 + i, seq_id, output || i == n_tokens - 1);
     }
@@ -2022,6 +2030,400 @@ static int test_kv_shift(const std::string & arch_filter, const size_t seed, con
     return n_failed == 0 ? 0 : 1;
 }
 
+static void set_env_var(const char * key, const char * value) {
+#ifdef _WIN32
+    _putenv_s(key, value ? value : "");
+#else
+    if (value) {
+        setenv(key, value, 1);
+    } else {
+        unsetenv(key);
+    }
+#endif
+}
+
+// decodes the tokens at pos0 of one sequence, every token is an output, returns the logits
+static std::vector<float> decode_logits_seq(llama_model * model, llama_context * lctx, const std::vector<llama_token> & tokens, uint32_t i0, uint32_t n, llama_pos pos0, llama_seq_id seq_id, common_batch * batch = nullptr) {
+    const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+    decode_range(lctx, tokens.data() + i0, n, pos0, seq_id, true, batch);
+    std::vector<float> ret;
+    ret.reserve((size_t) n*n_vocab);
+    for (uint32_t i = 0; i < n; i++) {
+        const float * logits_ith = llama_get_logits_ith(lctx, i);
+        ret.insert(ret.end(), logits_ith, logits_ith + n_vocab);
+    }
+    return ret;
+}
+
+// the capacity of a live context: a context made small, grown, shrunk and grown again, with two sequences in it, must decode like one that was made large
+// every step is compared with the large context (the logits of the new tokens), the refusals and the failures leave the context as it was
+static int test_ctx_resize(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity) {
+    struct user_data_t {
+        struct {
+            ggml_log_callback callback;
+            void * user_data;
+        } log_old;
+
+        int verbosity;
+
+        user_data_t(int verbosity) : verbosity(verbosity) {
+            llama_log_get(&log_old.callback, &log_old.user_data);
+        }
+    };
+    user_data_t ud(verbosity);
+
+    llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+        const user_data_t * ud = (const user_data_t *) user_data;
+        int verbosity = common_log_get_verbosity(level);
+        if (verbosity <= ud->verbosity) {
+            ud->log_old.callback(level, text, ud->log_old.user_data);
+        }
+    }, &ud);
+
+    const std::vector<llama_token> tokens = get_tokens(256, 128, seed);
+
+    size_t max_arch_name_length = 0;
+    for (const llm_arch & arch : llama_arch_all()) {
+        max_arch_name_length = std::max(max_arch_name_length, strlen(llama_arch_name(arch)));
+    }
+    const std::string template_row = "|%" + std::to_string(max_arch_name_length) + "s|%6s|%10s|%s\n";
+
+    size_t n_tests  = 0;
+    size_t n_failed = 0;
+    size_t n_swa_refused = 0;
+    size_t n_rope_refused = 0;
+    size_t n_shared_refused = 0;
+    size_t n_shift_tested = 0;
+    size_t n_copy_tested  = 0;
+    common_log_flush(common_log_main());
+    LOG(template_row.c_str(), "Model arch.", "Config", "Max NMSE", "Status");
+
+    for (const llm_arch & arch : llama_arch_all()) {
+        if (arch == LLM_ARCH_UNKNOWN || !arch_matches(arch_filter, arch) || !arch_supported(arch)) {
+            continue;
+        }
+        if (arch == LLM_ARCH_EAGLE3 || arch == LLM_ARCH_DFLASH || arch == LLM_ARCH_GEMMA4_ASSISTANT) {
+            continue;
+        }
+        const bool encode = arch == LLM_ARCH_T5 || arch == LLM_ARCH_COHERE_ASR_V2 || arch == LLM_ARCH_DREAM || arch == LLM_ARCH_LLADA || arch == LLM_ARCH_LLADA_MOE || arch == LLM_ARCH_RND1;
+        if (encode) {
+            continue;
+        }
+        for (bool moe : {false, true}) {
+            if (moe && !moe_implemented(arch)) {
+                continue;
+            }
+            if (!moe && moe_mandatory(arch)) {
+                continue;
+            }
+            const char * config_name = moe ? "MoE" : "Dense";
+
+            gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe, 4);
+            if (arch == LLM_ARCH_BAILINGMOE3) {
+                GGML_ASSERT(gguf_remove_key(gguf_ctx.get(), "bailingmoe3.kda.safe_gate") >= 0);
+            }
+
+            llama_model_ptr model;
+            try {
+                model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {});
+            } catch (const std::exception & err) {
+                LOG(template_row.c_str(), llama_arch_name(arch), config_name, "", "\033[1;31mERROR\033[0m (model load)");
+                n_tests++;
+                n_failed++;
+                continue;
+            }
+
+            const auto make_ctx = [&](uint32_t n_ctx, bool swa_full = true) {
+                llama_context_params ctx_params = llama_context_default_params();
+                ctx_params.swa_full        = swa_full;
+                ctx_params.n_ctx           = n_ctx;
+                ctx_params.n_threads       = 4;
+                ctx_params.n_threads_batch = 4;
+                ctx_params.n_ubatch        = 64;
+                ctx_params.n_seq_max       = 2;
+                ctx_params.kv_unified      = true;
+                return llama_context_ptr(llama_init_from_model(model.get(), ctx_params));
+            };
+
+            ud.verbosity = LOG_LEVEL_OUTPUT;
+            llama_context_ptr ref(make_ctx(1024));
+            llama_context_ptr cur(make_ctx(256));
+            ud.verbosity = verbosity;
+            if (!ref || !cur || llama_get_memory(ref.get()) == nullptr) {
+                LOG(template_row.c_str(), llama_arch_name(arch), config_name, "", "\033[1;33mSKIP\033[0m (context)");
+                continue;
+            }
+
+            n_tests++;
+            std::string status = "\033[1;32mOK\033[0m";
+            double worst = 0.0;
+            bool ok = true;
+            const auto fail = [&](const std::string & what) {
+                if (ok) {
+                    status = "\033[1;31mFAIL\033[0m (" + what + ")";
+                }
+                ok = false;
+            };
+
+            try {
+                llama_model * m = model.get();
+                // the batch of the context under test lives across the resizes, as the one of the server does: it must follow the memory when it is replaced
+                common_batch batch_cur(cur.get());
+                // one step: the same tokens go to both contexts, the logits must agree
+                const auto step = [&](const char * name, uint32_t i0, uint32_t n, llama_pos pos0, llama_seq_id seq_id) {
+                    const std::vector<float> a = decode_logits_seq(m, ref.get(), tokens, i0, n, pos0, seq_id);
+                    const std::vector<float> b = decode_logits_seq(m, cur.get(), tokens, i0, n, pos0, seq_id, &batch_cur);
+                    const double e = nmse(a, b);
+                    worst = std::max(worst, std::isnan(e) ? 1.0 : e);
+                    if (!(e <= 1e-6)) {
+                        fail(std::string(name) + " logits");
+                    }
+                };
+                const auto resize = [&](const char * name, uint32_t n_ctx, int32_t want, uint32_t want_n_ctx, int32_t want_check = 99) {
+                    // the refusals and the failures log errors on purpose, shown with -v 4
+                    ud.verbosity = verbosity >= LOG_LEVEL_INFO ? verbosity : LOG_LEVEL_OUTPUT;
+                    const int32_t check = llama_context_resize_ctx_check(cur.get(), n_ctx);
+                    const int32_t got   = llama_context_resize_ctx(cur.get(), n_ctx);
+                    ud.verbosity = verbosity;
+                    if (got != want) {
+                        fail(std::string(name) + " status " + std::to_string(got));
+                    }
+                    if (check != (want_check != 99 ? want_check : (want == 1 ? 1 : want == 0 ? 0 : (want == -1 ? -1 : 1)))) {
+                        fail(std::string(name) + " check " + std::to_string(check));
+                    }
+                    if (llama_n_ctx(cur.get()) != want_n_ctx) {
+                        fail(std::string(name) + " n_ctx " + std::to_string(llama_n_ctx(cur.get())));
+                    }
+                };
+
+                // a model whose graph reads n_ctx (the rope factors of phi3 depend on it) decodes differently at 256 and at 1024 before any resize
+                // that is not a matter of the resize: the comparison would only be of the two sizes, so it is skipped
+                {
+                    const std::vector<float> a = decode_logits_seq(m, ref.get(), tokens, 0, 40, 0, 0);
+                    const std::vector<float> b = decode_logits_seq(m, cur.get(), tokens, 0, 40, 0, 0, &batch_cur);
+                    if (!(nmse(a, b) <= 1e-6)) {
+                        // the logits depend on n_ctx (the long/short rope factors of phi3 do): a resize across that size must be refused, the cached keys would not match the later ones
+                        const int32_t chk_rope = llama_context_resize_ctx_check(cur.get(), 1024);
+                        LOG("%s: logits depend on n_ctx, resize check 256 -> 1024 = %d\n", llama_arch_name(arch), chk_rope);
+                        if (arch == LLM_ARCH_PHI3 && chk_rope != -1) {
+                            fail("a resize across the rope factors was not refused");
+                            throw std::runtime_error("rope factors");
+                        }
+                        throw std::underflow_error("n_ctx dependent");
+                    }
+                }
+                // a model that picks other rope factors at 1024 than at 256 (the long/short factors around n_ctx_orig_yarn) must refuse this grow, the cached keys would not match the later ones
+                // nothing else stands in the way of this grow, so a refusal here is that one; the context is left as it was and goes on
+                if (llama_context_resize_ctx_check(cur.get(), 1024) == -1) {
+                    ud.verbosity = LOG_LEVEL_OUTPUT;
+                    const int32_t got = llama_context_resize_ctx(cur.get(), 1024);
+                    ud.verbosity = verbosity;
+                    if (got != -1 || llama_n_ctx(cur.get()) != 256) {
+                        fail("rope factors: status " + std::to_string(got));
+                    }
+                    // it goes on from the state it had (the other context uses the other factors, so the logits are not compared)
+                    decode_range(cur.get(), tokens.data() + 40, 20, 40, 0, true, &batch_cur);
+                    n_rope_refused++;
+                    if (!ok) {
+                        throw std::runtime_error("the refused context did not go on");
+                    }
+                    throw std::underflow_error("rope factors");
+                }
+                step("s1 seq1", 20, 32, 0, 1);
+                resize("grow", 1024, 1, 1024);
+                step("s2 seq0", 40, 20, 40, 0);
+                step("s2 seq1", 52, 12, 32, 1);
+                resize("same", 1024, 0, 1024);
+                resize("shrink", 256, 1, 256);
+                step("s3 seq0", 60, 30, 60, 0);
+                resize("grow2", 512, 1, 512);
+                step("s4 seq1", 64, 16, 44, 1);
+                // the sequences hold 90 + 60 positions: 330 with the next step, which does not fit in 256
+                step("s5 seq0", 90, 100, 90, 0);
+                step("s5 seq1", 80, 60, 60, 1);
+                resize("shrink below the cells in use", 256, -1, 512);
+                step("s6 seq0", 190, 8, 190, 0);
+                step("s6 seq1", 140, 8, 120, 1);
+                // the context was not touched by the refusal, and nothing is lost by a refusal of zero
+                resize("zero", 0, -1, 512);
+                step("s7 seq0", 198, 4, 198, 0);
+
+                // a failure after the new memory is built, in the reserve of the compute buffers: the old memory (never released) takes over again with its state
+                set_env_var("LLAMA_CTX_RESIZE_FAIL", "reserve");
+                resize("injected failure restores", 1024, -2, 512);
+                set_env_var("LLAMA_CTX_RESIZE_FAIL", nullptr);
+                step("s8 seq0", 202, 6, 202, 0);
+                step("s8 seq1", 148, 6, 128, 1);
+                // the new memory cannot be allocated: refused, the context is exactly as it was (the dry run says it would try)
+                set_env_var("LLAMA_CTX_RESIZE_FAIL", "alloc");
+                resize("allocation failure leaves the context", 1024, -1, 512, 1);
+                set_env_var("LLAMA_CTX_RESIZE_FAIL", nullptr);
+                step("s8a seq0", 208, 4, 208, 0);
+                step("s8a seq1", 154, 4, 134, 1);
+                // the reserve fails for the new memory and again on the way back: the old memory is in place with its state, the next decode reserves the compute buffers
+                set_env_var("LLAMA_CTX_RESIZE_FAIL", "reserve2");
+                resize("two reserve failures", 1024, -2, 512);
+                set_env_var("LLAMA_CTX_RESIZE_FAIL", nullptr);
+                step("s8b seq0", 212, 4, 212, 0);
+                step("s8b seq1", 158, 4, 138, 1);
+                // and the next resize works
+                resize("grow after the failure", 1024, 1, 1024);
+                step("s9 seq0", 216, 6, 216, 0);
+                step("s9 seq1", 162, 6, 142, 1);
+
+                // a sequence that is removed and filled again, as the server does when a new prompt takes a slot, right after a resize
+                llama_memory_seq_rm(llama_get_memory(ref.get()), 1, -1, -1);
+                llama_memory_seq_rm(llama_get_memory(cur.get()), 1, -1, -1);
+                step("s10 new seq1", 100, 24, 0, 1);
+                resize("shrink after a removal", 512, 1, 512);
+                llama_memory_seq_rm(llama_get_memory(ref.get()), 0, -1, -1);
+                llama_memory_seq_rm(llama_get_memory(cur.get()), 0, -1, -1);
+                step("s11 new seq0", 130, 24, 0, 0);
+                step("s11 seq1", 124, 4, 24, 1);
+
+                // the counters
+                {
+                    const std::string info = llama_context_resize_info(cur.get());
+                    if (info.find("\"resizes\":5") == std::string::npos || info.find("\"usable\":true") == std::string::npos) {
+                        fail("info " + info);
+                    }
+                }
+
+                // a shift that is still pending (seq_add after seq_rm, as a context shift does) when the resize comes: the resize applies it first, as decode does,
+                // so the next tokens continue like those of the context that decoded after the shift
+                if (llama_memory_can_shift(llama_get_memory(cur.get())) && llama_memory_can_shift(llama_get_memory(ref.get()))) {
+                    for (llama_context * c : { ref.get(), cur.get() }) {
+                        llama_memory_t mem = llama_get_memory(c);
+                        llama_memory_seq_rm (mem, 1, 4, 8);
+                        llama_memory_seq_add(mem, 1, 8, -1, -4);
+                    }
+                    resize("grow with a pending shift", 1024, 1, 1024);
+                    step("s12 seq1", 130, 4, 24, 1);
+                    step("s12 seq0", 134, 4, 24, 0);
+                    n_shift_tested++;
+                }
+            } catch (const std::underflow_error & err) {
+                n_tests--;
+                LOG(template_row.c_str(), llama_arch_name(arch), config_name, "", strcmp(err.what(), "rope factors") == 0 ?
+                    "\033[1;33mSKIP\033[0m (rope factors depend on n_ctx: the grow is refused)" : "\033[1;33mSKIP\033[0m (the logits depend on n_ctx)");
+                continue;
+            } catch (const std::exception & err) {
+                ok = false;
+                status = std::string("\033[1;31mERROR\033[0m (") + err.what() + ")";
+            }
+
+            // a prompt copied into a second sequence shares its cells: the resize is refused (nothing changes) and both sequences go on, or, for a memory that
+            // does not share cells (purely recurrent), it works
+            if (ok) {
+                try {
+                    llama_context_ptr c3(make_ctx(256));
+                    decode_range(c3.get(), tokens.data(), 16, 0, 0, true);
+                    llama_memory_seq_cp(llama_get_memory(c3.get()), 0, 1, -1, -1);
+                    ud.verbosity = LOG_LEVEL_OUTPUT;
+                    const int32_t chk = llama_context_resize_ctx_check(c3.get(), 512);
+                    const int32_t s2  = llama_context_resize_ctx(c3.get(), 512);
+                    ud.verbosity = verbosity;
+                    if (chk != s2 || (s2 != -1 && s2 != 1)) {
+                        fail("shared cells: check " + std::to_string(chk) + ", status " + std::to_string(s2));
+                    } else if (llama_n_ctx(c3.get()) != (s2 == 1 ? 512u : 256u)) {
+                        fail("shared cells: n_ctx " + std::to_string(llama_n_ctx(c3.get())));
+                    }
+                    n_shared_refused += s2 == -1 ? 1 : 0;
+                    decode_range(c3.get(), tokens.data() + 16, 4, 16, 0, true);
+                    decode_range(c3.get(), tokens.data() + 16, 4, 16, 1, true);
+                } catch (const std::exception & err) {
+                    ok = false;
+                    status = std::string("\033[1;31mERROR\033[0m (") + err.what() + ")";
+                }
+            }
+
+            // a copy of a sequence into another stream (kv_unified off) moves the cells at once and queues the copy of the data for the next update:
+            // a resize that comes before the next decode applies the copy first, so the copied sequence continues like the one of a context that was not resized
+            if (ok) {
+                try {
+                    llama_context_params p5 = llama_context_default_params();
+                    p5.n_ctx           = 512;
+                    p5.n_threads       = 4;
+                    p5.n_threads_batch = 4;
+                    p5.n_ubatch        = 64;
+                    p5.n_seq_max       = 2;
+                    p5.kv_unified      = false;
+                    ud.verbosity = LOG_LEVEL_OUTPUT;
+                    llama_context_ptr r5(llama_init_from_model(model.get(), p5));
+                    llama_context_ptr c5(llama_init_from_model(model.get(), p5));
+                    ud.verbosity = verbosity;
+                    if (r5 && c5 && llama_get_memory(r5.get()) != nullptr && llama_get_memory(c5.get()) != nullptr) {
+                        for (llama_context * c : { r5.get(), c5.get() }) {
+                            decode_range(c, tokens.data(), 16, 0, 0, true);
+                            llama_memory_seq_cp(llama_get_memory(c), 0, 1, -1, -1);
+                        }
+                        ud.verbosity = verbosity >= LOG_LEVEL_INFO ? verbosity : LOG_LEVEL_OUTPUT;
+                        const int32_t s5 = llama_context_resize_ctx(c5.get(), 1024);
+                        ud.verbosity = verbosity;
+                        if (s5 == 1) {
+                            const std::vector<float> a = decode_logits_seq(model.get(), r5.get(), tokens, 16, 4, 16, 1);
+                            const std::vector<float> b = decode_logits_seq(model.get(), c5.get(), tokens, 16, 4, 16, 1);
+                            const double e = nmse(a, b);
+                            worst = std::max(worst, std::isnan(e) ? 1.0 : e);
+                            if (!(e <= 1e-6)) {
+                                fail("copy between streams before the resize: logits");
+                            }
+                            n_copy_tested++;
+                        } else if (s5 != -1) {
+                            fail("copy between streams before the resize: status " + std::to_string(s5));
+                        }
+                    }
+                } catch (const std::exception & err) {
+                    ok = false;
+                    status = std::string("\033[1;31mERROR\033[0m (") + err.what() + ")";
+                }
+            }
+
+            // a sliding-window cache that is smaller than the context is refused, whatever else is true
+            if (ok && llama_model_n_swa(model.get()) > 0) {
+                try {
+                    llama_context_ptr c4(make_ctx(256, false));
+                    if (c4 && llama_get_memory(c4.get()) != nullptr) {
+                        decode_range(c4.get(), tokens.data(), 16, 0, 0, true);
+                        ud.verbosity = LOG_LEVEL_OUTPUT;
+                        const int32_t c4chk = llama_context_resize_ctx_check(c4.get(), 512);
+                        const int32_t s4 = llama_context_resize_ctx(c4.get(), 512);
+                        ud.verbosity = verbosity;
+                        // the window cache is reduced when the model has a sliding window: refused, nothing changed (the dry run agrees)
+                        if (s4 != c4chk || (s4 != -1 && s4 != 1) || llama_n_ctx(c4.get()) != (s4 == 1 ? 512u : 256u)) {
+                            fail("sliding-window cache: check " + std::to_string(c4chk) + ", status " + std::to_string(s4));
+                        }
+                        n_swa_refused += s4 == -1 ? 1 : 0;
+                        decode_range(c4.get(), tokens.data() + 16, 4, 16, 0, true);
+                    }
+                } catch (const std::exception & err) {
+                    ok = false;
+                    status = std::string("\033[1;31mERROR\033[0m (") + err.what() + ")";
+                }
+            }
+
+            if (!ok) {
+                n_failed++;
+            }
+            char worst_str[16];
+            snprintf(worst_str, sizeof(worst_str), "%.2e", worst);
+            LOG(template_row.c_str(), llama_arch_name(arch), config_name, worst_str, status.c_str());
+        }
+    }
+
+    LOG("refusals: sliding-window cache %zu, rope factors %zu, shared cells %zu; resized with a pending shift: %zu, with a pending copy between streams: %zu\n", n_swa_refused, n_rope_refused, n_shared_refused, n_shift_tested, n_copy_tested);
+    if (n_tests == 0) {
+        LOG("Summary: no tests executed\n");
+    } else if (n_failed == 0) {
+        LOG("Summary: all %zu test(s) passed\n", n_tests);
+    } else {
+        LOG("Summary: %zu test(s) executed, %zu failed\n", n_tests, n_failed);
+    }
+
+    llama_log_set(ud.log_old.callback, ud.log_old.user_data);
+    return n_failed == 0 ? 0 : 1;
+}
+
 static bool add_rpc_devices(const std::string & endpoints) {
     ggml_backend_reg_t rpc_reg = ggml_backend_reg_by_name("RPC");
     if (rpc_reg == nullptr) {
@@ -2061,6 +2463,7 @@ int main(int argc, char ** argv) {
     std::string out;
     const char * target_backend = nullptr;
     bool kv_shift = false;
+    bool ctx_resize = false;
 
     int verbosity = LOG_LEVEL_ERROR;
 
@@ -2140,6 +2543,8 @@ int main(int argc, char ** argv) {
             }
         } else if (strcmp(argv[i], "--kv-shift") == 0) {
             kv_shift = true;
+        } else if (strcmp(argv[i], "--ctx-resize") == 0) {
+            ctx_resize = true;
         } else {
             LOG_ERR("%s: unknown argument: %s\n", __func__, argv[i]);
             usage(argv);
@@ -2160,6 +2565,9 @@ int main(int argc, char ** argv) {
         }
         if (kv_shift) {
             return test_kv_shift(arch_filter, seed, stdev, verbosity);
+        }
+        if (ctx_resize) {
+            return test_ctx_resize(arch_filter, seed, stdev, verbosity);
         }
         return test_backends(arch_filter, seed, stdev, verbosity, target_backend);
     } catch (const std::exception & err) {

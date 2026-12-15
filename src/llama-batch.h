@@ -118,7 +118,11 @@ struct llama_batch_ext {
     const size_t n_embd_inp_enc;   // encoder embd row width (e.g. eagle3/dflash extracted features)
     const size_t n_embd_state;     // state embd row width, 0 if the context takes no state
     const llama_seq_id n_seq_max;  // max number of sequences
-    llama_memory_i * mem;          // memory for position inference
+    // memory for position inference
+    // a batch made for a context asks the context for it each time, the memory of a context can be replaced (llama_context_resize_ctx)
+    llama_context  * ctx_src = nullptr;
+    llama_memory_i * mem_fixed = nullptr;
+    llama_memory_i * get_mem() const { return ctx_src ? llama_get_memory(ctx_src) : mem_fixed; }
     const llama_token n_vocab;     // max token ID that we accept
     const size_t n_pos_per_embd;
 

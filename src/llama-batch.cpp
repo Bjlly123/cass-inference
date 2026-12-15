@@ -66,7 +66,7 @@ bool llama_batch_allocr::init(
         return false;
     }
 
-    const llama_memory_i * mem = batch_inp.mem;
+    const llama_memory_i * mem = batch_inp.get_mem();
 
     //
     // determine the content types of the batch
@@ -1296,7 +1296,8 @@ llama_batch_ext::llama_batch_ext(llama_context * ctx) :
         n_embd_inp_enc(llama_get_model(ctx)->hparams.n_embd_inp_enc()),
         n_embd_state(llama_batch_ext_select_n_embd_state(ctx->get_cparams().ctx_type, llama_get_model(ctx)->hparams)),
         n_seq_max(llama_n_seq_max(ctx)),
-        mem(llama_get_memory(ctx)),
+        ctx_src(ctx),
+        mem_fixed(nullptr),
         n_vocab(llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)))),
         n_pos_per_embd(llama_get_model(ctx)->hparams.n_pos_per_embd()) {
     clear();
@@ -1315,7 +1316,8 @@ llama_batch_ext::llama_batch_ext(
         n_embd_inp_enc(n_embd_inp_enc),
         n_embd_state(0),
         n_seq_max(n_seq_max),
-        mem(mem),
+        ctx_src(nullptr),
+        mem_fixed(mem),
         n_vocab(n_vocab),
         n_pos_per_embd(n_pos_per_embd) {
     clear();
@@ -1637,7 +1639,7 @@ void llama_batch_compat::init(llama_batch_ext & dst, const llama_batch & batch_i
     // auto-generates positions locally when batch_inp.pos is null, continuing from memory
     std::vector<llama_pos> pos_next(batch_ext->n_seq_max);
     for (llama_seq_id s = 0; s < (llama_seq_id) batch_ext->n_seq_max; ++s) {
-        pos_next[s] = llama_memory_seq_pos_max(batch_ext->mem, s) + 1; // assume next pos
+        pos_next[s] = llama_memory_seq_pos_max(batch_ext->get_mem(), s) + 1; // assume next pos
     }
 
     for (int32_t i = 0; i < batch_inp.n_tokens; ++i) {

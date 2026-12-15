@@ -251,6 +251,7 @@ struct server_task {
     // used by SERVER_TASK_TYPE_MOE_CACHE
     int64_t moe_cache_mib = 0; // new size of the cache in MiB (0 = remove it)
     bool moe_cache_save_seed = false;  // write the seed file instead of resizing
+    int64_t ctx_n = 0;                 // > 0: set the context capacity to this many tokens instead (POST /moe-cache {"n_ctx": N})
     std::string moe_cache_seed_path;   // the file, from the environment of the server
 
     // used by SERVER_TASK_TYPE_SET_LORA

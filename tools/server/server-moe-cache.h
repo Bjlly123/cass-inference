@@ -61,6 +61,8 @@ struct server_moe_cache_request {
     std::string message;                          // set when !ok
     int64_t    mib = 0;                           // the requested size, set when ok and not save_seed
     bool       save_seed = false;                 // {"save_seed": true}: write the seed file named at startup (LLAMA_MOE_CACHE_SEED_FILE), set when ok
+    bool       ctx_resize = false;                // {"n_ctx": N}: set the context capacity to N tokens, set when ok
+    int64_t    n_ctx = 0;                         // the requested capacity in tokens, set when ctx_resize
 };
 
 // checks a POST /moe-cache request, in this order:
@@ -69,13 +71,16 @@ struct server_moe_cache_request {
 //   - the body must be {"mib": N} with N an integer >= 0, or {"save_seed": true} when the server has a seed file (seed_file, from the environment at startup; without one the key is ignored as it always was)
 //     the body never names a path: a request cannot make the server write anywhere but the file its operator chose
 //   - N must not exceed the ceiling (ceiling_mib), the token is not a grant to grow the cache past it
+//   - or, when ctx_ceiling_tokens > 0, {"n_ctx": N} with N an integer >= 1 and not above ctx_ceiling_tokens, and no other size in the body (a request changes one thing)
+//     with ctx_ceiling_tokens <= 0 the key is not looked at, as before it existed
 inline server_moe_cache_request server_moe_cache_check_post(
         bool endpoint_enabled,
         const std::string & env_token,
         const std::map<std::string, std::string> & headers,
         const std::string & body,
         int64_t ceiling_mib,
-        const std::string & seed_file = "") {
+        const std::string & seed_file = "",
+        int64_t ctx_ceiling_tokens = 0) {
     server_moe_cache_request out;
     auto fail = [&out](error_type type, const char * message) {
         out.ok      = false;
@@ -108,6 +113,22 @@ inline server_moe_cache_request server_moe_cache_check_post(
         }
         out.ok        = true;
         out.save_seed = true;
+        return out;
+    }
+    if (ctx_ceiling_tokens > 0 && parsed.is_object() && parsed.contains("n_ctx")) {
+        if (parsed.contains("mib")) {
+            return fail(ERROR_TYPE_INVALID_REQUEST, "a request sets either \"mib\" or \"n_ctx\", not both");
+        }
+        if (!parsed.at("n_ctx").is_number_integer() || parsed.at("n_ctx").get<int64_t>() < 1) {
+            return fail(ERROR_TYPE_INVALID_REQUEST, "\"n_ctx\" must be a whole number of tokens, at least 1");
+        }
+        const int64_t n_ctx = parsed.at("n_ctx").get<int64_t>();
+        if (n_ctx > ctx_ceiling_tokens) {
+            return fail(ERROR_TYPE_PERMISSION, "resize refused: above the ceiling (LLAMA_CTX_RESIZE_MAX, default the launch context size)");
+        }
+        out.ok         = true;
+        out.ctx_resize = true;
+        out.n_ctx      = n_ctx;
         return out;
     }
     if (!parsed.is_object() || !parsed.contains("mib") || !parsed.at("mib").is_number_integer() || parsed.at("mib").get<int64_t>() < 0) {

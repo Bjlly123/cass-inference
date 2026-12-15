@@ -1214,6 +1214,28 @@ static void test_moe_cache_post(testing & t) {
     }
     t.assert_true("0 removes the cache", check(true, "s3cret", good, "{\"mib\":0}").ok);
     t.assert_true("exactly the ceiling is accepted", check(true, "s3cret", good, "{\"mib\":4096}").ok);
+    {
+        // the context capacity: {"n_ctx": N}, with its own ceiling in tokens (the key is not looked at without one)
+        auto ctx = [&](const std::map<std::string, std::string> & headers, const std::string & b, int64_t ceiling = 16384) {
+            return server_moe_cache_check_post(true, "s3cret", headers, b, 4096, "", ceiling);
+        };
+        const auto r = ctx(good, "{\"n_ctx\": 8192}");
+        t.assert_true("n_ctx is accepted", r.ok && r.ctx_resize && r.n_ctx == 8192 && !r.save_seed);
+        t.assert_true("n_ctx at the ceiling is accepted", ctx(good, "{\"n_ctx\":16384}").ok);
+        t.assert_true("n_ctx above the ceiling refuses", ctx(good, "{\"n_ctx\":16385}").type == ERROR_TYPE_PERMISSION && !ctx(good, "{\"n_ctx\":16385}").ok);
+        t.assert_true("n_ctx needs the token", !ctx(none, "{\"n_ctx\": 8192}").ok && ctx(wrong, "{\"n_ctx\": 8192}").type == ERROR_TYPE_PERMISSION);
+        t.assert_true("n_ctx is not a resize of the cache", ctx(good, "{\"n_ctx\": 8192}").mib == 0);
+        t.assert_true("a resize of the cache is not a context resize", !ctx(good, "{\"mib\": 2048}").ctx_resize && ctx(good, "{\"mib\": 2048}").ok);
+        for (const char * bad : { "{\"n_ctx\": 0}", "{\"n_ctx\": -4}", "{\"n_ctx\": 1.5}", "{\"n_ctx\": \"8192\"}", "{\"n_ctx\": null}", "{\"n_ctx\": 18446744073709551615}",
+                                  "{\"n_ctx\": 8192, \"mib\": 1024}", "{\"mib\": 1024, \"n_ctx\": 8192}" }) {
+            const auto b = ctx(good, bad);
+            t.assert_true(std::string("invalid n_ctx refused: ") + bad, !b.ok && b.type == ERROR_TYPE_INVALID_REQUEST);
+        }
+        // without a ceiling the key is not looked at: the body has no "mib", so it is the old error
+        const auto off = ctx(good, "{\"n_ctx\": 8192}", 0);
+        t.assert_true("n_ctx without a ceiling is the old refusal", !off.ok && off.type == ERROR_TYPE_INVALID_REQUEST);
+        t.assert_true("n_ctx next to save_seed is refused", !server_moe_cache_check_post(true, "s3cret", good, "{\"save_seed\": true, \"n_ctx\": 8192}", 4096, "seed.bin", 16384).ok);
+    }
 
     {
         const auto r = check(false, "s3cret", good, body);

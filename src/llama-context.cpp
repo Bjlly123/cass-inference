@@ -1,4 +1,5 @@
 #include "llama-context.h"
+#include "llama-ctx-resize.h"
 
 #include "ggml.h"
 #include "llama-arch.h"
@@ -7,6 +8,16 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-memory.h"
+#include "llama-kv-cache.h"
+#include "llama-kv-cache-iswa.h"
+#include "llama-kv-cache-dsa.h"
+#include "llama-kv-cache-dsa-iswa.h"
+#include "llama-kv-cache-dsv4.h"
+#include "llama-kv-cache-msa.h"
+#include "llama-memory-hybrid.h"
+#include "llama-memory-hybrid-idx.h"
+#include "llama-memory-hybrid-iswa.h"
+#include "llama-memory-recurrent.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -542,6 +553,7 @@ llama_context::llama_context(
             /*.no_alloc  =*/ model.no_alloc(),
         };
 
+        mem_params = params_mem;
         memory.reset(model.create_memory(params_mem, cparams));
     }
 
@@ -1923,6 +1935,11 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
         return -1;
     }
 
+    if (mem_unusable) {
+        LLAMA_LOG_ERROR("%s: a context resize failed and the context has no memory, resize the context again first\n", __func__);
+        return -1;
+    }
+
     if (batch_inp.tokens.empty()) {
         LLAMA_LOG_ERROR("%s: n_tokens == 0\n", __func__);
         return -1;
@@ -2187,6 +2204,11 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
 int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (moe_cache_unusable) {
         LLAMA_LOG_ERROR("%s: a MoE cache resize failed and the context has no scheduler, resize the cache again first\n", __func__);
+        return -1;
+    }
+
+    if (mem_unusable) {
+        LLAMA_LOG_ERROR("%s: a context resize failed and the context has no memory, resize the context again first\n", __func__);
         return -1;
     }
 
@@ -2981,6 +3003,10 @@ int32_t llama_context::moe_cache_resize(size_t size) {
     bool teardown_started = false;
     bool run_done = false;
     try {
+        if (mem_unusable) {
+            LLAMA_LOG_ERROR("%s: MoE cache resize refused: a context resize failed and the context has no memory, resize the context again first\n", __func__);
+            return -1;
+        }
         const char * trace = std::getenv("LLAMA_MOE_CACHE_TRACE");
         // an unusable context has no scheduler: a request for its current size (0) is still a resize
         const auto verdict = llama_moe_resize_check(moe_cache_capable && !model.no_alloc(), moe_cache_unusable ? SIZE_MAX : cparams.moe_cache_size,
@@ -4570,6 +4596,407 @@ size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq
     return io.n_bytes();
 }
 
+
+//
+// run-time resize of the memory module
+//
+
+// whether a cell of the memory may be visible to more than one sequence (llama_memory_seq_cp of a prompt into several sequences)
+// the KV caches are scanned cell by cell; a recurrent memory has one cell per sequence whatever its capacity, so it does not count; a memory type that is not known here says yes (the safe answer)
+static bool llama_ctx_resize_cells_shared(const llama_memory_i * mem, uint32_t n_seq_max);
+
+static bool llama_ctx_resize_kv_shared(const llama_kv_cache * kv, uint32_t n_seq_max) {
+    if (kv == nullptr) {
+        return false;
+    }
+    std::vector<uint32_t> seen;
+    for (llama_seq_id s = 0; s < (llama_seq_id) n_seq_max; ++s) {
+        const uint32_t stream = kv->get_stream(s);
+        if (std::find(seen.begin(), seen.end(), stream) != seen.end()) {
+            continue;
+        }
+        seen.push_back(stream);
+        const llama_kv_cells & cells = kv->get_cells(s);
+        for (uint32_t i = 0; i < cells.size(); ++i) {
+            if (!cells.is_empty(i) && cells.seq_count(i) > 1) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool llama_ctx_resize_cells_shared(const llama_memory_i * mem, uint32_t n_seq_max) {
+    const auto kv = [&](const llama_kv_cache * c) { return llama_ctx_resize_kv_shared(c, n_seq_max); };
+    // llama_memory_hybrid_idx derives from llama_memory_hybrid: it is asked first
+    if (auto * m = dynamic_cast<const llama_memory_hybrid_idx *>(mem)) {
+        return kv(m->get_mem_attn()) || kv(m->get_mem_idx());
+    }
+    if (auto * m = dynamic_cast<const llama_memory_hybrid *>(mem)) {
+        return kv(m->get_mem_attn());
+    }
+    if (auto * m = dynamic_cast<const llama_memory_hybrid_iswa *>(mem)) {
+        return llama_ctx_resize_cells_shared(m->get_mem_attn(), n_seq_max);
+    }
+    if (dynamic_cast<const llama_memory_recurrent *>(mem) != nullptr) {
+        return false;
+    }
+    if (auto * m = dynamic_cast<const llama_kv_cache *>(mem)) {
+        return kv(m);
+    }
+    if (auto * m = dynamic_cast<const llama_kv_cache_iswa *>(mem)) {
+        return kv(m->get_base()) || kv(m->get_swa());
+    }
+    if (auto * m = dynamic_cast<const llama_kv_cache_dsa *>(mem)) {
+        return kv(m->get_mla()) || kv(m->get_lid());
+    }
+    if (auto * m = dynamic_cast<const llama_kv_cache_dsa_iswa *>(mem)) {
+        return llama_ctx_resize_cells_shared(m->get_dsa(), n_seq_max) || kv(m->get_swa());
+    }
+    if (auto * m = dynamic_cast<const llama_kv_cache_msa *>(mem)) {
+        return kv(m->get_base()) || kv(m->get_idx());
+    }
+    if (auto * m = dynamic_cast<const llama_kv_cache_dsv4 *>(mem)) {
+        return llama_ctx_resize_cells_shared(m->get_raw(), n_seq_max) || kv(m->get_csa()) || kv(m->get_hca()) || kv(m->get_lid());
+    }
+    return true;
+}
+
+// rebuild the memory module (KV cache, recurrent state, indexer cache) at a new capacity on the live context, between two decodes
+// what is in the memory goes to a host copy (the state of each sequence, the same bytes as llama_state_seq_get_data), a module of the new size is created WHILE THE OLD ONE IS STILL THERE
+// and the state is read into it; only then are the graphs and the scheduler released, the new module takes over and the compute buffers are reserved for it, and last the old module is freed
+// the old and the new module exist together for a moment: the extra VRAM is the size of the KV cache, not more
+// if the new module cannot be created or cannot hold the state, nothing has been touched (-1). if the compute buffers for it cannot be reserved, the old module (which was never released, with its state) is put back (-2)
+// returns 1 = resized, 0 = the capacity is already this size, -1 = refused or the new module could not be allocated (nothing changed), -2 = failed after the swap and the previous capacity is back with its state
+//   -3 and -4 (the previous capacity back but empty, no memory at all) were returned by an earlier version that released the old module first; this version does not return them, callers still handle them
+// dry_run only decides: 1 = a resize would be tried, 0 = the capacity is already this size, -1 = it would be refused, nothing is touched
+// not thread-safe with decode: the caller runs it between two decodes. no exception leaves this function
+// what does not survive: the rollback snapshots of a recurrent state (n_rs_seq, the state is restored as the current one) and the cell layout (the cells of each sequence are placed again in order)
+// refused (-1): the new size would select other rope factors (long/short around n_ctx_orig_yarn), a sliding-window cache that is smaller than the context (swa_full off), and cells shared by several sequences
+// (a prompt copied to several sequences): the per-sequence copy would turn one shared cell into one cell for each sequence
+// the cells in use are bounded by the highest position + 1 of each sequence: a model whose tokens share a position (2D image positions) can use more cells than that, and then a shrink that does not fit
+// is not refused by the check but fails while the state is read into the new module, which is refused as well (-1, nothing changed)
+// a context whose memory is read by another context (the draft of an assistant model) cannot be seen from here: the caller must not resize the target then (the server checks llama_get_ctx_other of its draft)
+int32_t llama_context::memory_resize(uint32_t n_ctx_req, bool dry_run) {
+    const uint32_t n_ctx_old     = cparams.n_ctx;
+    const uint32_t n_ctx_seq_old = cparams.n_ctx_seq;
+
+    auto fail = [this](int32_t status, const std::string & why) {
+        mem_resize_fails++;
+        mem_resize_last_error = why;
+        LLAMA_LOG_ERROR("llama_context::memory_resize: context resize failed (%s), status %d\n", why.c_str(), status);
+        return status;
+    };
+
+    try {
+        auto bytes_of = [](const llama_memory_ptr & m) -> size_t {
+            size_t n = 0;
+            try {
+                if (m) {
+                    for (const auto & [buft, sz] : m->memory_breakdown()) {
+                        GGML_UNUSED(buft);
+                        n += sz;
+                    }
+                }
+            } catch (...) {
+                n = 0;
+            }
+            return n;
+        };
+
+        llama_ctx_resize_input in;
+        in.has_memory    = memory != nullptr || mem_unusable;
+        in.no_alloc      = model.no_alloc();
+        in.optimizer     = opt_ctx != nullptr;
+        // only a draft head of an assistant model keeps a pointer into the memory of the context it was made for
+        in.shared_memory = model.arch == LLM_ARCH_GEMMA4_ASSISTANT;
+        in.causal        = cparams.causal_attn;
+        in.unified       = cparams.kv_unified;
+        in.unusable      = mem_unusable;
+        in.n_ctx_cur     = cparams.n_ctx;
+        in.n_seq_max     = cparams.n_seq_max;
+        in.n_batch       = cparams.n_batch;
+        in.n_ctx_req     = n_ctx_req;
+        in.n_ctx_seq_cur = cparams.n_ctx_seq;
+        in.n_ctx_orig_yarn = model.hparams.n_ctx_orig_yarn;
+        // get_rope_factors(): a layer without a fixed frequency tensor picks the long or the short factors by n_ctx_seq > n_ctx_orig_yarn
+        for (const auto & layer : model.layers) {
+            if (layer.rope_freqs == nullptr && (layer.rope_long != nullptr || layer.rope_short != nullptr)) {
+                in.rope_factors = true;
+                break;
+            }
+        }
+        // the sliding-window cache of an iSWA memory has the size min(n_ctx_seq, n_swa*n_seq + n_ubatch) unless swa_full is on: it does not follow the capacity
+        in.swa_reduced   = model.hparams.swa_type != LLAMA_SWA_TYPE_NONE && !mem_params.swa_full;
+        if (memory) {
+            uint32_t n_populated = 0;
+            for (llama_seq_id s = 0; s < (llama_seq_id) cparams.n_seq_max; ++s) {
+                const int64_t used = (int64_t) memory->seq_pos_max(s) + 1;
+                in.used.push_back(used);
+                n_populated += used > 0 ? 1 : 0;
+            }
+            // a cell can only be shared when two sequences hold cells; a memory type that cannot say answers yes
+            in.cells_shared = n_populated > 1 && llama_ctx_resize_cells_shared(memory.get(), cparams.n_seq_max);
+        }
+
+        if (moe_cache_unusable) {
+            if (dry_run) {
+                mem_resize_last_error = "a MoE cache resize failed and the context has no scheduler, resize the cache again first";
+                return -1;
+            }
+            return fail(-1, "refused: a MoE cache resize failed and the context has no scheduler, resize the cache again first");
+        }
+
+        const auto plan = llama_ctx_resize_check(in);
+        if (plan.verdict == LLAMA_CTX_RESIZE_SAME) {
+            return 0;
+        }
+        if (dry_run) {
+            if (plan.verdict != LLAMA_CTX_RESIZE_GO) {
+                mem_resize_last_error = llama_ctx_resize_verdict_text(plan.verdict);
+            }
+            return plan.verdict == LLAMA_CTX_RESIZE_GO ? 1 : -1;
+        }
+        if (plan.verdict != LLAMA_CTX_RESIZE_GO) {
+            return fail(-1, llama_ctx_resize_verdict_text(plan.verdict));
+        }
+
+        const int64_t t0 = ggml_time_us();
+        synchronize();
+
+        // pending updates of the memory (a K-shift of seq_add or seq_div, a deferred copy of seq_cp between streams) are applied first, as decode does:
+        // the state that is saved holds the new positions, and the keys in the buffer are still rotated for the old ones until the update runs
+        // if an update cannot be applied the resize is refused: the state would be wrong in the new memory, which has nothing pending
+        // init_update() hands the queued copies between streams over to the context it returns, so the memory is not asked before the update: a context
+        // dropped without being applied would lose them. The update runs first (it does nothing when nothing is pending), then the memory is asked once
+        if (memory) {
+            try {
+                sched_reserve();
+                memory_update(false);
+            } catch (...) {
+                sched_need_reserve = true;
+                throw;
+            }
+            const auto mctx = memory->init_update(this, false);
+            if (mctx == nullptr || mctx->get_status() != LLAMA_MEMORY_STATUS_NO_UPDATE) {
+                return fail(-1, "refused: the memory has pending updates (a shift or a copy of a sequence) that could not be applied");
+            }
+        }
+
+        const size_t before = bytes_of(memory);
+
+        // the state of every sequence in host memory, written once and read as often as needed
+        // one sequence at a time, as the prompt cache of the server does: that form does not depend on the size of the memory (the state of the whole memory
+        // of a model with compressed caches does)
+        // (the host writer takes its tensor data when it is destroyed, so it lives in a scope of its own)
+        std::vector<std::pair<llama_seq_id, std::vector<uint8_t>>> host;
+        size_t host_bytes = 0;
+        if (memory) {
+            for (llama_seq_id sid = 0; sid < (llama_seq_id) cparams.n_seq_max; ++sid) {
+                if (memory->seq_pos_max(sid) < 0) {
+                    continue;
+                }
+                llama_io_write_dummy sizer(false);
+                memory->state_write(sizer, sid, 0);
+                std::vector<uint8_t> bytes(sizer.n_bytes());
+                {
+                    llama_io_write_host w(bytes.data(), bytes.size());
+                    memory->state_write(w, sid, 0);
+                    if (w.n_bytes() != bytes.size()) {
+                        return fail(-1, "the state of a sequence has a different size on the second pass");
+                    }
+                }
+                host_bytes += bytes.size();
+                host.emplace_back(sid, std::move(bytes));
+            }
+        }
+        mem_resize_last_copy = host_bytes;
+
+        // LLAMA_CTX_RESIZE_FAIL makes the resize fail at one step, to test the way back (a test hook, off when unset):
+        //   alloc    the new module cannot be allocated: refused, nothing changed
+        //   reserve  the compute buffers of the new module cannot be reserved: the old module is put back
+        //   reserve2 the same, and the compute buffers of the old module cannot be reserved on the way back either: the next decode reserves them
+        //   (a number is accepted as before: 1 = reserve, 2 or more = reserve2; the earlier results -3 and -4 no longer exist)
+        enum { HOOK_NONE, HOOK_ALLOC, HOOK_RESERVE, HOOK_RESERVE2 } hook = HOOK_NONE;
+        if (const char * inj = std::getenv("LLAMA_CTX_RESIZE_FAIL")) {
+            if (std::strcmp(inj, "alloc") == 0) {
+                hook = HOOK_ALLOC;
+            } else if (std::strcmp(inj, "reserve") == 0 || std::strcmp(inj, "1") == 0) {
+                hook = HOOK_RESERVE;
+            } else if (std::strcmp(inj, "reserve2") == 0 || std::atoi(inj) >= 2) {
+                hook = HOOK_RESERVE2;
+            }
+        }
+
+        // 1. the new module is allocated and filled while the old module, the scheduler and the graphs are alive and untouched
+        //    the price is that the old and the new module exist together for a moment: the extra is the size of the KV cache
+        //    if anything fails here nothing of the context has changed (refused, -1)
+        llama_memory_ptr mem_new;
+        {
+            std::string err;
+            try {
+                if (hook == HOOK_ALLOC) {
+                    throw std::runtime_error("injected failure (LLAMA_CTX_RESIZE_FAIL)");
+                }
+                llama_cparams cp = cparams;
+                cp.n_ctx     = plan.sizes.n_ctx;
+                cp.n_ctx_seq = plan.sizes.n_ctx_seq;
+                mem_new.reset(model.create_memory(mem_params, cp));
+                if (!mem_new) {
+                    err = "the memory module could not be created";
+                } else {
+                    for (const auto & [sid, bytes] : host) {
+                        llama_io_read_host rd(bytes.data(), bytes.size());
+                        mem_new->state_read(rd, sid, 0);
+                        if (rd.n_bytes() != bytes.size()) {
+                            err = "the saved state of a sequence was not read completely";
+                            break;
+                        }
+                    }
+                }
+            } catch (const std::exception & e) {
+                err = e.what();
+            } catch (...) {
+                err = "unknown error";
+            }
+            if (!err.empty()) {
+                mem_new.reset();
+                return fail(-1, "refused: the new capacity could not be allocated or take the state (" + err + "), the context is unchanged");
+            }
+        }
+
+        // 2. the graphs and the scheduler refer to tensors of the old module: they go first. then the new module takes over and the compute buffers are reserved for it
+        //    the old module is kept until that has worked
+        const auto release_graphs = [&]() {
+            for (auto & r : gf_res_prev) {
+                r->reset();
+            }
+            gf_res_reserve->reset();
+            gf_res_prev_active = nullptr;
+            sched.reset();
+            sched_need_reserve = true;
+        };
+        release_graphs();
+
+        llama_memory_ptr mem_old = std::move(memory);
+        memory = std::move(mem_new);
+        cparams.n_ctx     = plan.sizes.n_ctx;
+        cparams.n_ctx_seq = plan.sizes.n_ctx_seq;
+        // sched_reserve() turns pipeline parallelism off when the compute buffers do not fit with it: that is not part of the capacity and goes back with the old one
+        const bool pipeline_parallel_old = cparams.pipeline_parallel;
+
+        std::string err;
+        bool installed = false;
+        try {
+            if (hook == HOOK_RESERVE || hook == HOOK_RESERVE2) {
+                throw std::runtime_error("injected failure (LLAMA_CTX_RESIZE_FAIL)");
+            }
+            sched_reserve();
+            installed = true;
+        } catch (const std::exception & e) {
+            err = e.what();
+        } catch (...) {
+            err = "unknown error";
+        }
+
+        if (installed) {
+            // from here on there is no way back: nothing below may throw out of this block (the log can, it is guarded)
+            mem_old.reset();
+            mem_unusable = false;
+            mem_resizes++;
+            mem_resize_last_error.clear();
+            mem_resize_last_us     = ggml_time_us() - t0;
+            mem_resize_last_before = before;
+            mem_resize_last_after  = bytes_of(memory);
+            try {
+                LLAMA_LOG_INFO("%s: context resized: n_ctx %u -> %u (n_ctx_seq %u -> %u), memory %.2f -> %.2f MiB, %.2f MiB of state kept, %.1f ms\n", __func__,
+                    n_ctx_old, cparams.n_ctx, n_ctx_seq_old, cparams.n_ctx_seq, before/1048576.0, mem_resize_last_after/1048576.0, host_bytes/1048576.0, mem_resize_last_us/1000.0);
+                if (cparams.pipeline_parallel != pipeline_parallel_old) {
+                    LLAMA_LOG_WARN("%s: pipeline parallelism was turned off for the compute buffers of the new capacity\n", __func__);
+                }
+            } catch (...) {
+            }
+            return 1;
+        }
+
+        // 3. the way back: the old module was never released, so its state is intact, only its compute buffers have to be reserved again
+        //    sched_reserve() clears its flag before it allocates: a context that failed in it has to reserve again before it is used
+        release_graphs();
+        memory = std::move(mem_old);
+        cparams.n_ctx     = n_ctx_old;
+        cparams.n_ctx_seq = n_ctx_seq_old;
+        cparams.pipeline_parallel = pipeline_parallel_old;
+        std::string err_back;
+        try {
+            if (hook == HOOK_RESERVE2) {
+                throw std::runtime_error("injected failure (LLAMA_CTX_RESIZE_FAIL)");
+            }
+            sched_reserve();
+        } catch (const std::exception & e) {
+            err_back = e.what();
+        } catch (...) {
+            err_back = "unknown error";
+        }
+        if (!err_back.empty()) {
+            // the memory and its state are the old ones; the compute buffers are reserved by the next decode (which fails the same way if the device has no room)
+            release_graphs();
+        }
+        mem_resize_last_us     = ggml_time_us() - t0;
+        mem_resize_last_before = before;
+        mem_resize_last_after  = bytes_of(memory);
+        return fail(-2, "the new capacity could not be installed (" + err + "), the previous one is back with its state" +
+                (err_back.empty() ? std::string() : " (its compute buffers will be reserved by the next decode: " + err_back + ")"));
+    } catch (const std::exception & e) {
+        // before the teardown, or while composing a message: the state is whatever the code above left, it is only usable with a memory
+        mem_resize_fails++;
+        try { mem_resize_last_error = e.what(); } catch (...) {}
+        if (!memory) {
+            mem_unusable = true;
+            sched_need_reserve = true;
+        }
+        return memory ? -1 : -4;
+    } catch (...) {
+        mem_resize_fails++;
+        if (!memory) {
+            mem_unusable = true;
+            sched_need_reserve = true;
+        }
+        return memory ? -1 : -4;
+    }
+}
+
+// the state of the context capacity as JSON, the numbers are integers; the string is valid until the next call
+const char * llama_context::memory_resize_info() {
+    try {
+        size_t bytes = 0;
+        if (memory) {
+            for (const auto & [buft, sz] : memory->memory_breakdown()) {
+                GGML_UNUSED(buft);
+                bytes += sz;
+            }
+        }
+        std::string json = "{\"usable\":";
+        json += mem_unusable ? "false" : "true";
+        json += ",\"n_ctx\":" + std::to_string(cparams.n_ctx);
+        json += ",\"n_ctx_seq\":" + std::to_string(cparams.n_ctx_seq);
+        json += ",\"n_seq_max\":" + std::to_string(cparams.n_seq_max);
+        json += ",\"kv_unified\":" + std::string(cparams.kv_unified ? "true" : "false");
+        json += ",\"memory_bytes\":" + std::to_string(bytes);
+        json += ",\"resizes\":" + std::to_string(mem_resizes);
+        json += ",\"failed\":" + std::to_string(mem_resize_fails);
+        json += ",\"last_us\":" + std::to_string(mem_resize_last_us);
+        json += ",\"last_before_bytes\":" + std::to_string(mem_resize_last_before);
+        json += ",\"last_after_bytes\":" + std::to_string(mem_resize_last_after);
+        json += ",\"last_state_bytes\":" + std::to_string(mem_resize_last_copy);
+        json += ",\"last_error\":";
+        llama_json_append_string(json, mem_resize_last_error.c_str());
+        json += "}";
+        mem_info_json = std::move(json);
+    } catch (...) {
+        mem_info_json = "{\"usable\":false,\"error\":\"out of memory\"}";
+    }
+    return mem_info_json.c_str();
+}
 //
 // perf
 //
@@ -5141,6 +5568,27 @@ bool llama_get_causal_attn(const llama_context * ctx) {
 
 void llama_synchronize(llama_context * ctx) {
     ctx->synchronize();
+}
+
+int32_t llama_context_resize_ctx(llama_context * ctx, uint32_t n_ctx) {
+    // no exception crosses the C API
+    try {
+        return ctx->memory_resize(n_ctx, false);
+    } catch (...) {
+        return -4;
+    }
+}
+
+int32_t llama_context_resize_ctx_check(llama_context * ctx, uint32_t n_ctx) {
+    try {
+        return ctx->memory_resize(n_ctx, true);
+    } catch (...) {
+        return -1;
+    }
+}
+
+const char * llama_context_resize_info(llama_context * ctx) {
+    return ctx->memory_resize_info();
 }
 
 int32_t llama_moe_cache_resize(llama_context * ctx, size_t size) {

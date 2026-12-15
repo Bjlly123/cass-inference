@@ -1114,9 +1114,13 @@ public:
     std::mutex  mutex_moe_info;
     std::string moe_info_json = "{\"loaded\":false}";
 
+    // n_ctx when the model was loaded: the default ceiling of POST /moe-cache {"n_ctx": N}, read by the HTTP threads (set once before they run)
+    int32_t n_ctx_launch = 0;
+
     void moe_info_refresh() noexcept {
         try {
-            std::string s = ctx_tgt != nullptr ? std::string("{\"loaded\":true,\"moe_cache\":") + llama_moe_cache_info(ctx_tgt) + "}"
+            std::string s = ctx_tgt != nullptr ? std::string("{\"loaded\":true,\"moe_cache\":") + llama_moe_cache_info(ctx_tgt) + ",\"context\":" + llama_context_resize_info(ctx_tgt) +
+                                                 (ctx_dft != nullptr ? std::string(",\"context_draft\":") + llama_context_resize_info(ctx_dft) : std::string()) + "}"
                                                : std::string("{\"loaded\":false}");
             std::lock_guard<std::mutex> lock(mutex_moe_info);
             moe_info_json = std::move(s);
@@ -1394,6 +1398,16 @@ private:
         }
 
         n_ctx = llama_n_ctx(ctx_tgt);
+        n_ctx_launch = n_ctx;
+        {
+            const char * grow = std::getenv("LLAMA_CTX_AUTOGROW");
+            ctx_autogrow = grow != nullptr && *grow != '\0' && std::atoi(grow) != 0;
+            const char * max = std::getenv("LLAMA_CTX_RESIZE_MAX");
+            ctx_resize_max = max != nullptr ? std::min<int64_t>((int64_t) std::atoll(max), (int64_t) UINT32_MAX) : 0;
+            if (ctx_autogrow) {
+                SRV_INF("context auto-grow is on: up to %lld tokens (LLAMA_CTX_RESIZE_MAX)\n", (long long) std::max<int64_t>(ctx_resize_max, n_ctx_launch));
+            }
+        }
 
         add_bos_token = llama_vocab_get_add_bos(vocab);
 
@@ -2214,7 +2228,8 @@ private:
         }
 
         // if context shifting is disabled, make sure that we don't run out of context
-        if (!params_base.ctx_shift && slot.prompt.n_tokens() + 1 >= slot.n_ctx) {
+        // (with LLAMA_CTX_AUTOGROW the context grows before the next decode instead, see try_ctx_autogrow)
+        if (!params_base.ctx_shift && slot.prompt.n_tokens() + 1 >= slot.n_ctx && !ctx_can_grow(slot)) {
             slot.truncated      = true;
             slot.stop           = STOP_TYPE_LIMIT;
             slot.has_next_token = false;
@@ -3452,6 +3467,10 @@ private:
                             n_processing_slots++;
                         }
                     }
+                    if (task.ctx_n > 0) {
+                        handle_ctx_resize(task, n_processing_slots);
+                        break;
+                    }
                     if (task.moe_cache_save_seed) {
                         // the file is the one the operator named at startup, the request carries no path
                         const int64_t n_bytes = llama_moe_cache_save_seed(ctx_tgt, task.moe_cache_seed_path.c_str());
@@ -3489,6 +3508,222 @@ private:
         }
 
         return true;
+    }
+
+    // set the capacity of the context to n_new tokens (total), keeping what the slots hold, see llama_context_resize_ctx
+    // the draft context (multi-token prediction) has a memory of its own and gets the same size; if it cannot, the target goes back to the size it had
+    // afterwards the slots and the prompt cache limit use the new size; when a state was lost the cached prompts are dropped
+    // the caller makes sure that no slot is processing (between two decodes, the sequences are idle)
+    // returns 1 resized, 0 same size, -1 refused (nothing changed, reason says why), -2 failed and the old size is back with its state,
+    //   -3 failed and the old size is back but empty, -4 failed and a context has no memory (it cannot decode until a resize succeeds),
+    //   or the draft could not follow the target and the target could not go back: the two contexts have different sizes (reported as -4 with state_lost, slot sizes follow the smaller)
+    // when the state is lost every slot that was processing ends with an error (it must not go on from an empty context) and the cached prompts are dropped
+    int ctx_resize_apply(uint32_t n_new, std::string & reason, int & status_dft, bool & state_lost) {
+        int status = -1;
+        status_dft = 0;
+        state_lost = false;
+        const int32_t n_ctx_old = (int32_t) llama_n_ctx(ctx_tgt);
+
+        // the ceiling is on the size that is built (the request is rounded up to a multiple of 256, and to a multiple of the pool size without a unified pool)
+        if (ctx_padded_size(n_new) > ctx_resize_ceiling() && ctx_padded_size(n_new) > n_ctx_old) {
+            reason = "refused: the size rounds up to " + std::to_string(ctx_padded_size(n_new)) + " tokens, above the ceiling (LLAMA_CTX_RESIZE_MAX)";
+            return -1;
+        }
+
+        // decide for both contexts first, so that a refusal changes nothing
+        const int32_t chk     = llama_context_resize_ctx_check(ctx_tgt, n_new);
+        const int32_t chk_dft = ctx_dft != nullptr ? llama_context_resize_ctx_check(ctx_dft, n_new) : 0;
+        if (chk < 0 || chk_dft < 0) {
+            const json info = json::parse_no_throw(llama_context_resize_info(chk < 0 ? ctx_tgt : ctx_dft));
+            reason = std::string(chk < 0 ? "refused: " : "refused by the draft context: ") + info.value("last_error", std::string("the context cannot be resized"));
+            return -1;
+        }
+        if (chk == 0 && chk_dft == 0) {
+            return 0;
+        }
+
+        SRV_INF("context resize to %lld tokens (n_ctx %d)\n", (long long) n_new, n_ctx_old);
+        status = llama_context_resize_ctx(ctx_tgt, n_new);
+        if (status >= 0 && ctx_dft != nullptr) {
+            status_dft = llama_context_resize_ctx(ctx_dft, n_new);
+            if (status_dft < 0) {
+                // the target goes back to its size, with the state it holds now
+                const int32_t back = llama_context_resize_ctx(ctx_tgt, (uint32_t) n_ctx_old);
+                reason = "the draft context could not be resized (status " + std::to_string(status_dft) + "), the target context " + (back >= 0 ? "went back to its size" : "could not go back to its size");
+                if (back < 0 && llama_n_ctx(ctx_tgt) != llama_n_ctx(ctx_dft)) {
+                    // the target kept the new size and the draft the old one: they cannot be told apart from a lost state, the slots use the smaller size until a resize makes them equal
+                    ctx_sizes_differ = true;
+                    status = -4;
+                    reason += " (target " + std::to_string(llama_n_ctx(ctx_tgt)) + " tokens, draft " + std::to_string(llama_n_ctx(ctx_dft)) + " tokens: the contexts have different sizes)";
+                } else {
+                    status = status_dft <= -3 || back <= -3 ? std::min(status_dft, back) : -2;
+                }
+            } else {
+                ctx_sizes_differ = false; // both contexts were given the requested size
+            }
+        }
+        if (status < 0 && reason.empty()) {
+            reason = json::parse_no_throw(llama_context_resize_info(ctx_tgt)).value("last_error", std::string("failed"));
+        }
+        state_lost = status <= -3 || status_dft <= -3;
+
+        if (state_lost) {
+            for (server_slot & slot : slots) {
+                if (slot.is_processing()) {
+                    // a request that was generating would go on from an empty context: it ends here
+                    send_error(slot, "the context was rebuilt and its state was lost: " + reason, ERROR_TYPE_SERVER);
+                    slot.release();
+                }
+                // the cells that the cached prompts stand for are gone: they would be taken for processed
+                slot.prompt_clear();
+            }
+        }
+
+        // what depends on the capacity
+        n_ctx = (int32_t) llama_n_ctx(ctx_tgt);
+        for (server_slot & slot : slots) {
+            slot.n_ctx = n_ctx_slot();
+        }
+        if (prompt_cache) {
+            prompt_cache->limit_tokens = n_ctx;
+        }
+        moe_info_refresh();
+        return status;
+    }
+
+    // POST /moe-cache {"n_ctx": N}: runs on the main loop, only when no slot is processing (the sequences are idle, and nothing is generated while the memory is rebuilt)
+    void handle_ctx_resize(const server_task & task, int n_processing_slots) {
+        const json before = json::parse_no_throw(llama_context_resize_info(ctx_tgt));
+        const json before_dft = ctx_dft != nullptr ? json::parse_no_throw(llama_context_resize_info(ctx_dft)) : json();
+        const int32_t n_ctx_old = (int32_t) llama_n_ctx(ctx_tgt);
+        int status = -1;
+        std::string reason;
+        int status_dft = 0;
+        bool state_lost = false;
+        const bool busy = n_processing_slots > 0;
+
+        if (busy) {
+            reason = "busy: a slot is processing a request, resize when the server is idle";
+        } else if (task.ctx_n > (int64_t) UINT32_MAX) {
+            reason = "n_ctx is too large for this build";
+        } else {
+            status = ctx_resize_apply((uint32_t) task.ctx_n, reason, status_dft, state_lost);
+        }
+
+        auto res = std::make_unique<server_task_result_moe_cache>();
+        res->id = task.id;
+        res->data = {
+            { "ctx_resize",       true },
+            { "status",           status },
+            { "reason",           reason },
+            { "state_lost",       state_lost },
+            { "busy",             busy },
+            { "slots_processing", n_processing_slots },
+            { "n_ctx",            n_ctx },
+            { "n_ctx_slot",       n_ctx_slot() },
+            { "before",           before },
+            { "after",            json::parse_no_throw(llama_context_resize_info(ctx_tgt)) },
+        };
+        if (ctx_dft != nullptr) {
+            res->data["draft"] = {
+                { "status", status_dft },
+                { "before", before_dft },
+                { "after",  json::parse_no_throw(llama_context_resize_info(ctx_dft)) },
+            };
+        }
+        SRV_INF("context resize to %lld tokens: status %d, n_ctx %d -> %d%s%s\n", (long long) task.ctx_n, status, n_ctx_old, n_ctx,
+                reason.empty() ? "" : ", ", reason.c_str());
+        queue_results.send(std::move(res));
+    }
+
+    // LLAMA_CTX_AUTOGROW=1 (off by default): a request that does not fit in the capacity is given room instead of being refused or shifted out
+    // the capacity goes to the larger of twice its size and what the request needs, up to the ceiling (LLAMA_CTX_RESIZE_MAX, or the size at launch, which means never)
+    // only between two decodes and only when no other slot is processing: the other sequences are idle then
+    // returns true if the slot has the room now (its n_ctx is the new one)
+    bool ctx_autogrow = false;
+    int64_t ctx_resize_max = 0;
+    bool ctx_sizes_differ = false; // the target and the draft context were left at different sizes by a failed resize: the slots use the smaller one
+
+    // the ceiling of the total capacity in tokens: LLAMA_CTX_RESIZE_MAX or the size at launch, at most what 32 bits hold
+    int64_t ctx_resize_ceiling() const {
+        return std::min<int64_t>(std::max<int64_t>(ctx_resize_max, n_ctx_launch), (int64_t) UINT32_MAX);
+    }
+
+    // the size llama_context_resize_ctx builds for a request of n tokens: padded to 256, and without a unified pool each sequence gets a padded part (the rules of the context constructor)
+    int64_t ctx_padded_size(int64_t n) const {
+        const auto pad256 = [](int64_t x) { return (x + 255) / 256 * 256; };
+        const int64_t n_seq = std::max<int64_t>(1, (int64_t) llama_n_seq_max(ctx_tgt));
+        const bool unified = n_seq <= 1 || llama_n_ctx(ctx_tgt) == llama_n_ctx_seq(ctx_tgt);
+        int64_t res = pad256(n);
+        if (!unified) {
+            res = pad256(res / n_seq) * n_seq;
+        }
+        return res;
+    }
+
+    // the largest size that is built from a request of at most c tokens and is not above c
+    int64_t ctx_round_down(int64_t c) const {
+        const int64_t n_seq = std::max<int64_t>(1, (int64_t) llama_n_seq_max(ctx_tgt));
+        const bool unified = n_seq <= 1 || llama_n_ctx(ctx_tgt) == llama_n_ctx_seq(ctx_tgt);
+        return unified ? c / 256 * 256 : (c / n_seq) / 256 * 256 * n_seq;
+    }
+
+    // the most that a slot can hold whatever the capacity: the training context of the model and --kv-unified-per-slot (see n_ctx_slot)
+    int64_t ctx_slot_cap() const {
+        int64_t cap = llama_model_n_ctx_train(model_tgt);
+        if (params_base.kv_unified_per_slot > 0) {
+            cap = std::min<int64_t>(cap, params_base.kv_unified_per_slot);
+        }
+        return cap;
+    }
+
+    // whether a slot that runs out of room is expected to be given some: a larger capacity would raise its n_ctx, and no other slot is processing
+    // (a hope only: try_ctx_autogrow can still be refused or fail, and the slot then stops at the limit in pre_decode)
+    bool ctx_can_grow(const server_slot & slot) const {
+        if (!ctx_autogrow || n_ctx >= ctx_round_down(ctx_resize_ceiling()) || slot.n_ctx >= ctx_slot_cap()) {
+            return false;
+        }
+        for (const server_slot & other : slots) {
+            if (other.id != slot.id && other.is_processing()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool try_ctx_autogrow(server_slot & slot, int64_t n_needed) {
+        if (!ctx_autogrow || n_needed <= slot.n_ctx) {
+            return n_needed <= slot.n_ctx;
+        }
+        // growing the capacity does not raise n_ctx of a slot that is at the cap of the model or of --kv-unified-per-slot; the size asked for is bounded by the cap below
+        const int64_t cap = ctx_slot_cap();
+        if (slot.n_ctx >= cap) {
+            return false;
+        }
+        const int64_t ceiling = ctx_round_down(ctx_resize_ceiling());
+        if (n_ctx >= ceiling) {
+            return false;
+        }
+        for (const server_slot & other : slots) {
+            if (other.id != slot.id && other.is_processing()) {
+                return false;
+            }
+        }
+        // total tokens: a unified pool is shared by the slots, otherwise every sequence has its own part
+        const int64_t per_seq   = llama_n_ctx_seq(ctx_tgt);
+        const int64_t n_pools   = per_seq > 0 ? std::max<int64_t>(1, (int64_t) n_ctx / per_seq) : 1;
+        const int64_t want_seq  = std::min<int64_t>(cap, std::max<int64_t>(2*per_seq, n_needed));
+        const int64_t target    = std::min<int64_t>(ceiling, want_seq * n_pools);
+        if (target <= n_ctx) {
+            return false;
+        }
+        std::string reason;
+        int status_dft = 0;
+        bool state_lost = false;
+        const int status = ctx_resize_apply((uint32_t) target, reason, status_dft, state_lost);
+        SLT_INF(slot, "context grown for a request of %lld tokens: status %d, n_ctx %d%s%s\n", (long long) n_needed, status, n_ctx, reason.empty() ? "" : ", ", reason.c_str());
+        // a slot that was processing and is not any more was ended with an error by ctx_resize_apply: the caller checks slot.is_processing()
+        return status >= 0 && slot.is_processing() && n_needed <= slot.n_ctx;
     }
 
     void iterate(std::vector<server_slot> & slots, std::function<void(server_slot &)> callback) {
@@ -3855,6 +4090,25 @@ private:
                 return;
             }
             if (slot.state == SLOT_STATE_GENERATING && slot.prompt.n_tokens() + 1 >= slot.n_ctx) {
+                // opt-in elastic capacity: give the slot room instead of shifting the context out or stopping
+                if (try_ctx_autogrow(slot, (int64_t) slot.prompt.n_tokens() + 2)) {
+                    return;
+                }
+                if (!slot.is_processing()) {
+                    // the state was lost in the attempt and the slot was ended with an error
+                    return;
+                }
+                if (!params_base.ctx_shift && ctx_autogrow) {
+                    // the growth was refused or failed: the same end as without auto-grow, the context is full (process_token left the stop to the growth)
+                    slot.truncated      = true;
+                    slot.stop           = STOP_TYPE_LIMIT;
+                    slot.has_next_token = false;
+                    SLT_DBG(slot, "stopped due to running out of context capacity (no growth), prompt.n_tokens() = %d, n_ctx = %d\n", slot.prompt.n_tokens(), slot.n_ctx);
+                    slot.print_timings();
+                    send_final_response(slot);
+                    slot.release();
+                    return;
+                }
                 if (!params_base.ctx_shift) {
                     // this check is redundant (for good)
                     // we should never get here, because generation should already stopped in process_token()
@@ -4141,6 +4395,13 @@ private:
                         if (slot.task->need_logits() && !llama_get_memory(ctx_tgt) && slot.task->type != SERVER_TASK_TYPE_DECISION) {
                             send_error(slot, "the current context does not support logits computation. skipping", ERROR_TYPE_SERVER);
                             slot.release();
+                            return;
+                        }
+
+                        // opt-in elastic capacity: a request that does not fit gets room first (the checks below then see the new size)
+                        try_ctx_autogrow(slot, (int64_t) slot.task->n_tokens() + std::max<int64_t>(0, (int64_t) slot.task->params.n_predict) + 1);
+                        if (!slot.is_processing()) {
+                            // the state was lost in the attempt and the slot was ended with an error
                             return;
                         }
 
@@ -5136,6 +5397,10 @@ private:
 
         if (params_base.kv_unified_per_slot > 0) {
             res = std::min(res, params_base.kv_unified_per_slot);
+        }
+
+        if (ctx_sizes_differ && ctx_dft != nullptr) {
+            res = std::min<int>(res, llama_n_ctx_seq(ctx_dft));
         }
 
         return std::min(res, llama_model_n_ctx_train(model_tgt));
@@ -6795,10 +7060,13 @@ void server_routes::init_routes() {
     const size_t moe_cache_ceiling = params.moe_cache_max_size > 0 ? params.moe_cache_max_size : params.moe_cache_size;
     // the seed file of POST {"save_seed": true}: only the operator can name it, and the same variable seeds the cache at the next start
     const std::string moe_cache_seed_file = []() { const char * v = std::getenv("LLAMA_MOE_CACHE_SEED_FILE"); return std::string(v ? v : ""); }();
-    this->post_moe_cache = [this, moe_cache_token, moe_cache_ceiling, moe_cache_seed_file](const server_http_req & req) {
+    // POST {"n_ctx": N} sets the context capacity in tokens, with the same token and the endpoint flag; the ceiling is LLAMA_CTX_RESIZE_MAX, or the size at launch if that is not set (or smaller)
+    const int64_t ctx_resize_max_env = []() { const char * v = std::getenv("LLAMA_CTX_RESIZE_MAX"); return v != nullptr ? std::min<int64_t>((int64_t) std::atoll(v), (int64_t) UINT32_MAX) : (int64_t) 0; }();
+    this->post_moe_cache = [this, moe_cache_token, moe_cache_ceiling, moe_cache_seed_file, ctx_resize_max_env](const server_http_req & req) {
         // never wakes a sleeping server: the endpoint cannot be combined with idle sleep, and a refused request must not load the model
         auto res = create_response(true);
-        const auto check = server_moe_cache_check_post(params.endpoint_moe_cache, moe_cache_token, req.headers, req.body, (int64_t) (moe_cache_ceiling/(1024*1024)), moe_cache_seed_file);
+        const auto check = server_moe_cache_check_post(params.endpoint_moe_cache, moe_cache_token, req.headers, req.body, (int64_t) (moe_cache_ceiling/(1024*1024)), moe_cache_seed_file,
+            std::max<int64_t>(ctx_resize_max_env, ctx_server.n_ctx_launch));
         if (!check.ok) {
             res->error(format_error_response(check.message, check.type));
             return res;
@@ -6808,6 +7076,7 @@ void server_routes::init_routes() {
             server_task task(SERVER_TASK_TYPE_MOE_CACHE);
             task.id = rd.get_new_id();
             task.moe_cache_mib = check.mib;
+            task.ctx_n = check.ctx_resize ? check.n_ctx : 0;
             task.moe_cache_save_seed = check.save_seed;
             task.moe_cache_seed_path = moe_cache_seed_file;
             rd.post_task(std::move(task)); // normal priority: resizes run in arrival order and never overtake one another
@@ -6825,9 +7094,16 @@ void server_routes::init_routes() {
         json data = result->to_json();
         if (data.value("status", 0) < 0) {
             // the context was left with the previous cache or without one, the state is in the response
-            json err = format_error_response(data.value("save_seed", false) ? "MoE cache seed file could not be written (no cache, or the file could not be written)" :
+            const bool is_ctx = data.value("ctx_resize", false);
+            json err = format_error_response(is_ctx ? "context resize refused or failed: " + data.value("reason", std::string("see status")) :
+                data.value("save_seed", false) ? "MoE cache seed file could not be written (no cache, or the file could not be written)" :
                 "MoE cache resize failed, see \"after\" for the state of the cache", ERROR_TYPE_SERVER);
             err["moe_cache"] = data;
+            if (is_ctx && data.value("busy", false)) {
+                // not a failure: the server is processing a request, the caller may retry when it is idle
+                err["code"] = 409;
+                err["type"] = "conflict_error";
+            }
             res->error(err);
             return res;
         }

@@ -1143,6 +1143,32 @@ extern "C" {
     // and is not necessary to call it explicitly in most cases
     LLAMA_API void llama_synchronize(struct llama_context * ctx);
 
+    // [EXPERIMENTAL] Change the capacity of a live context (the size of its memory: KV cache, recurrent state and indexer cache), between two decodes
+    // n_ctx is the total number of tokens, as in llama_context_params::n_ctx (rounded up to a multiple of 256; with one KV pool per sequence it is split among the sequences)
+    // What is in the memory is kept: the state of every sequence goes to a host copy, a memory of the new size is created while the old one is still there and gets the state,
+    // so the next llama_decode continues as if the context had been created at the new size (cells are compacted in order; the rollback snapshots of a recurrent state are not kept)
+    // The old and the new memory exist together for a moment (the extra is the size of the KV cache, plus the host copy); the compute buffers are reserved again for the new size, then the old memory is freed
+    // If the new memory cannot be created or cannot be given the state, nothing has changed (-1). If the compute buffers cannot be reserved, the old memory (never released, with its state) is put back (-2)
+    // Refused, with nothing changed: a size below what the sequences use (their highest position + 1, summed over the sequences when the KV pool is shared), a size below n_batch,
+    // a model that was loaded without allocation, a context with an initialized optimizer, a draft context that shares the memory of another context (Gemma 4 assistant),
+    // a size that selects other rope factors than the cached keys were made with (long/short factors around the original training context), a sliding-window cache that is not full size
+    // (swa_full off), and cells that are shared by several sequences (a prompt copied with llama_memory_seq_cp into more than one sequence)
+    // llama_get_memory() handles taken before a call that returns 1 or -2 are invalid afterwards: get the handle again
+    // For a draft context made from this one (multi-token prediction), resize both to the same size; the caller serializes this with llama_decode and with llama_moe_cache_resize
+    // Returns 1 = resized, 0 = the capacity is already this size, -1 = refused or the new memory could not be created (nothing changed),
+    //   -2 = failed after the swap and the previous capacity is back with its state (its compute buffers are reserved by the next decode if they could not be at once); no exception is thrown
+    //   (-3 and -4, the previous capacity back but empty and no memory at all, were results of an earlier design that released the old memory first; this version does not return them, a caller should still treat them as a lost state)
+    // A shrink is refused up front when the highest positions of the sequences do not fit; a model whose tokens share a position can still fail to take the state into the smaller memory, and is then refused (-1)
+    // A context whose memory another context reads (the draft context of an assistant model, llama_get_ctx_other) must not be resized by itself: the owner of both checks that
+    LLAMA_API int32_t llama_context_resize_ctx(struct llama_context * ctx, uint32_t n_ctx);
+
+    // [EXPERIMENTAL] Decides what llama_context_resize_ctx would do, without touching anything: 1 = it would try, 0 = same capacity, -1 = it would refuse
+    LLAMA_API int32_t llama_context_resize_ctx_check(struct llama_context * ctx, uint32_t n_ctx);
+
+    // [EXPERIMENTAL] JSON with the capacity of the context (usable, n_ctx, n_ctx_seq, memory bytes, resize counters, the last error)
+    // The string is valid until the next call on the same context
+    LLAMA_API const char * llama_context_resize_info(struct llama_context * ctx);
+
     // [EXPERIMENTAL] Rebuild the MoE expert cache of the context at a new size, between two decodes
     // size is in bytes, split among the devices like --moe-cache-mib N; 0 removes the cache
     // The old device buffers are released first, then the new ones are allocated and the graphs are reserved again
