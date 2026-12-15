@@ -4,7 +4,7 @@
 
 CIE is a small, openly licensed distribution of [llama.cpp](https://github.com/ggml-org/llama.cpp). It applies a few reviewable patches to a pinned upstream commit and is aimed at running large mixture-of-experts (MoE) models on consumer AMD GPUs. It is **not** a new engine written from scratch: almost everything in this repository is upstream llama.cpp and ggml, by the ggml authors and llama.cpp contributors.
 
-> **Status: `v0.2.0-alpha.1` (release candidate), experimental.** The features below are opt-in and off by default. Only one platform has been hardware-tested (see [Tested hardware](#tested-hardware)). Do not expose the management endpoint to untrusted networks or users. Live resizing is recommended on a standalone `llama-server` instance, not on a router-managed child (see [Known limitations](#known-limitations)).
+> **Status: `v0.2.0-alpha.1` (experimental prerelease).** The features below are opt-in and off by default. Only one platform has been hardware-tested (see [Tested hardware](#tested-hardware)). Do not expose the management endpoint to untrusted networks or users. Live resizing is recommended on a standalone `llama-server` instance, not on a router-managed child (see [Known limitations](#known-limitations)).
 
 CIE is not affiliated with or endorsed by ggml-org, the llama.cpp project or AMD.
 

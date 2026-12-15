@@ -2,7 +2,7 @@
 
 CIE versions are listed below. Each is a pinned upstream llama.cpp commit plus the patches in [CIE-PATCHES.md](CIE-PATCHES.md). Upstream's own changes are in its git history.
 
-## v0.2.0-alpha.1 (release candidate, not yet released)
+## v0.2.0-alpha.1 (2026-12-14)
 
 - Base: upstream llama.cpp `a48159cd9903ccaaa585f393ec086a0a921d89b5` (unchanged from v0.1.0-alpha.1).
 - Added: `llama-server --standalone` (command line only, not a config, preset or environment key). The server serves one local model (`-m`) on one GPU, reads no llama.cpp `config.ini`, and before it downloads or loads anything refuses router mode, remote models, presets, built-in tools and MCP servers, RPC devices, more than one device or a row/tensor split, and a GPU whose PCI identity differs from `LLAMA_STANDALONE_DEVICE_ID` when that is set. `llama-server --standalone --list-devices` prints each device's PCI identity. Without the option the server behaves as upstream.

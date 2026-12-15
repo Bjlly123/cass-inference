@@ -15,7 +15,7 @@ CIE = upstream llama.cpp at a pinned commit + the patches below, as separate log
 | 7 | tools : cie.ps1 launcher (doctor, auto-size, closed-loop elastic controller) | `tools/cie/cie.ps1`, `tools/cie/tests/*`, `docs/cie/auto-config.md` | optional PowerShell launcher that starts `llama-server` with a measured cache size and can resize it through `/moe-cache`; it starts no server on a machine with several GPUs unless one device is named, and the started server sees only that GPU; opt-in, nothing in the engine depends on it | 3 | `tools/cie/tests/test-auto-config.ps1` (mock server, no GPU) | opt-in tooling, never upstreamed |
 | 8 | scripts : packaging and build-script options | `scripts/cie-package-windows.ps1`, `scripts/cie-package-walkthrough.ps1`, `scripts/cie-check-deps.ps1`, `scripts/build-hip-windows.ps1` (`-NoOpenMP`, `-LlvmOpenMP`, source-path prefix map), `THIRD_PARTY_NOTICES.md` | portable ZIP from an existing HIP build (bundling only the hash-pinned LLVM OpenMP runtime with its license), a no-GPU DLL dependency check, binaries without the build path in them | none | script dry runs, no GPU | distribution only, never upstreamed |
 
-The file lists are the files changed by each commit. Together they are the complete set of differences from the upstream base; check with `git diff --stat a48159cd9903ccaaa585f393ec086a0a921d89b5 v0.2.0-alpha.1` (for this release candidate, the candidate commit).
+The file lists are the files changed by each commit. Together they are the complete set of differences from the upstream base; check with `git diff --stat a48159cd9903ccaaa585f393ec086a0a921d89b5 v0.2.0-alpha.1`. Later commits on `main` that change documentation only are not listed.
 
 ## Relationship to upstream work
 
