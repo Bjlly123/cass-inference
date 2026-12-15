@@ -724,18 +724,24 @@ function Test-CieAdminOnlyWritable {
   $trusted = @('S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
   if ($AllowCurrentUser) { $trusted += [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value }
   $w = [System.Security.AccessControl.FileSystemRights]'WriteData, AppendData, WriteExtendedAttributes, WriteAttributes, Delete, DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership'
+  # a folder above: what would let another account rename, replace or relink an existing entry on the way (adding a new subfolder, which
+  # every user may do in C:\, does not)
+  $wAnc = [System.Security.AccessControl.FileSystemRights]'WriteData, WriteAttributes, Delete, DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership'
   try {
     # DLLs and programs (the server can start helpers such as ffmpeg/ffprobe found on its PATH)
     $items = @((Get-Item -LiteralPath $Dir -Force -ErrorAction Stop)) + @(Get-ChildItem -LiteralPath $Dir -File -Force -ErrorAction Stop | Where-Object { $_.Extension -in '.dll', '.exe' })
+    $anc = @()
     if ($StopAt) {
       $cur = Split-Path -Parent $Dir
       while ($cur -and ($cur.TrimEnd('\') + '\').StartsWith($StopAt.TrimEnd('\') + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
-        $items += @(Get-Item -LiteralPath $cur -Force -ErrorAction Stop)
+        $anc += @(Get-Item -LiteralPath $cur -Force -ErrorAction Stop)
         if ($cur.TrimEnd('\') -ieq $StopAt.TrimEnd('\')) { break }
         $cur = Split-Path -Parent $cur
       }
     }
-    foreach ($it in $items) {
+    foreach ($it in @($items) + @($anc)) {
+      $isAnc = $anc -contains $it
+      $rights = $(if ($isAnc) { $wAnc } else { $w })
       if (($it.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { return $false }
       $acl = $it.GetAccessControl('Access, Owner')
       $own = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
@@ -743,7 +749,7 @@ function Test-CieAdminOnlyWritable {
       foreach ($r in $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {
         if ($r.AccessControlType -ne 'Allow') { continue }
         if (($r.PropagationFlags -band [System.Security.AccessControl.PropagationFlags]::InheritOnly) -ne 0) { continue }   # applies to children only
-        if (($r.FileSystemRights -band $w) -eq 0) { continue }
+        if (($r.FileSystemRights -band $rights) -eq 0) { continue }
         if ($trusted -notcontains $r.IdentityReference.Value) { return $false }
       }
     }
@@ -775,7 +781,7 @@ function Get-CieChildPath {
   $sys = [Environment]::SystemDirectory; $win = Split-Path -Parent $sys
   $parts = @((Split-Path -Parent $Exe))
   if ($parts[0].Contains(';')) { throw ('the server folder contains a ";", which would split the PATH: {0}' -f $parts[0]) }
-  if (-not (Test-CieAdminOnlyWritable $parts[0] -AllowCurrentUser)) { throw ('the server folder {0} (or a DLL or program in it) can be changed by another account, or is a link; copy the package to a folder of your own' -f $parts[0]) }
+  if (-not (Test-CieAdminOnlyWritable $parts[0] ([System.IO.Path]::GetPathRoot($parts[0])) -AllowCurrentUser)) { throw ('the server folder {0} (or a DLL or program in it) can be changed by another account, or is a link; copy the package to a folder of your own' -f $parts[0]) }
   $hip = Get-CieTrustedHipBin; if ($hip) { $parts += $hip }
   $parts += @($sys, $win, (Join-Path $sys 'Wbem'), (Join-Path $sys 'WindowsPowerShell\v1.0'))
   return ($parts -join ';')

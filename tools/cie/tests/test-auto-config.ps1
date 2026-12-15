@@ -464,7 +464,7 @@ function New-CieOwnDir([string]$Path) {
   foreach ($sid in $me, (New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18')), (New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544'))) { $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sid, 'FullControl', $inh, 'None', 'Allow'))) }
   $acl.SetOwner($me); $null = [System.IO.Directory]::CreateDirectory($Path, $acl)
 }
-$work = Join-Path ([IO.Path]::GetTempPath()) ('cie-e2e-' + [guid]::NewGuid().ToString('N'))
+$work = Join-Path $env:LOCALAPPDATA ('cie-e2e-' + [guid]::NewGuid().ToString('N'))   # not under TEMP: cie.ps1 refuses a server folder below one that other accounts can change
 New-CieOwnDir $work
 $mockMain = Join-Path $here 'mock-server-main.ps1'
 Set-Content -LiteralPath (Join-Path $work 'stub.cmd') -Encoding ASCII -Value ('@echo off' + "`r`n" + 'powershell -NoProfile -ExecutionPolicy Bypass -File "' + $mockMain + '" %*')
