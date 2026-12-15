@@ -6,8 +6,9 @@
   SPDX-License-Identifier: MIT
 
   Reads the import tables of every .exe and .dll in -Dir (plain PE parsing; nothing is executed or loaded),
-  and looks each imported DLL up the way Windows would for the program: the program directory, the system
-  directory, then the directories on PATH. Missing DLLs are reported with a plain explanation, instead of the
+  and looks each imported DLL up: the program directory, the system directory, the HIP SDK bin folder that
+  tools\cie\cie.ps1 run gives the server (HIP_PATH\bin, else the newest C:\Program Files\AMD\ROCm\<version>\bin
+  holding hipblas.dll), then the directories on PATH (used when the programs are started directly). Missing DLLs are reported with a plain explanation, instead of the
   Windows loader error 0xC0000135 ("The code execution cannot proceed because X.dll was not found").
 
   Exit code: 0 = everything found, 2 = something missing, 1 = bad arguments.
@@ -20,6 +21,9 @@
 .PARAMETER ExtraPath
   Extra directories to search, as if they were on PATH (for example 'C:\Program Files\AMD\ROCm\6.4\bin').
 
+.PARAMETER IgnoreInstalledSdk
+  Check as a PC without the HIP SDK would: HIP_PATH and C:\Program Files\AMD\ROCm are not searched (packaging tests).
+
 .PARAMETER Quiet
   Print only the problems and the verdict.
 
@@ -27,7 +31,7 @@
   Print the raw import table of every binary as JSON (file -> imported DLL names, delay-loaded ones prefixed 'delay:') and exit 0. Used by the packaging script.
 #>
 [CmdletBinding()]
-param([string]$Dir = '', [string[]]$ExtraPath = @(), [switch]$Quiet, [switch]$Json)
+param([string]$Dir = '', [string[]]$ExtraPath = @(), [switch]$IgnoreInstalledSdk, [switch]$Quiet, [switch]$Json)
 
 $ErrorActionPreference = 'Stop'
 if (-not $Dir) {
@@ -106,9 +110,9 @@ if ($Json) {
 
 # what to tell the user for DLLs this package does not ship
 $explain = [ordered]@{
-    '^amdhip64(_\d+)?\.dll$'     = 'AMD HIP runtime. Installed with the AMD Adrenalin graphics driver or the AMD HIP SDK for Windows. CIE does not ship it. Install the AMD HIP SDK (https://www.amd.com/en/developer/resources/rocm-hub/hip-sdk.html) and put its bin directory on PATH, or install a current Adrenalin driver.'
-    '^(hipblas|rocblas|hipblaslt|rocsolver|rocsparse)\.dll$' = 'AMD HIP SDK math library. Not shipped by CIE; install the AMD HIP SDK for Windows and put its bin directory (for example C:\Program Files\AMD\ROCm\6.4\bin) on PATH.'
-    '^amd_comgr.*\.dll$'          = 'AMD code-object manager, part of the AMD HIP SDK. Not shipped by CIE; install the AMD HIP SDK and put its bin directory on PATH.'
+    '^amdhip64(_\d+)?\.dll$'     = 'AMD HIP runtime. Installed with the AMD Adrenalin graphics driver or the AMD HIP SDK for Windows. CIE does not ship it. Install the AMD HIP SDK 6.4.2 for Windows (https://www.amd.com/en/developer/resources/rocm-hub/hip-sdk.html), or a current Adrenalin driver. tools\cie\cie.ps1 run looks in HIP_PATH\bin and C:\Program Files\AMD\ROCm\<version>\bin; running the programs directly also searches PATH.'
+    '^(hipblas|rocblas|hipblaslt|rocsolver|rocsparse)\.dll$' = 'AMD HIP SDK math library. Not shipped by CIE; install the AMD HIP SDK 6.4.2 for Windows (default C:\Program Files\AMD\ROCm\6.4). tools\cie\cie.ps1 run finds it there or through HIP_PATH; to run the programs directly, put its bin directory on PATH.'
+    '^amd_comgr.*\.dll$'          = 'AMD code-object manager, part of the AMD HIP SDK. Not shipped by CIE; install the AMD HIP SDK (see hipblas.dll above).'
     '^(vcruntime140|vcruntime140_1|msvcp140|msvcp140_1|msvcp140_2|concrt140|vcomp140)\.dll$' = 'Microsoft Visual C++ runtime. Not shipped by CIE; install the "Microsoft Visual C++ Redistributable for Visual Studio 2015-2022 (x64)" from https://aka.ms/vs/17/release/vc_redist.x64.exe'
     '^libomp\.dll$' = 'LLVM OpenMP runtime (the LLVM project build that CIE packages bundle in bin\\, next to the programs). If it is missing, the ZIP is incomplete: extract the whole ZIP again and check it against SHA256SUMS.txt.'
     '^libomp[\w.]*\.dll$' = 'LLVM OpenMP runtime (Microsoft build, libomp140.x86_64.dll) that this build was linked against. Microsoft does not allow redistributing it separately, so CIE cannot ship it, and it is not certain that the Visual C++ Redistributable installs it. Install the latest Visual C++ Redistributable (x64) first and run this check again; if it is still missing, use a CIE build made with OpenMP off (see README-BINARY.md).'
@@ -117,6 +121,14 @@ $explain = [ordered]@{
 function Test-ApiSet([string]$n) { return ($n -match '^(api|ext)-ms-') }
 $sysDirs = @([Environment]::SystemDirectory, $env:windir) | Where-Object { $_ }
 $pathDirs = @($env:PATH -split ';' | Where-Object { $_ }) + @($ExtraPath)
+# tools\cie\cie.ps1 run does not pass PATH on: it gives the server HIP_PATH\bin or the newest C:\Program Files\AMD\ROCm\<version>\bin
+# (the first holding hipblas.dll). Say so when an SDK DLL was found only on PATH / -ExtraPath, so this check and run do not disagree silently.
+$runHip = ''
+if (-not $IgnoreInstalledSdk) {
+foreach ($b in @($(if ($env:HIP_PATH) { Join-Path $env:HIP_PATH 'bin' })) + @(Get-ChildItem -Path 'C:\Program Files\AMD\ROCm' -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending | ForEach-Object { Join-Path $_.FullName 'bin' })) {
+    if ($b -and -not $b.Contains(';') -and (Test-Path -LiteralPath (Join-Path $b 'hipblas.dll'))) { $runHip = $b; break }
+}
+}
 $localNames = @{}
 Get-ChildItem -LiteralPath $Dir -File | ForEach-Object { $localNames[$_.Name.ToLowerInvariant()] = $_.FullName }
 
@@ -133,6 +145,7 @@ foreach ($f in $files) {
         $where = $null
         if ($localNames.ContainsKey($key)) { $where = "package ($Dir)" }
         if (-not $where) { foreach ($d in $sysDirs) { if (Test-Path -LiteralPath (Join-Path $d $n)) { $where = $d; break } } }
+        if (-not $where -and $runHip -and (Test-Path -LiteralPath (Join-Path $runHip $n))) { $where = "HIP SDK (used by cie.ps1 run): $runHip" }
         if (-not $where) { foreach ($d in $pathDirs) { try { if (Test-Path -LiteralPath (Join-Path $d $n)) { $where = "PATH: $d"; break } } catch {} } }
         if ($where) { if (-not $found.Contains($key)) { $found[$key] = $where } }
         else {
@@ -146,6 +159,10 @@ if (-not $Quiet) {
     Write-Host "CIE dependency check: $($files.Count) binaries in $Dir"
     foreach ($k in $found.Keys) { Write-Host ("  found    {0,-28} {1}" -f $k, $found[$k]) }
 }
+$sdkOnPath = @($found.Keys | Where-Object { $_ -match '^(hipblas|rocblas|amd_comgr)' -and $found[$_] -like 'PATH: *' })
+if ($sdkOnPath.Count -gt 0) {
+    Write-Host ("  NOTE     {0} found only on PATH ({1}). tools\cie\cie.ps1 run will not find it there: set HIP_PATH to the SDK folder that holds bin\hipblas.dll." -f ($sdkOnPath -join ', '), $found[$sdkOnPath[0]])
+} elseif (-not $Quiet -and $runHip) { Write-Host "  cie.ps1 run will use the HIP SDK DLLs in $runHip" }
 if ($missing.Count -eq 0) { Write-Host 'RESULT: OK, every imported DLL was found.'; exit 0 }
 foreach ($k in $missing.Keys) {
     $m = $missing[$k]

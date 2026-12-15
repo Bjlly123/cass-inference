@@ -8,8 +8,8 @@
   1. Verifies the ZIP against its .sha256 file.
   2. Extracts it into a new temporary directory.
   3. Verifies every extracted file against SHA256SUMS.txt.
-  4. Runs the package's check-deps.ps1 in a child shell whose PATH has no AMD/ROCm directory (a fresh user's PC before the
-     SDK is on PATH) and shows the result: a plain "MISSING hipblas.dll ..." message.
+  4. Runs the package's check-deps.ps1 as a PC without the HIP SDK would (no AMD/ROCm directory on PATH, -IgnoreInstalledSdk)
+     and shows the result: a plain "MISSING hipblas.dll ..." message.
   5. Never starts the program: with a load-time DLL missing, Windows shows a blocking "System Error" dialog (observed), and
      that must not appear on anyone's desktop. Step 4 is the prediction of what the loader would do.
   6. Prints the exact commands a user runs next. Nothing here starts a server, touches a GPU or loads a model.
@@ -67,7 +67,7 @@ Check ($runtime.Count -eq 0) "no AMD / Microsoft runtime DLL inside the package$
 Step '4. Dependency check from a shell WITHOUT the ROCm / AMD HIP SDK directory on PATH'
 $cleanPath = (($env:PATH -split ';' | Where-Object { $_ -and $_ -notmatch '(?i)\\AMD\\|rocm|\\hip\b|hip_path' }) -join ';')
 Write-Host "   PATH directories removed: $((($env:PATH -split ';' | Where-Object { $_ -and $_ -match '(?i)\\AMD\\|rocm|\\hip\b|hip_path' }) -join '; ')) $(if (-not ($env:PATH -match '(?i)\\AMD\\|rocm')) { '(none were on PATH)' })"
-$out = & powershell -NoProfile -ExecutionPolicy Bypass -Command "`$env:PATH = '$($cleanPath -replace "'", "''")'; `$env:HIP_PATH = ''; & '$pkg\check-deps.ps1' -Dir '$pkg\bin' -Quiet; exit `$LASTEXITCODE" 2>&1
+$out = & powershell -NoProfile -ExecutionPolicy Bypass -Command "`$env:PATH = '$($cleanPath -replace "'", "''")'; `$env:HIP_PATH = ''; & '$pkg\check-deps.ps1' -Dir '$pkg\bin' -IgnoreInstalledSdk -Quiet; exit `$LASTEXITCODE" 2>&1
 $rc = $LASTEXITCODE
 $out | ForEach-Object { Write-Host "   | $_" }
 $missing = ($out -join "`n") -match 'MISSING'
@@ -87,9 +87,11 @@ if ($rc -eq 2 -and $missing) {
 
 Step '6. Commands a user runs next (GPU steps are for a machine and time that is free)'
 @'
-   # once, after installing: AMD Adrenalin driver, AMD HIP SDK, Visual C++ Redistributable (x64)
+   # once, after installing: AMD Adrenalin driver, AMD HIP SDK 6.4.2 (default folder), Visual C++ Redistributable (x64)
+   powershell -NoProfile -ExecutionPolicy Bypass -File .\check-deps.ps1
+   powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\cie\cie.ps1 doctor
+   # starting llama-server.exe directly (not through cie.ps1) also needs the SDK bin folder on PATH:
    $env:PATH = "C:\Program Files\AMD\ROCm\6.4\bin;$env:PATH"
-   powershell -NoProfile -ExecutionPolicy Bypass -File .\check-deps.ps1 -ExtraPath "C:\Program Files\AMD\ROCm\6.4\bin"
    # start (GPU): pick a model, a free port
    .\bin\llama-server.exe -m C:\models\model.gguf -ngl 99 -c 8192 --host 127.0.0.1 --port 8080
    # in another shell

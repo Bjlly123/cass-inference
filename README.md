@@ -38,6 +38,19 @@ Related upstream work: the expert cache itself (PR [#29887](https://github.com/g
 
 Backends other than the two above were not tested. CIE changes shared library and server code and the CUDA/HIP backend source, so do not assume another build behaves exactly like upstream.
 
+### Tested launch modes (`v0.2.0-alpha.1`, Windows 10 + HIP, RX 6800 XT, the release ZIP)
+
+| Launch mode | Status |
+|---|---|
+| `llama-server` started directly, without `--standalone`, one GPU, a real model, one completion | hardware-tested |
+| `llama-server --standalone`, one GPU (refusals of router, remote models, presets, tools, another device, a wrong PCI identity) | hardware-tested; the RPC refusal is untested (RPC is not compiled into this build) |
+| `cie.ps1 run -Device <GPU>` (one isolated GPU), including a hostile `config.ini`, a cancelled request and a stop during generation | hardware-tested |
+| `cie.ps1 run -Auto` (four budgets) and `-Elastic` (shrink and grow back) | hardware-tested |
+| `cie.ps1 run` refusals (no device named on a two-GPU PC, two devices, budget below the fixed cost) | hardware-tested |
+| `cie.ps1 run -AllDevices` (split over every GPU, no isolation) | **not hardware-tested**; unit tests with a stand-in server only |
+| `-Detach`, `-HostWsCapGiB` | not hardware-tested in this release |
+| Other Windows versions, other PCs, other GPUs or backends | not tested |
+
 ## Build
 
 Requirements on Windows (HIP): Visual Studio 2022 Build Tools (C++), CMake 3.21+, Ninja, and the [AMD HIP SDK for Windows](https://www.amd.com/en/developer/resources/rocm-hub/hip-sdk.html), **6.4.2** (the tested installation came from AMD's 6.4.2 installer package; it reports HIP 6.4.50101, clang 20.0.0git); see [docs/cie/ENVIRONMENT.md](docs/cie/ENVIRONMENT.md) for the exact compiler, runtime and driver versions.
@@ -181,7 +194,7 @@ With the endpoint off and the variable unset, CIE's additions do not change infe
 | The build stops with `MISSING_ROCM`, `MISSING_VS` or `MISSING_TOOL` | Install the named requirement, or pass `-RocmPath` to point at the HIP SDK. |
 | The build stops with `BUILD_FAIL` | Read `build-hip\configure.log` or `build-hip\build.log`. |
 | `'vswhere.exe' is not recognized` during the build | Printed by Visual Studio's environment script. The build continues; check that it ends with `BUILD_OK`. |
-| A missing-DLL dialog (for example `hipblas.dll`), or the program exits at once with no output | Add the HIP SDK `bin` folder to `PATH`, see [Run](#run). |
+| A missing-DLL dialog (for example `hipblas.dll`), or the program exits at once with no output | Starting the programs directly: add the HIP SDK `bin` folder to `PATH`, see [Run](#run). Through `cie.ps1`: install the SDK in its default folder or set `HIP_PATH`; `cie.ps1 doctor` shows the folders `run` will use. |
 | Which GPU is used? | `.\build-hip\bin\llama-server.exe --list-devices`, then select one with `-dev` (for example `-dev ROCm0`). |
 | `cie.ps1 run` exits with code 2 and lists several GPUs | Expected on a PC with more than one GPU: the launcher starts nothing until one device is named. Pass `-Device ROCm1` (or `-AllDevices` for a plain run that should split over all of them). |
 | `/moe-cache` answers 501 | The server was started without `--endpoint-moe-cache`, or it is a router. |
@@ -257,9 +270,9 @@ Notes:
 - **The working-set cap is not a system memory ceiling.** `-HostWsCapGiB` limits the resident pages of the server process only; it does not limit commit, other processes or the file cache.
 - **`--moe-cache-cpu-share` above 0 is numerically unqualified** (upstream feature, off by default). An earlier quality check of CPU-computed expert misses failed and has not been repeated with a passing result.
 - **Warm start across a resize and the seed file stay experimental and off by default**: correct in the tests, but their measured gains did not reach the bar set for them.
-- **Folders the launcher trusts.** `cie.ps1` refuses a server folder that another account can change, or that sits below a folder another account can rename, replace or relink (extract the package to a folder of your own, not a shared one such as a shared `%TEMP%`), uses only a HIP SDK `bin` folder under Program Files that only administrators can change, and does not pass the inherited `PATH` to the server.
+- **Trusted installation.** CIE enforces the inference configuration you select (one model, one GPU, no router) when its own binaries and the AMD HIP SDK and driver are a trusted installation. Install it where only you (and administrators) can change it, for example a folder under your user profile. CIE does not defend against another local account that can replace its programs, DLLs or folders, or the HIP SDK; that is outside this alpha's guarantees. `cie.ps1` gives the server a `PATH` of the package folder, one HIP SDK `bin` folder (`HIP_PATH\bin`, else `C:\Program Files\AMD\ROCm\<version>\bin`, the first that holds `hipblas.dll`) and the Windows folders, so an unrelated DLL on your `PATH` is not loaded by accident; it does not check folder permissions.
 - **No API key through the launcher.** `cie.ps1` refuses `--api-key`, `--api-key-file`, `LLAMA_API_KEY` and `LLAMA_ARG_API_KEY_FILE`, because its own requests to the server carry no key. Start `llama-server` yourself if you need one.
-- **GPU selection is not a security boundary.** The launcher's one-GPU isolation (visibility masks plus `llama-server --standalone`) is meant to stop the server from using a GPU that was not chosen, by mistake or through llama.cpp configuration; it was tested on Windows + HIP only. It is not operating-system isolation: any program of the same user, or another local account, can still use every GPU directly.
+- **GPU selection is not a security boundary.** The launcher's one-GPU isolation (visibility masks plus `llama-server --standalone`) is meant to stop the server from using a GPU that was not chosen, by mistake or through llama.cpp configuration; it was tested on Windows + HIP only. It is not operating-system isolation and CIE claims no isolation from other local users: any program of the same user, or another local account, can still use every GPU directly.
 - **HIP SDK and driver versions:** only the versions in [docs/cie/ENVIRONMENT.md](docs/cie/ENVIRONMENT.md) were tested. HIP SDK 7.x does not support RDNA2.
 - Not included: predictive prefetch, expert-residency policies and other research features. They were not qualified, so they are not in this release.
 

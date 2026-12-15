@@ -377,9 +377,12 @@ Not signed: Windows SmartScreen or your antivirus may warn about an unsigned dow
 
 Built for: $gpu only (for example Radeon RX 6800 / 6800 XT / 6900 XT / 6950 XT are gfx1030). Other AMD GPUs are not covered by this ZIP; build from source for them.
 
+## 0. Where to put it
+Extract the whole ZIP to a folder of your own, for example C:\Users\<you>\CIE or a folder under Documents. CIE trusts its installation: it enforces the model, GPU and no-router settings you choose, but it does not defend against another local account that can replace its files or the HIP SDK. Do not run it from a folder that other accounts can change.
+
 ## 1. Prerequisites (install once)
 1. A current AMD Radeon (Adrenalin) driver. It provides amdhip64_6.dll.
-2. The AMD HIP SDK for Windows, the 6.4 series (https://www.amd.com/en/developer/resources/rocm-hub/hip-sdk.html). It provides hipblas.dll and the rocBLAS libraries. This build was made and tested with the HIP SDK in C:\Program Files\AMD\ROCm\$rocmVer (HIP 6.4.50101, see BUILD-INFO.json and docs\cie\ENVIRONMENT.md).
+2. The AMD HIP SDK for Windows 6.4.2 (https://www.amd.com/en/developer/resources/rocm-hub/hip-sdk.html), installed in its default folder. It provides hipblas.dll and the rocBLAS libraries. This build was made and tested with the HIP SDK 6.4.2 in C:\Program Files\AMD\ROCm\$rocmVer (HIP 6.4.50101; installer package identity in docs\cie\ENVIRONMENT.md).
    RDNA2 cards (gfx1030, for example RX 6800 XT): do not install the newest HIP SDK blindly. AMD's own system-requirements pages list gfx1030 as supported by HIP SDK 6.4.2 and as unsupported by HIP SDK 7.2. Stay on a 6.4 SDK.
 3. The Microsoft Visual C++ Redistributable 2015-2022 (x64), the latest: https://aka.ms/vs/17/release/vc_redist.x64.exe
 $libompNote
@@ -387,10 +390,10 @@ $libompNote
 ## 2. Check the package, without a GPU or a model
     powershell -NoProfile -ExecutionPolicy Bypass -File .\check-deps.ps1
 It lists every DLL the programs import and says which one is missing and where it comes from, instead of Windows error 0xC0000135.
-If it reports hipblas.dll missing after you installed the SDK, add the SDK's bin folder to PATH for the session (step 3). Verify file integrity:
+It also looks in the HIP SDK folder (HIP_PATH, or C:\Program Files\AMD\ROCm). If it still reports hipblas.dll missing after you installed the SDK, set HIP_PATH to the SDK folder and open a new shell. Verify file integrity:
     Get-Content .\SHA256SUMS.txt | ForEach-Object { `$h,`$f = `$_ -split '\s+\*?',2; if ((Get-FileHash `$f -Algorithm SHA256).Hash -ne `$h) { "MISMATCH `$f" } }
 
-## 3. Start the server
+## 3. Start the server directly (without the launcher, the SDK bin folder must be on PATH)
     `$env:PATH = "C:\Program Files\AMD\ROCm\$rocmVer\bin;`$env:PATH"
     .\bin\llama-server.exe -m C:\models\model.gguf -ngl 99 -c 8192 --host 127.0.0.1 --port 8080
 Then, from another shell:
@@ -404,7 +407,7 @@ Web UI: $uiNote.
 
 ## 5. CIE launcher
 CIE launcher (doctor / run / auto): $cieSlot.
-If tools\cie\cie.ps1 is in this ZIP, it can start the server, size the expert cache from a measured GPU-memory sample and resize it (experimental, see docs\cie\auto-config.md if present):
+If tools\cie\cie.ps1 is in this ZIP, it can start the server on one GPU (llama-server --standalone), size the expert cache from a measured GPU-memory sample and resize it (experimental, see docs\cie\auto-config.md if present). It finds the HIP SDK itself (HIP_PATH or the default folder; no PATH change needed), and doctor prints the folders run will use:
     powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\cie\cie.ps1 doctor -Server .\bin\llama-server.exe
     powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\cie\cie.ps1 run -Server .\bin\llama-server.exe -Model C:\models\model.gguf -VramBudgetMiB 12288 -Auto
 
@@ -415,6 +418,8 @@ $openmpLimit
 - --moe-cache-cpu-share is experimental: it is off by default (0). It computes part of the expert-cache misses on the CPU. It has been measured on one machine and one model only, it grows host memory use with the number of distinct prompts, and it interacts badly with a restricted CPU affinity (above).
 - The runtime expert-cache resize (POST /moe-cache, needs --endpoint-moe-cache and a token) and the launcher tools\cie\cie.ps1 are experimental. The VRAM budget that the launcher uses is a sampled measurement, not an enforced limit.
 - Not signed, no installer, nothing is installed system-wide. Not tested on another Windows version or on another machine than the build machine.
+- Trusted installation: no protection against another local account that can change the package folder or the HIP SDK. GPU selection is not a security boundary.
+- cie.ps1 run -AllDevices (split over every GPU) was not tested on hardware.
 
 ## What is in this ZIP
 bin\ (programs and DLLs$(if ($bundledOmp) { ', including the LLVM OpenMP runtime libomp.dll' })), LICENSE, THIRD_PARTY_NOTICES.md, licenses\ (license texts of the third-party code compiled in or bundled), BUILD-INFO.json (source commit and tree, build flags, toolchain versions, external DLL imports), SHA256SUMS.txt, check-deps.ps1, docs\cie\.

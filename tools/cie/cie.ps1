@@ -702,7 +702,7 @@ function Find-CieServer {
   foreach ($c in @((Join-Path $PSScriptRoot 'bin\llama-server.exe'), (Join-Path $root 'build-hip\bin\llama-server.exe'), (Join-Path $root 'build\bin\llama-server.exe'), (Join-Path $root 'build\bin\Release\llama-server.exe'))) {
     if (Test-Path -LiteralPath $c) { return $c }
   }
-  # no search of PATH: a llama-server.exe in a folder on PATH that another account can write to would become the probe and the server
+  # no search of PATH: an unrelated llama-server.exe that happens to be on PATH would become the probe and the server
   return $null
 }
 
@@ -716,73 +716,27 @@ function Get-CieHipBinDirs {
   return $dirs
 }
 
-function Test-CieAdminOnlyWritable {
-  # $true when only SYSTEM, Administrators and TrustedInstaller own, or may write, delete or re-permission, the folder, every DLL in it
-  # (hidden ones included) and every folder above it up to and including $StopAt; no item on the way may be a reparse point (junction,
-  # symbolic link). An unreadable access list counts as writable.
-  param([string]$Dir, [string]$StopAt = '', [switch]$AllowCurrentUser)
-  $trusted = @('S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
-  if ($AllowCurrentUser) { $trusted += [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value }
-  $w = [System.Security.AccessControl.FileSystemRights]'WriteData, AppendData, WriteExtendedAttributes, WriteAttributes, Delete, DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership'
-  # a folder above: what would let another account rename, replace or relink an existing entry on the way (adding a new subfolder, which
-  # every user may do in C:\, does not)
-  $wAnc = [System.Security.AccessControl.FileSystemRights]'WriteData, WriteAttributes, Delete, DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership'
-  try {
-    # DLLs and programs (the server can start helpers such as ffmpeg/ffprobe found on its PATH)
-    $items = @((Get-Item -LiteralPath $Dir -Force -ErrorAction Stop)) + @(Get-ChildItem -LiteralPath $Dir -File -Force -ErrorAction Stop | Where-Object { $_.Extension -in '.dll', '.exe' })
-    $anc = @()
-    if ($StopAt) {
-      $cur = Split-Path -Parent $Dir
-      while ($cur -and ($cur.TrimEnd('\') + '\').StartsWith($StopAt.TrimEnd('\') + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
-        $anc += @(Get-Item -LiteralPath $cur -Force -ErrorAction Stop)
-        if ($cur.TrimEnd('\') -ieq $StopAt.TrimEnd('\')) { break }
-        $cur = Split-Path -Parent $cur
-      }
-    }
-    foreach ($it in @($items) + @($anc)) {
-      $isAnc = $anc -contains $it
-      $rights = $(if ($isAnc) { $wAnc } else { $w })
-      if (($it.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { return $false }
-      $acl = $it.GetAccessControl('Access, Owner')
-      $own = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
-      if ($trusted -notcontains $own) { return $false }
-      foreach ($r in $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {
-        if ($r.AccessControlType -ne 'Allow') { continue }
-        if (($r.PropagationFlags -band [System.Security.AccessControl.PropagationFlags]::InheritOnly) -ne 0) { continue }   # applies to children only
-        if (($r.FileSystemRights -band $rights) -eq 0) { continue }
-        if ($trusted -notcontains $r.IdentityReference.Value) { return $false }
-      }
-    }
-    return $true
-  } catch { return $false }
-}
-
-function Get-CieTrustedHipBin {
-  # The one HIP SDK bin folder the probe and the server may load DLLs from (hipblas.dll, rocblas.dll, ...): under Program Files, holding
-  # hipblas.dll, with no ';' in its path, and passing Test-CieAdminOnlyWritable from the folder up to Program Files. HIP_PATH is only a
-  # hint: the first candidate that passes is used. Returns '' when none qualifies.
-  $pf = [Environment]::GetFolderPath('ProgramFiles').TrimEnd('\')
+function Get-CieHipBin {
+  # The one HIP SDK bin folder the probe and the server load the HIP DLLs (hipblas.dll, rocblas.dll, ...) from, and the one doctor reports:
+  # HIP_PATH\bin, else the newest C:\Program Files\AMD\ROCm\<version>\bin, the first that holds hipblas.dll and has no ';' in its path.
+  # The installation is trusted (README, "Trusted installation"): no access-list checks. Returns '' when none qualifies.
   foreach ($b in (Get-CieHipBinDirs)) {
     try { $full = [System.IO.Path]::GetFullPath($b).TrimEnd('\') } catch { continue }
     if ($full.Contains(';')) { continue }
-    if (-not ($full + '\').StartsWith($pf + '\', [System.StringComparison]::OrdinalIgnoreCase)) { continue }
-    if (-not (Test-Path -LiteralPath (Join-Path $full 'hipblas.dll'))) { continue }
-    if (Test-CieAdminOnlyWritable $full $pf) { return $full }
+    if (Test-Path -LiteralPath (Join-Path $full 'hipblas.dll')) { return $full }
   }
   return ''
 }
 
 function Get-CieChildPath {
-  # The server's own folder is first on PATH and is where Windows looks for its DLLs first: it may be the user's own folder (same-user
-  # code is out of scope) but no other account may be able to change it, its DLLs or its programs.
-  # PATH for the probe and the server: the server's folder, the checked HIP SDK bin folder and the Windows system folders, nothing
-  # inherited (a folder on the caller's PATH could hold a DLL that the server would load before any of its checks run)
+  # PATH for the probe and the server: the server's folder, the HIP SDK bin folder (Get-CieHipBin) and the Windows system folders, nothing
+  # inherited, so an unrelated DLL that happens to be on the caller's PATH is not loaded by accident. The installation folder itself is
+  # trusted (README, "Trusted installation"): it is not checked for access by other accounts.
   param([string]$Exe)
   $sys = [Environment]::SystemDirectory; $win = Split-Path -Parent $sys
   $parts = @((Split-Path -Parent $Exe))
   if ($parts[0].Contains(';')) { throw ('the server folder contains a ";", which would split the PATH: {0}' -f $parts[0]) }
-  if (-not (Test-CieAdminOnlyWritable $parts[0] ([System.IO.Path]::GetPathRoot($parts[0])) -AllowCurrentUser)) { throw ('the server folder {0} (or a DLL or program in it) can be changed by another account, or is a link; copy the package to a folder of your own' -f $parts[0]) }
-  $hip = Get-CieTrustedHipBin; if ($hip) { $parts += $hip }
+  $hip = Get-CieHipBin; if ($hip) { $parts += $hip }
   $parts += @($sys, $win, (Join-Path $sys 'Wbem'), (Join-Path $sys 'WindowsPowerShell\v1.0'))
   return ($parts -join ';')
 }
@@ -874,29 +828,30 @@ function Invoke-CieDoctor {
   $hipDirs = @(Get-CieHipBinDirs)
   if ($env:HIP_PATH) { Write-Host ('  HIP_PATH = {0}' -f $env:HIP_PATH) } else { Write-Host '  HIP_PATH is not set' }
   if ($hipDirs.Count -gt 0) { Write-Host ('  HIP bin directories found: {0}' -f ($hipDirs -join '; ')) } else { Write-Host '  no HIP SDK bin directory found under HIP_PATH or C:\Program Files\AMD\ROCm' }
+  $hipBin = Get-CieHipBin
+  if ($hipBin) { Write-Host ('  HIP bin used by run: {0}' -f $hipBin) } else { Write-Host '  HIP bin used by run: none (no folder above holds hipblas.dll)' }
   $sys = [Environment]::GetFolderPath('System')
-  $pathDirs = @($env:PATH -split ';' | Where-Object { $_ })
+  # the same folders run gives the server (its PATH is not inherited), so doctor and run agree
+  $runDirs = @($sys, (Split-Path -Parent $sys)) + $(if ($hipBin) { @($hipBin) } else { @() })
   $server = $ServerPath
   if (-not $server) { $server = Find-CieServer '' }
   if ($server -and (Test-Path -LiteralPath $server)) {
     $sdir = Split-Path -Parent $server
     Write-Host ('  server: {0}' -f $server)
+    try { Write-Host ('  PATH that run gives the server: {0}' -f (Get-CieChildPath $server)) } catch { Write-Host ('  run would refuse: {0}' -f $_.Exception.Message); $problems++ }
     $needed = New-Object System.Collections.Generic.HashSet[string]([StringComparer]::OrdinalIgnoreCase)
     $scanned = @()
     foreach ($f in (Get-ChildItem -LiteralPath $sdir -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in '.dll', '.exe' })) {
       try { foreach ($n in (Get-CiePeImports $f.FullName)) { [void]$needed.Add($n) }; $scanned += $f.Name } catch { }
     }
     Write-Host ('  scanned {0} files in the server directory for imported DLLs' -f $scanned.Count)
-    $search = @($sdir, $sys) + $hipDirs + $pathDirs
+    $search = @($sdir) + $runDirs
     $missing = @()
     foreach ($n in ($needed | Sort-Object)) {
       if ($n -like 'api-ms-win-*' -or $n -like 'ext-ms-*') { continue }
       $where = Find-CieDll $n $search
       if ($null -eq $where) { $missing += $n }
-      elseif ($n -match '^(hipblas|rocblas|amdhip64|hipblaslt|hiprtc|rocsolver)') {
-        $inPath = ($pathDirs -contains (Split-Path -Parent $where)) -or ((Split-Path -Parent $where) -eq $sdir)
-        Write-Host ('  {0}: {1}{2}' -f $n, $where, $(if ($inPath) { '' } else { '  (found, but not on PATH: run will add its directory to the child PATH)' }))
-      }
+      elseif ($n -match '^(hipblas|rocblas|amdhip64|hipblaslt|hiprtc|rocsolver)') { Write-Host ('  {0}: {1}' -f $n, $where) }
     }
     # second level: the HIP libraries import each other (hipblas -> rocblas); rocblas also needs its kernel library directory
     $seen = @{}
@@ -922,13 +877,13 @@ function Invoke-CieDoctor {
       $problems++
       Write-Host ('  MISSING DLLs: {0}' -f ($missing -join ', '))
       if ($missing | Where-Object { $_ -match 'hip|rocblas|amdhip' }) {
-        Write-Host '  remedy: install the AMD HIP SDK (6.4 for this build) from AMD, then open a new shell. A llama-server that exits at start with code 0xC0000135 (-1073741515) means a DLL such as hipblas.dll is not on PATH; add <HIP SDK>\bin to PATH or set HIP_PATH.'
+        Write-Host '  remedy: install the AMD HIP SDK 6.4.2 for Windows (default folder C:\Program Files\AMD\ROCm\6.4), or set HIP_PATH to an SDK folder whose bin holds hipblas.dll, then open a new shell. run does not use PATH for these DLLs.'
       }
-    } else { Write-Host '  all imported DLLs were found (server directory, System32, HIP bin or PATH)' }
+    } else { Write-Host '  all imported DLLs were found where run will look (server folder, Windows folders, HIP bin)' }
   } else {
     Write-Host '  no llama-server.exe found (pass -Server or set CIE_SERVER); the DLL check was skipped. A HIP build imports hipblas.dll, rocblas.dll and amdhip64*.dll (HIP SDK bin directory).'
     foreach ($n in @('hipblas.dll', 'rocblas.dll')) {
-      $w = Find-CieDll $n (@($sys) + $hipDirs + $pathDirs)
+      $w = Find-CieDll $n $runDirs
       Write-Host ('  {0}: {1}' -f $n, $(if ($w) { $w } else { 'not found' }))
     }
   }
@@ -1279,7 +1234,7 @@ function Get-CieGpuDevices {
       elseif ($pr.timed_out) { $reason = 'llama-server --list-devices did not finish in time and was stopped' }
       elseif ($pr.exit_code -lt 0 -or [int64]$pr.exit_code -ge 3221225472) {   # a Windows loader/crash status (0xC0000135, 0xC0000139, 0xC0000142, ...)
         $hex = '0x{0:X8}' -f [BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$pr.exit_code), 0)
-        return @{ source = 'server'; devices = @(); names = @(); authoritative = $false; internal = $true; leftover = $false; reason = ('llama-server could not start (missing DLL? run check-deps.ps1): exit code {0}' -f $hex) }
+        return @{ source = 'server'; devices = @(); names = @(); authoritative = $false; internal = $true; leftover = $false; reason = ('llama-server could not start, exit code {0} (0xC0000135 = a DLL was not found). Run cie.ps1 doctor; a HIP build needs the AMD HIP SDK: set HIP_PATH, or install it under C:\Program Files\AMD\ROCm' -f $hex) }
       }
       elseif ($pr.exit_code -ne 0) { $reason = ('llama-server --list-devices exited with code {0}' -f $pr.exit_code) }
       elseif (-not $lst.header) { $reason = 'llama-server --list-devices printed no "Available devices" header' }
@@ -1347,13 +1302,17 @@ function Resolve-CieLaunchDevice {
   if (-not $all -and $Plan.Placement) { return (& $no ("{0} places something on a device, but this launcher gives the server one GPU (the only one it can see) and its own -dev. Remove it, or use -AllDevices (plain run). Nothing was started." -f $Plan.Placement)) }
   if ($all -and -not $named) { return @{ ok = $true; ChildDevice = ''; Env = @{}; Note = '-AllDevices: the server sees every GPU of this machine (no isolation)'; Authoritative = $true } }
   $dry = [bool]$P.DryRun
+  if (-not $dry -and $Exe -and (Test-Path -LiteralPath $Exe)) {   # the probe and the server get this PATH: a problem with it is reported as itself
+    try { $null = Get-CieChildPath $Exe } catch { return (& $no ($_.Exception.Message + '. Nothing was started.')) }
+  }
   $info = Get-CieGpuDevices $Exe -NoServer:$dry
   if ($info.leftover) { return (& $no ('Not starting: ' + $info.reason + '. Nothing was started.') 3) }
   if ($info.ContainsKey('internal') -and $info.internal) { return (& $no ('Not starting: ' + $info.reason + '. Nothing was started.') 3) }
   $complete = [bool]$info.authoritative
   $chosen = $null
   if (-not $complete -and -not $dry) {
-    return (& $no ("No complete device list from llama-server ({0}), so it is not known which GPUs a server would see. Check llama-server --list-devices and name a device with -Device (for example -Device ROCm1). Nothing was started." -f $info.reason.TrimStart('; ')))
+    $hint = $(if ($named) { 'Run llama-server --standalone --list-devices from the package folder to see why.' } else { 'Run llama-server --standalone --list-devices from the package folder to see why, and name a device with -Device (for example -Device ROCm1).' })
+    return (& $no ("No complete device list from llama-server ({0}), so it is not known which GPUs a server would see. {1} Nothing was started." -f $info.reason.TrimStart('; '), $hint))
   }
   if ($complete -and -not $all) {
     $other = @($info.names | Where-Object { (Test-CieGpuDeviceName $_) -and -not (Test-CieIsolatableGpuName $_) })

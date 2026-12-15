@@ -521,7 +521,7 @@ try {
         foreach ($n in 0, 1, 2) { Set-FakeAdapters $n; $g = Get-GateText; Assert-That ($null -ne $g.text -and $g.code -eq 2) ('discovery incomplete (' + $fcase.n + ', ' + $n + ' adapters), no device: refused, exit 2') }
         Set-FakeAdapters 1
         $g = Get-GateText; Assert-That ($g.text -match 'name a device with -Device' -and $g.text -match 'Nothing was started') ('discovery incomplete (' + $fcase.n + '): the message says to name a device')
-        $g = Get-GateText @{ Device = 'ROCm1' }; Assert-That ($null -ne $g.text -and $g.code -eq 2) ('discovery incomplete (' + $fcase.n + '), -Device ROCm1: refused too (no "looks like a name" fallback)')
+        $g = Get-GateText @{ Device = 'ROCm1' }; Assert-That ($null -ne $g.text -and $g.code -eq 2 -and $g.text -notmatch 'name a device' -and $g.text -match 'list-devices') ('discovery incomplete (' + $fcase.n + '), -Device ROCm1: refused too (no "looks like a name" fallback), without telling the user to name a device')
         $g = Get-GateText @{ AllDevices = $true }; Assert-That ($null -eq $g.text) ('discovery incomplete (' + $fcase.n + '), -AllDevices alone: allowed (explicit, no probe)')
       } finally { foreach ($k in $fcase.env.Keys) { Remove-Item -Path ('Env:\' + $k) -ErrorAction SilentlyContinue } }
     }
@@ -576,16 +576,22 @@ try {
       } finally { $env:PROGRAMDATA = $savedPd; $env:APPDATA = $savedAd; Remove-Item -LiteralPath $cfgRoot -Recurse -Force -ErrorAction SilentlyContinue }
       $savedHip = $env:HIP_PATH; $savedPath = $env:PATH
       try {
-        $env:HIP_PATH = $env:TEMP; $env:PATH = (Join-Path $env:TEMP 'cie-nonexistent-dir') + ';' + $env:PATH
+        $hipFake = Join-Path $work ('hipsdk-' + [guid]::NewGuid().ToString('N').Substring(0, 8)); New-Item -ItemType Directory (Join-Path $hipFake 'bin') | Out-Null
+        Set-Content -LiteralPath (Join-Path $hipFake 'bin\hipblas.dll') -Value 'x'
+        $env:HIP_PATH = $hipFake; $env:PATH = (Join-Path $env:TEMP 'cie-nonexistent-dir') + ';' + $env:PATH
         $cp = Get-CieChildPath (Join-Path $work 'llama-server.exe')
-        Assert-That ($cp -notmatch 'cie-nonexistent-dir' -and @($cp -split ';') -notcontains (Join-Path $env:TEMP 'bin') -and (Test-CieAdminOnlyWritable $env:TEMP) -eq $false) 'child PATH: no inherited PATH entry and no HIP_PATH folder that other accounts can write to (TEMP is refused)'
+        Assert-That ($cp -notmatch 'cie-nonexistent-dir' -and @($cp -split ';') -contains (Join-Path $hipFake 'bin')) 'child PATH: no inherited PATH entry; HIP_PATH\bin with hipblas.dll is used (any folder: the installation is trusted)'
         Assert-That (($cp -split ';')[0] -eq $work -and $cp -match [regex]::Escape([Environment]::SystemDirectory)) 'child PATH starts with the server folder and has the system folder'
+        $env:HIP_PATH = $env:TEMP
+        Assert-That (@((Get-CieChildPath (Join-Path $work 'llama-server.exe')) -split ';') -notcontains (Join-Path $env:TEMP 'bin')) 'child PATH: a HIP_PATH whose bin holds no hipblas.dll is not used'
+        Remove-Item -LiteralPath $hipFake -Recurse -Force
         $shared = Join-Path $env:TEMP ('cie-shared-' + [guid]::NewGuid().ToString('N')); New-Item -ItemType Directory $shared | Out-Null
         try {
-          $sharedOk = Test-CieAdminOnlyWritable $shared -AllowCurrentUser
-          $threw = $false; try { $null = Get-CieChildPath (Join-Path $shared 'llama-server.exe') } catch { $threw = $_.Exception.Message -match 'can be changed by another account' }
-          Assert-That ($sharedOk -or $threw) ('a server folder that another account can change is refused (TEMP here: other accounts can write = ' + (-not $sharedOk) + ')')
+          $threw = $null; try { $null = Get-CieChildPath (Join-Path $shared 'llama-server.exe') } catch { $threw = $_.Exception.Message }
+          Assert-That ($null -eq $threw) 'a server folder under TEMP (other accounts may write there on this PC) is accepted: the installation is trusted, not checked'
         } finally { [System.IO.Directory]::Delete($shared, $true) }
+        $threw = $null; try { $null = Get-CieChildPath 'C:\a;b\llama-server.exe' } catch { $threw = $_.Exception.Message }
+        Assert-That ($threw -match 'contains a ";"') 'a server folder with ";" (would split PATH) is refused with that reason'
       } finally { $env:HIP_PATH = $savedHip; $env:PATH = $savedPath }
       $env:GGML_BACKEND_PATH = 'C:\nonexistent\backend.dll'
       try { $g = Get-GateText @{ Device = 'ROCm1' }; Assert-That ($null -ne $g.text -and $g.code -eq 2 -and $g.text -match 'GGML_BACKEND_PATH') 'GGML_BACKEND_PATH set: refused (exit 2) with one isolated GPU' } finally { Remove-Item Env:\GGML_BACKEND_PATH -ErrorAction SilentlyContinue }
@@ -622,7 +628,7 @@ try {
     foreach ($ec in @('-1073741515')) {
       $env:CIE_MOCK_LIST_EXIT = $ec; $env:CIE_MOCK_LIST_GARBAGE = '1'
       try {
-        $g = Get-GateText; Assert-That ($g.code -eq 3 -and $g.text -match 'could not start \(missing DLL\? run check-deps.ps1\)' -and $g.text -match '0xC0000135' -and $g.text -notmatch 'name a device') 'probe exit -1073741515 (0xC0000135): exit 3, missing-DLL message with the hex code'
+        $g = Get-GateText; Assert-That ($g.code -eq 3 -and $g.text -match 'a DLL was not found' -and $g.text -match 'doctor' -and $g.text -match 'HIP_PATH' -and $g.text -match '0xC0000135' -and $g.text -notmatch 'name a device') 'probe exit -1073741515 (0xC0000135): exit 3, missing-DLL message with the hex code'
         $g = Get-GateText @{ Device = 'ROCm1' }; Assert-That ($g.code -eq 3) 'the same with -Device: exit 3'
       } finally { Remove-Item Env:\CIE_MOCK_LIST_EXIT -ErrorAction SilentlyContinue; Remove-Item Env:\CIE_MOCK_LIST_GARBAGE -ErrorAction SilentlyContinue }
       break
