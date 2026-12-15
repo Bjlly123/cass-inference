@@ -4,7 +4,7 @@
 
 CIE is a small, openly licensed distribution of [llama.cpp](https://github.com/ggml-org/llama.cpp). It applies a few reviewable patches to a pinned upstream commit and is aimed at running large mixture-of-experts (MoE) models on consumer AMD GPUs. It is **not** a new engine written from scratch: almost everything in this repository is upstream llama.cpp and ggml, by the ggml authors and llama.cpp contributors.
 
-> **Status: `v0.2.0-alpha.1` (experimental prerelease).** The features below are opt-in and off by default. Only one platform has been hardware-tested (see [Tested hardware](#tested-hardware)). Do not expose the management endpoint to untrusted networks or users. Live resizing is recommended on a standalone `llama-server` instance, not on a router-managed child (see [Known limitations](#known-limitations)).
+> **Status: `v0.3.0-alpha.1` (experimental prerelease).** The features below are opt-in and off by default. Only one platform has been hardware-tested (see [Tested hardware](#tested-hardware)). Do not expose the management endpoint to untrusted networks or users. Live resizing is recommended on a standalone `llama-server` instance, not on a router-managed child (see [Known limitations](#known-limitations)).
 
 CIE is not affiliated with or endorsed by ggml-org, the llama.cpp project or AMD.
 
@@ -21,6 +21,13 @@ CIE is not affiliated with or endorsed by ggml-org, the llama.cpp project or AMD
 | **HIP graph re-instantiation** (`GGML_CUDA_GRAPH_REINSTANTIATE`, enabled by being set) | Replaces the GPU graph *update* call with destroy + instantiate. This is an availability mitigation for an access violation we observed in the HIP runtime on ROCm 6.4 / Windows during a chunked-prefill sequence. Development debugging pointed at `hipGraphExecUpdate`; those records are not part of this release. | off | experimental mitigation, not a root-cause fix |
 
 Everything else (the MoE expert cache itself, direct-I/O expert streaming, CPU expert execution `--moe-cache-cpu-share`, native multi-token prediction, quantization, the backends) comes from upstream llama.cpp. `--moe-cache-cpu-share` above 0 is **numerically unqualified** in CIE's tests: do not rely on it for output quality. See [CIE-PATCHES.md](CIE-PATCHES.md) for the patch list against upstream.
+
+Experimental features added in `v0.3.0-alpha.1` (all opt-in and off by default; measured on one machine only):
+
+- [docs/cie/prefill-readahead.md](docs/cie/prefill-readahead.md): read-ahead of the experts of large batches, and the prefill profile.
+- [docs/cie/prefill-cache-fill.md](docs/cie/prefill-cache-fill.md): fill the expert cache after a long prompt.
+- [docs/cie/context-resize.md](docs/cie/context-resize.md): resize the context capacity of a live server.
+- [docs/cie/performance-configuration.md](docs/cie/performance-configuration.md): measured runtime settings for speed on one AMD GPU (graphs off, a larger expert cache).
 
 ### Why an elastic expert cache?
 
