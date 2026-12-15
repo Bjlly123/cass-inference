@@ -721,7 +721,9 @@ try {
   foreach ($case in @(
       @{ n = '--api-key in -ServerArgs'; a = @('-ServerArgs', '"--api-key secret"'); env = @{} },
       @{ n = 'LLAMA_API_KEY in the environment'; a = @(); env = @{ LLAMA_API_KEY = 'secret' } },
-      @{ n = 'a ! in the model path'; a = @(); env = @{}; model = 'x!CIE_MODEL!.gguf' })) {
+      @{ n = 'a ! in the model path'; a = @(); env = @{}; model = 'x!CIE_MODEL!.gguf' },
+      @{ n = 'GGML_BACKEND_PATH with -AllDevices (plain run)'; a = @('-AllDevices'); env = @{ GGML_BACKEND_PATH = 'C:\nonexistent\backend.dll' } },
+      @{ n = 'an invalid -AdapterLuid (checked before the start, not after)'; a = @('-AdapterLuid', 'zz-not-hex'); env = @{} })) {
     Remove-Item -LiteralPath (Join-Path $work 'args.txt') -ErrorAction SilentlyContinue
     foreach ($k2 in $case.env.Keys) { Set-Item -Path "Env:\$k2" -Value $case.env[$k2] }
     try {

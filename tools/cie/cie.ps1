@@ -1423,6 +1423,7 @@ function Invoke-CieRun {
   $akArgs = @(@(Split-CieArgString $P.ServerArgs) | Where-Object { $_ -match '(?i)^--api[-_]key([-_]file)?(=|$)' } | ForEach-Object { ($_ -split '=', 2)[0] })
   $akEnv = @(@('LLAMA_API_KEY', 'LLAMA_ARG_API_KEY_FILE') | Where-Object { [Environment]::GetEnvironmentVariable($_, 'Process') })
   if ($akArgs.Count -gt 0 -or $akEnv.Count -gt 0) { Write-Host ('error: cie.ps1 does not support a server API key in this release ({0} is set): its own requests to the server carry none. Remove it, or start llama-server yourself. Nothing was started.' -f ((@($akArgs) + @($akEnv)) -join ', ')); return 2 }
+  if ([Environment]::GetEnvironmentVariable('GGML_BACKEND_PATH', 'Process')) { Write-Host 'error: GGML_BACKEND_PATH is set in the environment; llama-server would load that backend library (for example from another llama.cpp installation). Remove it for this shell. Nothing was started.'; return 2 }
   $plan = Get-CieRunPlan $P
   $exe = Find-CieServer $P.Server
   $meta = Find-CieCmdMeta (@($plan.Args) + @($exe, $P.LogDir))   # the launch goes through cmd.exe: no metacharacters in anything that reaches it
@@ -1456,11 +1457,11 @@ function Invoke-CieRun {
   $outF = Join-Path $logDir 'server.out.log'; $errF = Join-Path $logDir 'server.err.log'
   Write-Host ('starting llama-server (logs in {0})' -f $logDir)
   Write-Host ('devices: {0}' -f $dev.Note)
+  $luid = ''; if ($P.AdapterLuid) { try { $luid = ConvertTo-CieLuidKey $P.AdapterLuid } catch { Write-Host ('error: -AdapterLuid: {0}. Nothing was started.' -f $_.Exception.Message); return 2 } }
   $proc = Start-CieServerProcess $exe $plan.Args $token $outF $errF $dev.Env
   $ctx = $null
   try {
     $url = 'http://127.0.0.1:' + $P.Port
-    $luid = ''; if ($P.AdapterLuid) { $luid = ConvertTo-CieLuidKey $P.AdapterLuid }
     $ctx = New-CieContext $url $token @($proc.Id) $luid $say
     $ctx.JsonLog = Join-Path $logDir 'decisions.jsonl'
     Write-CieJsonLine $ctx @{ event = 'launch'; child_env = $dev.Env; dev = $dev.ChildDevice; note = $dev.Note }
@@ -1508,7 +1509,7 @@ function Invoke-CieRun {
       if ($proc.HasExited) {
         $ec = $proc.ExitCode
         $hint = ''
-        if ($ec -eq -1073741515 -or $ec -eq 3221225781) { $hint = ' (0xC0000135, a DLL was not found: hipblas.dll or another HIP runtime DLL; the server gets only a HIP SDK bin folder under Program Files that only administrators can change (HIP_PATH or C:\Program Files\AMD\ROCm\<version>\bin), not the inherited PATH; run "cie.ps1 doctor")' }
+        if ($ec -eq -1073741515 -or $ec -eq 3221225781) { $hint = ' (0xC0000135, a DLL was not found: hipblas.dll or another HIP runtime DLL; the server gets one HIP SDK bin folder, HIP_PATH\bin or else C:\Program Files\AMD\ROCm\<version>\bin, the first holding hipblas.dll, not the inherited PATH; run "cie.ps1 doctor")' }
         elseif ($ec -eq -1073741701 -or $ec -eq 3221225595) { $hint = ' (0xC000007B, wrong-architecture or damaged DLL)' }
         elseif ($tail -match 'out of memory|failed to allocate|hipMalloc') { $hint = ' (looks like an out-of-memory failure at load: the model, KV cache and compute buffers do not fit on the GPU even with the initial cache; lower -Context or -UBatch, or use a GPU with more memory)' }
         throw ("llama-server exited during start with code {0}{1}`n--- last log lines ---`n{2}" -f $ec, $hint, $tail)
@@ -1536,7 +1537,11 @@ function Invoke-CieRun {
     return $code
   } catch {
     Write-Host ('[error] ' + $_.Exception.Message)
-    if ($null -ne $ctx -and $null -ne $ctx.StopServer) { $null = & $ctx.StopServer } elseif ($proc) { $null = Stop-CieProcesses @($proc) $say }
+    if ($null -ne $ctx -and $null -ne $ctx.StopServer) { $null = & $ctx.StopServer }
+    elseif ($proc) {   # no session yet: stop cmd.exe AND the llama-server it may already have started (tree read before anything is killed)
+      $tree = @(Get-CieProcessTree $proc.Id | Where-Object { $_ -ne $proc.Id } | ForEach-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue } | Where-Object { $null -ne $_ })
+      $null = Stop-CieProcesses (@($tree) + @($proc)) $say
+    }
     return 3
   } finally {
     foreach ($pc in $script:CieProcCounters.Values) { try { $pc.Dispose() } catch { } }

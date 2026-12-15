@@ -161,7 +161,9 @@ if (-not $Quiet) {
 }
 $sdkOnPath = @($found.Keys | Where-Object { $_ -match '^(hipblas|rocblas|amd_comgr)' -and $found[$_] -like 'PATH: *' })
 if ($sdkOnPath.Count -gt 0) {
-    Write-Host ("  NOTE     {0} found only on PATH ({1}). tools\cie\cie.ps1 run will not find it there: set HIP_PATH to the SDK folder that holds bin\hipblas.dll." -f ($sdkOnPath -join ', '), $found[$sdkOnPath[0]])
+    Write-Host ("  NOT FOUND FOR cie.ps1 run  {0}: found only on PATH ({1}). Starting the programs directly from this shell works, but tools\cie\cie.ps1 run does not use PATH." -f ($sdkOnPath -join ', '), $found[$sdkOnPath[0]])
+    Write-Host 'RESULT: cie.ps1 run WOULD NOT FIND THE HIP SDK. Set HIP_PATH to the SDK folder that holds bin\hipblas.dll (or install the SDK in its default folder), open a new shell, then run this check again.'
+    exit 2
 } elseif (-not $Quiet -and $runHip) { Write-Host "  cie.ps1 run will use the HIP SDK DLLs in $runHip" }
 if ($missing.Count -eq 0) { Write-Host 'RESULT: OK, every imported DLL was found.'; exit 0 }
 foreach ($k in $missing.Keys) {
