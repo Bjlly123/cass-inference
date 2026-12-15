@@ -565,6 +565,13 @@ try {
           Assert-That ($null -eq $g.text -and @($pl.Args | Where-Object { $_ -eq '--standalone' }).Count -eq 0) "a config.ini under %$which% with -AllDevices: no --standalone (upstream behaviour)"
         }
       } finally { $env:PROGRAMDATA = $savedPd; $env:APPDATA = $savedAd; Remove-Item -LiteralPath $cfgRoot -Recurse -Force -ErrorAction SilentlyContinue }
+      $savedHip = $env:HIP_PATH; $savedPath = $env:PATH
+      try {
+        $env:HIP_PATH = $env:TEMP; $env:PATH = (Join-Path $env:TEMP 'cie-nonexistent-dir') + ';' + $env:PATH
+        $cp = Get-CieChildPath 'C:\x\bin\llama-server.exe'
+        Assert-That ($cp -notmatch [regex]::Escape($env:TEMP) -and (Test-CieAdminOnlyWritable $env:TEMP) -eq $false) 'child PATH: no inherited PATH entry and no HIP_PATH folder that other accounts can write to (TEMP is refused)'
+        Assert-That (($cp -split ';')[0] -eq 'C:\x\bin' -and $cp -match [regex]::Escape([Environment]::SystemDirectory)) 'child PATH starts with the server folder and has the system folder'
+      } finally { $env:HIP_PATH = $savedHip; $env:PATH = $savedPath }
       $env:GGML_BACKEND_PATH = 'C:\nonexistent\backend.dll'
       try { $g = Get-GateText @{ Device = 'ROCm1' }; Assert-That ($null -ne $g.text -and $g.code -eq 2 -and $g.text -match 'GGML_BACKEND_PATH') 'GGML_BACKEND_PATH set: refused (exit 2) with one isolated GPU' } finally { Remove-Item Env:\GGML_BACKEND_PATH -ErrorAction SilentlyContinue }
       $env:LLAMA_ARG_CTX_SIZE = '4096'

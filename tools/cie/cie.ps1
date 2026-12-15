@@ -717,6 +717,50 @@ function Get-CieHipBinDirs {
   return $dirs
 }
 
+function Test-CieAdminOnlyWritable {
+  # $true when no account other than SYSTEM, Administrators and TrustedInstaller may write, delete or re-permission the folder or the
+  # DLLs in it (the default for C:\Program Files). An unreadable access list counts as writable.
+  param([string]$Dir)
+  $trusted = @('S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
+  $w = [System.Security.AccessControl.FileSystemRights]'WriteData, AppendData, WriteExtendedAttributes, WriteAttributes, Delete, DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership'
+  try {
+    $items = @((Get-Item -LiteralPath $Dir -ErrorAction Stop)) + @(Get-ChildItem -LiteralPath $Dir -Filter '*.dll' -File -ErrorAction Stop)
+    foreach ($it in $items) {
+      $acl = $it.GetAccessControl('Access')
+      foreach ($r in $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {
+        if ($r.AccessControlType -ne 'Allow') { continue }
+        if (($r.PropagationFlags -band [System.Security.AccessControl.PropagationFlags]::InheritOnly) -ne 0) { continue }   # applies to children only
+        if (($r.FileSystemRights -band $w) -eq 0) { continue }
+        if ($trusted -notcontains $r.IdentityReference.Value) { return $false }
+      }
+    }
+    return $true
+  } catch { return $false }
+}
+
+function Get-CieTrustedHipBin {
+  # The one HIP SDK bin folder the probe and the server may load DLLs from (hipblas.dll, rocblas.dll, ...): under Program Files and not
+  # writable by other accounts. HIP_PATH is only a hint: a folder that fails the check is not used. Returns '' when none qualifies.
+  $pf = [Environment]::GetFolderPath('ProgramFiles').TrimEnd('\') + '\'
+  foreach ($b in (Get-CieHipBinDirs)) {
+    try { $full = [System.IO.Path]::GetFullPath($b).TrimEnd('\') } catch { continue }
+    if (-not ($full + '\').StartsWith($pf, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+    if (Test-CieAdminOnlyWritable $full) { return $full }
+  }
+  return ''
+}
+
+function Get-CieChildPath {
+  # PATH for the probe and the server: the server's folder, the checked HIP SDK bin folder and the Windows system folders, nothing
+  # inherited (a folder on the caller's PATH could hold a DLL that the server would load before any of its checks run)
+  param([string]$Exe)
+  $sys = [Environment]::SystemDirectory; $win = Split-Path -Parent $sys
+  $parts = @((Split-Path -Parent $Exe))
+  $hip = Get-CieTrustedHipBin; if ($hip) { $parts += $hip }
+  $parts += @($sys, $win, (Join-Path $sys 'Wbem'), (Join-Path $sys 'WindowsPowerShell\v1.0'))
+  return ($parts -join ';')
+}
+
 function Get-CiePeImports {
   # names of the DLLs a PE file imports (import table and delay-import table); reads headers only, no extra tools
   param([string]$Path)
@@ -1028,8 +1072,7 @@ function Start-CieServerProcess {
   $oldPath = $env:PATH; $oldTok = $env:LLAMA_MOE_CACHE_TOKEN
   $oldEnv = @{}; foreach ($k in $ExtraEnv.Keys) { $oldEnv[$k] = [Environment]::GetEnvironmentVariable($k, 'Process') }
   try {
-    $hip = @(Get-CieHipBinDirs)
-    if ($hip.Count -gt 0) { $env:PATH = ($hip -join ';') + ';' + $env:PATH }   # only this process and its children
+    $env:PATH = Get-CieChildPath $Exe   # only for the start of this child (restored below); the inherited PATH is not used
     $env:LLAMA_MOE_CACHE_TOKEN = $Token
     foreach ($k in $ExtraEnv.Keys) { [Environment]::SetEnvironmentVariable($k, [string]$ExtraEnv[$k], 'Process') }
     # cmd.exe does the redirection to the log files and Start-Process uses ShellExecute, which does not hand our inheritable handles
@@ -1165,8 +1208,7 @@ function Invoke-CieDeviceProbe {
     $psi.WorkingDirectory = Split-Path -Parent $Exe
     $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
     $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
-    $hip = @(Get-CieHipBinDirs)
-    if ($hip.Count -gt 0) { $psi.EnvironmentVariables['PATH'] = ($hip -join ';') + ';' + $env:PATH }
+    $psi.EnvironmentVariables['PATH'] = Get-CieChildPath $Exe
     $p = [System.Diagnostics.Process]::Start($psi)
     $outT = $p.StandardOutput.ReadToEndAsync(); $errT = $p.StandardError.ReadToEndAsync()
     $exited = $false
@@ -1479,7 +1521,7 @@ function Invoke-CieRun {
       if ($proc.HasExited) {
         $ec = $proc.ExitCode
         $hint = ''
-        if ($ec -eq -1073741515 -or $ec -eq 3221225781) { $hint = ' (0xC0000135, a DLL was not found: hipblas.dll or another HIP runtime DLL is not on PATH; run "cie.ps1 doctor")' }
+        if ($ec -eq -1073741515 -or $ec -eq 3221225781) { $hint = ' (0xC0000135, a DLL was not found: hipblas.dll or another HIP runtime DLL; the server gets only a HIP SDK bin folder under Program Files that only administrators can change (HIP_PATH or C:\Program Files\AMD\ROCm\<version>\bin), not the inherited PATH; run "cie.ps1 doctor")' }
         elseif ($ec -eq -1073741701 -or $ec -eq 3221225595) { $hint = ' (0xC000007B, wrong-architecture or damaged DLL)' }
         elseif ($tail -match 'out of memory|failed to allocate|hipMalloc') { $hint = ' (looks like an out-of-memory failure at load: the model, KV cache and compute buffers do not fit on the GPU even with the initial cache; lower -Context or -UBatch, or use a GPU with more memory)' }
         throw ("llama-server exited during start with code {0}{1}`n--- last log lines ---`n{2}" -f $ec, $hint, $tail)
