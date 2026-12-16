@@ -145,6 +145,8 @@ public:
     void abort_copy(ggml_backend_t backend);
     // the end of a graph: drops the reads that no thread has started, with or without the profile
     void readahead_cancel() noexcept;
+    // the number of tokens of the ubatch whose graph is about to run (the host tier serves only ubatches up to LLAMA_MOE_HOST_TIER_MAX_BATCH tokens); reset when the graph ends
+    void set_ubatch_tokens(int64_t n_tokens) noexcept;
     // after the graph is issued: releases the read-ahead jobs that are left (waits for the uploads from them), for the profile
     void readahead_finish();
 

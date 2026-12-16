@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <cmath>
 #include <condition_variable>
@@ -22,6 +23,7 @@
 #include <fstream>
 #include <functional>
 #include <mutex>
+#include <new>
 #include <shared_mutex>
 #include <sstream>
 #include <string>
@@ -624,6 +626,10 @@ struct moe_cache_reader {
             LLAMA_LOG_WARN("%s: the experts are not mmap'd from the model files, direct I/O is not used\n", __func__);
             return;
         }
+        bad_flags.reset(new (std::nothrow) std::atomic<bool>[files.size()]);
+        for (size_t i = 0; bad_flags && i < files.size(); ++i) {
+            bad_flags[i].store(false);
+        }
         for (ggml_backend_t backend : backends) {
             ggml_backend_dev_t dev = ggml_backend_get_device(backend);
             ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(dev);
@@ -767,6 +773,10 @@ struct moe_cache_reader {
             uint8_t rej = 0;
             if (p.n_parts > 0) {
                 res = copy_parts(p);
+            } else if (p.src != nullptr && any_bad() && is_bad(find(p.src, 1))) {
+                // the file was rejected after this piece was queued: it is not read, its bytes are uploaded from the mapping (rej = 2: skipped, nothing was read)
+                res = false;
+                rej = 2;
             } else {
                 res = read_piece(p, got, span);
                 // with a verification mode, what was read is compared with the mapping before the piece can be published (its upload is not issued before)
@@ -843,11 +853,29 @@ struct moe_cache_reader {
     // files whose staged bytes differed from the mapping (read-ahead verification): nothing is read from them with direct I/O or staged any more,
     // their uploads come from the mapping, also after the read-ahead is switched off and for ranges that were queued before the file was rejected
     // owned here, not by the read-ahead, so that tearing the read-ahead down cannot forget a rejection; used only by the thread that issues the uploads
-    std::unordered_set<const file *> bad_files;
+    // one flag per file, allocated with the reader: recording a rejection allocates nothing and cannot fail (if the flags could not be allocated, a rejection stands for every file)
+    std::unique_ptr<std::atomic<bool>[]> bad_flags;
+    std::atomic<bool> any_bad_flag{false};
+    std::atomic<bool> all_bad_flag{false};
+
+    bool any_bad() const {
+        return any_bad_flag.load(std::memory_order_acquire);
+    }
+    bool is_bad(const file * f) const {
+        if (!any_bad()) {
+            return false;
+        }
+        return all_bad_flag.load(std::memory_order_acquire) || (f != nullptr && bad_flags && bad_flags[(size_t) (f - files.data())].load(std::memory_order_acquire));
+    }
 
     // a file whose bytes differ from its mapping: nothing is staged from it, and the host tier (which may hold bytes of it) is dropped and no longer used
-    void reject_file(const file * f) {
-        bad_files.insert(f);
+    void reject_file(const file * f) noexcept {
+        if (bad_flags && f != nullptr) {
+            bad_flags[(size_t) (f - files.data())].store(true, std::memory_order_release);
+        } else {
+            all_bad_flag.store(true, std::memory_order_release);
+        }
+        any_bad_flag.store(true, std::memory_order_release);
         if (tier != nullptr) {
             tier->disable();
         }
@@ -956,7 +984,7 @@ struct moe_cache_reader {
         pieces.clear();
         for (const range & r : ranges) {
             const file * f = find(r.src, r.size);
-            if (f == nullptr || bad_files.count(f) > 0) {
+            if (f == nullptr || is_bad(f)) {
                 ggml_backend_tensor_set_async(backend, r.dst, r.src, r.offs, r.size);
                 if (pf) {
                     prof->bytes_mmap += r.size;
@@ -983,7 +1011,7 @@ struct moe_cache_reader {
             tier_parts.reserve(hits->size());
             for (size_t i = 0; i < hits->size(); ) {
                 const range & r0 = (*hits)[i];
-                if (const file * f = find(r0.src, r0.size); f != nullptr && bad_files.count(f) > 0) {
+                if (const file * f = find(r0.src, r0.size); f != nullptr && is_bad(f)) {
                     // a file that was found to differ from its mapping: the queued hits of it come from the mapping
                     ggml_backend_tensor_set_async(backend, r0.dst, r0.src, r0.offs, r0.size);
                     if (pf) {
@@ -1080,13 +1108,13 @@ struct moe_cache_reader {
                     state[i] = 2;
                 }
             }
-            if (p.buf != nullptr && state[i] == 2 && p.rejected != 0 && p.src != nullptr) {
+            if (p.buf != nullptr && state[i] == 2 && p.rejected == 1 && p.src != nullptr) {
                 // the file of a rejected piece is not read with direct I/O again (see reject_file): the later pieces and uploads take it from the mapping
                 if (const file * f = find(p.src, 1)) {
                     reject_file(f);
                 }
             }
-            if (p.buf != nullptr && state[i] == 2 && p.rejected != 0 && pf) {
+            if (p.buf != nullptr && state[i] == 2 && p.rejected == 1 && pf) {
                 // a read that the verification rejected was read, and is not uploaded (the range is uploaded from the mapping below, not read again)
                 const size_t span = std::max(p.span, p.skew + p.n);
                 const size_t got  = std::max(p.got, span);
@@ -1487,7 +1515,7 @@ struct moe_cache_readahead {
             size_t off = 0;
             for (const auto & [src, len] : extents) {
                 const moe_cache_reader::file * f = rd.find(src, len);
-                if (f == nullptr || len == 0 || rd.bad_files.count(f) > 0) {
+                if (f == nullptr || len == 0 || rd.is_bad(f)) {
                     continue;
                 }
                 const size_t offs   = (size_t) (src - f->addr);
@@ -1913,7 +1941,7 @@ struct moe_cache_readahead {
     // uploads r: the segments of it that are in the transit are copied from there on the device (after the event of their upload), the other parts of r come
     // from the arena, or are added to rest if the arena cannot serve them
     bool serve(ggml_backend_t be, const moe_cache_reader::range & r, std::vector<moe_cache_reader::range> & rest) {
-        if (!tr_on || cur == nullptr || be != backend || r.size == 0 || cur->segs.empty() || !rd.bad_files.empty()) {
+        if (!tr_on || cur == nullptr || be != backend || r.size == 0 || cur->segs.empty() || (rd.any_bad() && rd.is_bad(rd.find(r.src, r.size)))) {
             return serve_arena(be, r);
         }
         job & j = *cur;
@@ -2019,9 +2047,9 @@ struct moe_cache_readahead {
         if (be != backend || r.size == 0) {
             return false;
         }
-        if (!rd.bad_files.empty()) {
+        if (rd.any_bad()) {
             const moe_cache_reader::file * f = rd.find(r.src, r.size);
-            if (f != nullptr && rd.bad_files.count(f) > 0) {
+            if (f != nullptr && rd.is_bad(f)) {
                 ggml_backend_tensor_set_async(be, r.dst, r.src, r.offs, r.size);
                 if (prof) {
                     prof->bytes_mmap += r.size;
@@ -2675,14 +2703,9 @@ struct llama_moe_cache::impl {
         return llama_moe_host_tier::serves_batch(tier_max_batch, tier_tokens);
     }
     // the ubatch whose experts are copied has n tokens (0 = none): the reader cuts its pieces at expert boundaries only for a ubatch that the tier serves
-    // decided once per graph, by the first callback (the ubatch size), and kept until the graph ends (0): a model that crops the rows of its last layer must not
-    // change what the tier serves in the middle of the graph
-    bool tier_decided = false;
+    // set by the context from the size of the ubatch BEFORE the graph runs (llama_context::process_ubatch) and cleared when the graph ends: the callbacks see the rows
+    // that a model keeps in its last layers (qwen3moe crops to the output rows), which are not the size of the ubatch and must not change what the tier serves
     void set_tier_tokens(int64_t n) {
-        if (n > 0 && tier_decided) {
-            return;
-        }
-        tier_decided = n > 0;
         tier_tokens  = n;
         if (reader) {
             reader->tier_cut = tier_serves();
@@ -4006,7 +4029,6 @@ struct llama_moe_cache::impl {
     }
 
     void ra_begin(const ggml_tensor * w, const std::vector<bool> & used, int64_t n_tokens) {
-        set_tier_tokens(n_tokens);
         ra_cur = -1;
         if (!ra) {
             return;
@@ -4889,7 +4911,6 @@ struct llama_moe_cache::impl {
         const int32_t n_used = l.n_used;
         GGML_ASSERT(n_used > 0 && ggml_nelements(sel) % n_used == 0);
         const int64_t n_tokens = ggml_nelements(sel)/n_used;
-        set_tier_tokens(n_tokens);
 
         ids.resize(ggml_nelements(sel));
         ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));
@@ -5249,6 +5270,10 @@ void llama_moe_cache::flush_uploads(ggml_backend_t backend) {
 
 void llama_moe_cache::abort_copy(ggml_backend_t backend) {
     pimpl->abort_copy(backend);
+}
+
+void llama_moe_cache::set_ubatch_tokens(int64_t n_tokens) noexcept {
+    pimpl->set_tier_tokens(n_tokens);
 }
 
 void llama_moe_cache::readahead_cancel() noexcept {
