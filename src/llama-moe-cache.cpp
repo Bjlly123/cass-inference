@@ -154,6 +154,30 @@ struct moe_cache_lru {
         list_of[s] = c;
     }
 
+    // move slot s to the least recently used end (the head) of list c: where an emptied slot belongs
+    void move_to_head(int32_t s, int c) {
+        const int from = list_of[s];
+        if (prev[s] >= 0) {
+            next[prev[s]] = next[s];
+        } else {
+            head[from] = next[s];
+        }
+        if (next[s] >= 0) {
+            prev[next[s]] = prev[s];
+        } else {
+            tail[from] = prev[s];
+        }
+        prev[s] = -1;
+        next[s] = head[c];
+        if (head[c] >= 0) {
+            prev[head[c]] = s;
+        } else {
+            tail[c] = s;
+        }
+        head[c] = s;
+        list_of[s] = c;
+    }
+
     // key = index of an expert of a layer in crf and last_use
     int32_t make_key(int32_t il, int32_t e) const { return il*n_expert + e; }
     int32_t key_layer (int32_t key) const { return key / n_expert; }
@@ -2077,6 +2101,8 @@ struct llama_moe_cache::impl {
 
     // LLAMA_MOE_CACHE_PREFILL_FILL=1: a large batch puts the experts that it used the most into empty slots of the cache, see prefill_fill
     bool    prefill_mode   = false;
+    bool    prefill_replace = false; // LLAMA_MOE_CACHE_PREFILL_FILL=2: when a layer has no empty slot left, a fill may replace SEEDED experts that nothing has used since the seed
+    std::vector<int64_t> seed_clock; // [n_layer] the layer clock right after a seed file was loaded, -1 (or empty) for layers no seed file filled
     bool    prefill_verify = false; // LLAMA_MOE_CACHE_PREFILL_FILL_VERIFY: compare the bytes of the filled slots with the host experts before the next graph
     int32_t prefill_share  = 100; // LLAMA_MOE_CACHE_PREFILL_SHARE: percent of its share of the slots (slots of the group / layers of the group) that a layer may hold after a fill
     int32_t prefill_last   = 128; // LLAMA_MOE_CACHE_PREFILL_LAST: the experts of this many tokens at the end of a batch rank first
@@ -2099,6 +2125,7 @@ struct llama_moe_cache::impl {
         size_t  unpublished = 0; // slots that the copies of a given up plan wrote, empty slots that no lookup refers to
         size_t  bytes    = 0; // copied on the device
         int64_t us       = 0; // time to issue the copies
+        size_t  replaced = 0; // experts taken out of the cache to make room for a fill (LLAMA_MOE_CACHE_PREFILL_FILL=2)
     } pf_graph, pf_total;
     std::vector<std::pair<int32_t, int32_t>> pf_touched; // (group, slot) of the fills of this graph that are not checked yet
     size_t pf_written  = 0; // slots made visible
@@ -2313,7 +2340,8 @@ struct llama_moe_cache::impl {
             write_trace_header(split_sum);
         }
         if (const char * v = getenv("LLAMA_MOE_CACHE_PREFILL_FILL"); v != nullptr && *v != '\0') {
-            prefill_mode = atoi(v) == 1; // only 1 is on
+            prefill_mode    = atoi(v) == 1 || atoi(v) == 2; // 1: empty slots only, 2: also replace seeded experts that nothing used since the seed
+            prefill_replace = atoi(v) == 2;
         }
         if (const char * v = getenv("LLAMA_MOE_CACHE_PREFILL_FILL_VERIFY"); v != nullptr && *v != '\0') {
             prefill_verify = atoi(v) != 0;
@@ -2334,8 +2362,12 @@ struct llama_moe_cache::impl {
             LLAMA_LOG_WARN("%s: LLAMA_MOE_CACHE_PREFILL_FILL is off with a CPU share\n", __func__);
         }
         if (prefill_mode) {
-            LLAMA_LOG_INFO("%s: large batches fill empty slots (LLAMA_MOE_CACHE_PREFILL_FILL=1), up to %d%% of the share of a layer, the last %d tokens rank first%s\n", __func__,
+            LLAMA_LOG_INFO("%s: large batches fill empty slots%s (LLAMA_MOE_CACHE_PREFILL_FILL=%d), up to %d%% of the share of a layer, the last %d tokens rank first%s\n", __func__,
+                prefill_replace ? " and replace seeded experts that nothing used since the seed" : "", prefill_replace ? 2 : 1,
                 prefill_share, prefill_last, prefill_verify ? ", verified" : "");
+        }
+        if (!prefill_mode) {
+            prefill_replace = false;
         }
 
         // small ubatches look up and fill the cache within the graph (see build_lookup), but not with a CPU share (the CPU needs the misses)
@@ -3435,8 +3467,8 @@ struct llama_moe_cache::impl {
     }
 
     // which experts of layer il get which empty slots: reads the lookup state, changes nothing
-    void prefill_make_plan(const group & g, int32_t il, const int32_t * ids, int64_t n_used, int64_t n_tokens, size_t stride_used, size_t stride_token) {
-        const moe_cache_lru & lru = g.lru;
+    void prefill_make_plan(group & g, int32_t il, const int32_t * ids, int64_t n_used, int64_t n_tokens, size_t stride_used, size_t stride_token) {
+        moe_cache_lru & lru = g.lru;
         const int32_t n_expert = lru.n_expert;
 
         pf_plan.valid = true;
@@ -3495,6 +3527,43 @@ struct llama_moe_cache::impl {
         for (int32_t s = lru.head[0]; s >= 0 && empty_slots.size() < std::min(need.size(), n_budget) && lru.key_of[s] < 0; s = lru.next[s]) {
             empty_slots.push_back(s);
         }
+        // LLAMA_MOE_CACHE_PREFILL_FILL=2: a cache filled from a seed file has no empty slots, so the fill of the first prompts could not take the experts that the
+        // generation is about to use (measured: first-request decode 23.5 instead of 26.9 t/s). The wanted experts that got no empty slot then replace SEEDED
+        // experts of this layer that nothing has used since the seed (last use before the seed clock) and that this plan does not want, the least valuable first
+        // (the score of victim(): age over 2^class). Without a seed file, or once the seeded experts were used, this changes nothing: =2 is then =1.
+        // The replaced experts leave the lookup NOW, before any copy: a plan that is given up leaves empty slots, never a slot that the lookup maps to bytes of
+        // another expert. The later tensors of this layer copy from the lookup state of their own callback, so they upload a replaced expert instead of reading
+        // its old slot; the read-ahead of the other tensors is planned after this callback (readahead_end) and so reads them too.
+        if (prefill_replace && empty_slots.size() < need.size() && (size_t) il < seed_clock.size() && seed_clock[il] >= 0) {
+            std::vector<uint8_t> wanted(n_expert, 0);
+            for (size_t i = 0; i < n_want; ++i) {
+                wanted[order[i]] = 1;
+            }
+            std::vector<std::pair<double, int32_t>> vict; // (score, expert)
+            for (int32_t e = 0; e < n_expert; ++e) {
+                const int32_t key = lru.make_key(il, e);
+                if (slots[e] < g.n_slots && !wanted[e] && lru.last_use[key] < seed_clock[il]) {
+                    const int64_t age = lru.clock[il] - lru.last_use[key];
+                    vict.emplace_back(std::ldexp((double) age, -lru.class_of(key)), e);
+                }
+            }
+            std::sort(vict.begin(), vict.end(), [](const auto & a, const auto & c) { return a.first != c.first ? a.first > c.first : a.second < c.second; });
+            const size_t n_rep = std::min(need.size() - empty_slots.size(), vict.size());
+            int32_t * smap = lru.slot_map[il];
+            for (size_t i = 0; i < n_rep; ++i) {
+                const int32_t e = vict[i].second;
+                const int32_t s = smap[e];
+                smap[e] = lru.empty;
+                lru.key_of[s] = -1;
+                lru.n_filled--;
+                lru.move_to_head(s, 0); // an empty slot, where the scans for empty slots look
+                empty_slots.push_back(s);
+            }
+            if (n_rep > 0) {
+                g.dev.host_newer = true;
+                pf_graph.replaced += n_rep;
+            }
+        }
         need.resize(empty_slots.size());
 
         // consecutive experts get consecutive slots where there are any, and are copied together
@@ -3552,14 +3621,15 @@ struct llama_moe_cache::impl {
         prefill_give_up();
         pf_plan.valid = false;
         pf_plan.dead  = false;
-        if (pf_graph.experts == 0 && pf_graph.dropped == 0) {
+        if (pf_graph.experts == 0 && pf_graph.dropped == 0 && pf_graph.replaced == 0) {
             return;
         }
         if (prefill_verify && !pf_touched.empty()) {
             prefill_check();
         }
-        LLAMA_LOG_INFO("llama_moe_cache: prefill fill: %zu experts in %zu layers (%zu plans dropped, %zu slots written but unpublished), %.2f MiB copied on the device, %.1f ms to issue\n",
-            pf_graph.experts, pf_graph.layers, pf_graph.dropped, pf_graph.unpublished, pf_graph.bytes/1024.0/1024.0, pf_graph.us/1000.0);
+        LLAMA_LOG_INFO("llama_moe_cache: prefill fill: %zu experts in %zu layers (%zu replaced, %zu plans dropped, %zu slots written but unpublished), %.2f MiB copied on the device, %.1f ms to issue\n",
+            pf_graph.experts, pf_graph.layers, pf_graph.replaced, pf_graph.dropped, pf_graph.unpublished, pf_graph.bytes/1024.0/1024.0, pf_graph.us/1000.0);
+        pf_total.replaced += pf_graph.replaced;
         pf_total.layers  += pf_graph.layers;
         pf_total.experts += pf_graph.experts;
         pf_total.dropped += pf_graph.dropped;
@@ -3768,6 +3838,13 @@ struct llama_moe_cache::impl {
         const auto r = seed(snap, check);
         if (result != nullptr) {
             *result = r;
+        }
+        // LLAMA_MOE_CACHE_PREFILL_FILL=2: the experts of a layer last used before this clock came from the seed file and were never used since
+        seed_clock.assign(layers.size(), -1);
+        for (const auto & sl : snap.layers) {
+            if (sl.il >= 0 && (size_t) sl.il < layers.size() && layers[sl.il].ig >= 0) {
+                seed_clock[sl.il] = groups[layers[sl.il].ig].lru.clock[sl.il];
+            }
         }
         return true;
     }
