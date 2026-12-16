@@ -1407,6 +1407,62 @@ static void test_sched_share_buffers_grow_fail() {
     test_alloc_limit = SIZE_MAX;
 }
 
+// two buffer ids with one buffer type share one buffer: when a child fails to grow it, neither id may keep a pointer to the freed buffer, and the final teardown must free nothing twice
+static void test_gallocr_duplicate_buffer_types_grow_fail() {
+    dummy_backend backend = dummy_backend_init(SIZE_MAX);
+    backend.buffer_type.iface.alloc_buffer = dummy_backend_buffer_type_alloc_buffer_limited;
+    ggml_backend_buffer_type_t bufts[2] = { &backend.buffer_type, &backend.buffer_type };
+
+    test_alloc_limit = 128;
+
+    ggml_gallocr_t parent = ggml_gallocr_new_n(bufts, 2);
+    ggml_gallocr_t child  = ggml_gallocr_new_child(parent);
+
+    auto [ctx_a, graph_a, ctx_a_ptr] = make_context();
+    ggml_tensor * out_a = make_scale_graph(ctx_a, graph_a, 64);
+    GGML_ASSERT(ggml_gallocr_reserve_n(parent, graph_a, NULL, NULL) && ggml_gallocr_alloc_graph(parent, graph_a));
+    GGML_ASSERT(out_a->buffer != NULL);
+    GGML_ASSERT(backend.context->buffers.size() == 1);
+
+    // the child needs more than the limit: the shared buffer is freed, the allocation of the larger one fails
+    auto [ctx_b, graph_b, ctx_b_ptr] = make_context();
+    make_scale_graph(ctx_b, graph_b, 256);
+    GGML_ASSERT(!ggml_gallocr_reserve_n(child, graph_b, NULL, NULL));
+    GGML_ASSERT(backend.context->buffers.empty());
+    // both ids see the same state: no buffer (a stale second id would still report the freed one)
+    GGML_ASSERT(ggml_gallocr_get_buffer_size(child, 0) == 0);
+    GGML_ASSERT(ggml_gallocr_get_buffer_size(child, 1) == 0);
+    GGML_ASSERT(ggml_gallocr_get_buffer_size(parent, 0) == 0);
+    GGML_ASSERT(ggml_gallocr_get_buffer_size(parent, 1) == 0);
+
+    // the parent allocates its graph again
+    auto [ctx_a2, graph_a2, ctx_a2_ptr] = make_context();
+    ggml_tensor * out_a2 = make_scale_graph(ctx_a2, graph_a2, 64);
+    GGML_ASSERT(ggml_gallocr_reserve_n(parent, graph_a2, NULL, NULL) && ggml_gallocr_alloc_graph(parent, graph_a2));
+    GGML_ASSERT(out_a2->buffer != NULL);
+    GGML_ASSERT(backend.context->buffers.size() == 1);
+
+    ggml_gallocr_free(child);
+    ggml_gallocr_free(parent);
+    GGML_ASSERT(backend.context->buffers.empty());
+
+    // and the same when the parent is the one that fails, with the child freed first
+    ggml_gallocr_t p2 = ggml_gallocr_new_n(bufts, 2);
+    ggml_gallocr_t c2 = ggml_gallocr_new_child(p2);
+    auto [ctx_c, graph_c, ctx_c_ptr] = make_context();
+    make_scale_graph(ctx_c, graph_c, 64);
+    GGML_ASSERT(ggml_gallocr_reserve_n(c2, graph_c, NULL, NULL) && ggml_gallocr_alloc_graph(c2, graph_c));
+    auto [ctx_d, graph_d, ctx_d_ptr] = make_context();
+    make_scale_graph(ctx_d, graph_d, 256);
+    GGML_ASSERT(!ggml_gallocr_reserve_n(p2, graph_d, NULL, NULL));
+    GGML_ASSERT(ggml_gallocr_get_buffer_size(p2, 1) == 0 && ggml_gallocr_get_buffer_size(c2, 1) == 0);
+    ggml_gallocr_free(p2);
+    ggml_gallocr_free(c2);
+    GGML_ASSERT(backend.context->buffers.empty());
+
+    test_alloc_limit = SIZE_MAX;
+}
+
 int main() {
     run("test_max_size_too_many_tensors", test_max_size_too_many_tensors);
     run("test_max_size_tensor_too_large", test_max_size_tensor_too_large);
@@ -1427,6 +1483,7 @@ int main() {
     run("test_sched_share_buffers", test_sched_share_buffers);
     run("test_sched_share_buffers_reset", test_sched_share_buffers_reset);
     run("test_sched_share_buffers_grow_fail", test_sched_share_buffers_grow_fail);
+    run("test_gallocr_duplicate_buffer_types_grow_fail", test_gallocr_duplicate_buffer_types_grow_fail);
     run("test_buft_alloc_buffer_n_single_buffer", test_buft_alloc_buffer_n_single_buffer);
     run("test_buft_alloc_buffer_n_multi_buffer", test_buft_alloc_buffer_n_multi_buffer);
     run("test_buft_alloc_buffer_n_zero_size", test_buft_alloc_buffer_n_zero_size);

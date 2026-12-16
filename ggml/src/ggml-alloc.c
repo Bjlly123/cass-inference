@@ -884,6 +884,15 @@ static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgr
     }
 }
 
+// buffer ids that use the same buffer type share one buffer: the slots are aliases, so a buffer that is freed or allocated is set in all of them (a failed allocation leaves none of them pointing at the freed one)
+static void ggml_gallocr_set_buffer(ggml_gallocr_t galloc, int i, struct vbuffer * buf) {
+    for (int k = 0; k < galloc->n_buffers; k++) {
+        if (k == i || galloc->buf_tallocs[k] == galloc->buf_tallocs[i]) {
+            galloc->buffers[k] = buf;
+        }
+    }
+}
+
 static bool ggml_gallocr_reserve_n_impl(
         ggml_gallocr_t galloc, struct ggml_cgraph * graph, const int * node_buffer_ids, const int * leaf_buffer_ids, bool no_alloc) {
     size_t min_hash_size = graph->n_nodes + graph->n_leafs;
@@ -1008,11 +1017,11 @@ static bool ggml_gallocr_reserve_n_impl(
                 }
             }
             ggml_vbuffer_free(galloc->buffers[i]);
-            galloc->buffers[i] = NULL;
+            ggml_gallocr_set_buffer(galloc, i, NULL);
             // the tensors allocated in the old buffer are no longer valid
             galloc->pool->gen++;
             if (!no_alloc) {
-                galloc->buffers[i] = ggml_vbuffer_alloc(galloc->bufts[i], galloc->buf_tallocs[i], shared ? prev_sizes : NULL, GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+                ggml_gallocr_set_buffer(galloc, i, ggml_vbuffer_alloc(galloc->bufts[i], galloc->buf_tallocs[i], shared ? prev_sizes : NULL, GGML_BACKEND_BUFFER_USAGE_COMPUTE));
                 if (galloc->buffers[i] == NULL) {
                     GGML_LOG_ERROR("%s: failed to allocate %s buffer of size %zu\n", __func__, ggml_backend_buft_name(galloc->bufts[i]), new_size);
                     return false;
