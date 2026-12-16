@@ -49,6 +49,30 @@ inline const char * llama_mem_plan_verdict_text(llama_mem_plan_verdict v) {
     return "?";
 }
 
+// configurations the plan does not support: a positive LLAMA_MEM_BUDGET_MIB together with one of them is refused at start (the server does not start),
+// so that a requested budget is never given up silently; nullptr when the configuration is supported
+//   upload_stream: LLAMA_MOE_UPLOAD_STREAM is on; idle_sleep: --sleep-idle-seconds is set (>= 0);
+//   n_gpu_devices: the distinct non-CPU devices of the target and the draft model; split_device: one of them is a tensor-split (META) device
+inline const char * llama_mem_plan_unsupported(bool upload_stream, bool idle_sleep, size_t n_gpu_devices, bool split_device) {
+    if (upload_stream) {
+        return "LLAMA_MEM_BUDGET_MIB and LLAMA_MOE_UPLOAD_STREAM cannot be combined: the memory plan does not support the upload stream; "
+               "unset LLAMA_MOE_UPLOAD_STREAM to keep the budget, or unset LLAMA_MEM_BUDGET_MIB to use the stream without a plan";
+    }
+    if (idle_sleep) {
+        return "LLAMA_MEM_BUDGET_MIB and --sleep-idle-seconds cannot be combined: the memory plan does not support idle sleep; "
+               "remove --sleep-idle-seconds to keep the budget, or unset LLAMA_MEM_BUDGET_MIB to use idle sleep without a plan";
+    }
+    if (split_device) {
+        return "LLAMA_MEM_BUDGET_MIB cannot be combined with a tensor split (--split-mode tensor): the memory plan supports one GPU without a tensor split; "
+               "use --split-mode layer or none with one GPU (--split-mode tensor makes a tensor-split device even with one --device), or unset LLAMA_MEM_BUDGET_MIB";
+    }
+    if (n_gpu_devices > 1) {
+        return "LLAMA_MEM_BUDGET_MIB cannot be used with more than one GPU (the target and the draft model use several devices): the memory plan supports one GPU only; "
+               "put the model and the draft on the same single GPU (--device, and --device-draft for a draft model), or unset LLAMA_MEM_BUDGET_MIB";
+    }
+    return nullptr;
+}
+
 struct llama_mem_plan_cfg {
     uint32_t grow_factor_pct     = 200;     // a grow goes to at least this percentage of the capacity (200 = twice), or to what is needed if that is more
     uint32_t grow_step_tokens    = 0;       // a grow is also at least this many tokens more than the capacity (0 = no minimum)

@@ -1,6 +1,6 @@
 # Unified memory plan (expert cache and context capacity)
 
-Status: **experimental**, off unless `LLAMA_MEM_BUDGET_MIB` is set in the environment of the server. Without it the server behaves as before and `GET /moe-cache` has no `mem_plan` member. It builds on the live expert-cache resize ([moe-cache-resize.md](moe-cache-resize.md)) and the live context-capacity resize ([context-resize.md](context-resize.md)).
+Status: **experimental**, off unless `LLAMA_MEM_BUDGET_MIB` is set to a positive value in the environment of the server. Unset, empty, `0` or a negative value leave it off, and the server then behaves as before and `GET /moe-cache` has no `mem_plan` member. It builds on the live expert-cache resize ([moe-cache-resize.md](moe-cache-resize.md)) and the live context-capacity resize ([context-resize.md](context-resize.md)).
 
 ## What problem it solves
 
@@ -16,7 +16,7 @@ It is a **planning model, not an enforcement**. The operating system and the dri
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `LLAMA_MEM_BUDGET_MIB` | unset (off) | The ceiling, in MiB, for the device memory of this process. Setting it turns the plan on. Ignored (with a warning) when idle sleep is on. |
+| `LLAMA_MEM_BUDGET_MIB` | unset (off) | The budget, in MiB, for the device memory of this process (a planning target, not a strict ceiling: see Limitations). A positive value turns the plan on; unset, empty, `0` or a negative value leave it off. A positive value with a configuration that the plan does not support stops the server at start (see [Unsupported configurations](#unsupported-configurations-refused-at-start)). |
 | `LLAMA_MEM_MARGIN_MIB` | 256 | Kept free below the budget. A plan never plans a peak above `budget - margin`. |
 | `LLAMA_MEM_CACHE_MIN_MIB` | 0 | The floor of the expert cache: the plan never shrinks the cache below it. A growth that would need less is refused (`REFUSE_FLOOR`) or limited to a smaller size. |
 | `LLAMA_MEM_TRANSIT_MIB` | - | Removed: the plan does not support the upload stream, and without it the cache has no transit buffer. |
@@ -72,9 +72,22 @@ With the plan on, a refusal by the plan is final: a size that the plan refuses (
 
 A refusal by the plan is recorded in `last_transaction` (and logged), and the slot behaves as with a growth that failed: a prompt that does not fit gets the usual error, a generating slot context-shifts or stops at the limit.
 
+## Unsupported configurations (refused at start)
+
+A requested budget is never given up silently: a positive `LLAMA_MEM_BUDGET_MIB` together with the upload stream (`LLAMA_MOE_UPLOAD_STREAM` non-zero), idle sleep (`--sleep-idle-seconds`), more than one GPU (target and draft together) or a tensor split (`--split-mode tensor`) stops the server at start with an error that names the conflict and how to resolve it. The model instance exits with code 1 and serves nothing. Under the router (`--models-preset`, `--models-dir`), the router itself starts and the child instance that loads the model exits; a budget given only in the `env` of a router spawn request is filtered out by the router (with a warning) and does not apply. The upload stream and idle sleep are checked before the model is loaded; the devices are checked after the target and draft models are loaded (that is when they are known), before the first request. The errors start with:
+
+| Configuration | Error |
+|---|---|
+| `LLAMA_MOE_UPLOAD_STREAM` non-zero | `LLAMA_MEM_BUDGET_MIB and LLAMA_MOE_UPLOAD_STREAM cannot be combined` |
+| `--sleep-idle-seconds` (any value >= 0) | `LLAMA_MEM_BUDGET_MIB and --sleep-idle-seconds cannot be combined` |
+| `--split-mode tensor` (a tensor-split device) | `LLAMA_MEM_BUDGET_MIB cannot be combined with a tensor split` |
+| target and draft model together on more than one GPU (every device that is not the CPU counts: GPU, integrated GPU, accelerator), including a target on one GPU and a draft on another | `LLAMA_MEM_BUDGET_MIB cannot be used with more than one GPU` |
+
+Without a positive budget none of these checks applies and these configurations behave as in `v0.3.0-alpha.1`. Hardware-tested refusals: the upload stream and idle sleep on one RX 6800 XT. The device refusals were tested only as configuration logic (`test-mem-plan`); no machine with two GPUs or a tensor split was used.
+
 ## At start
 
-The first observation is taken before the server serves. If the memory in use is above the limit (a cache that was launched larger than the budget allows), the cache is shrunk to fit through the same cache resize (a plan transaction, `last_transaction.kind` `init_fit`, logged; a second pass follows if the untracked memory read after the rebuild is higher). The cache is never grown at start: the new size is bounded by the size that it was requested at, not by the bytes that it reports. If it fits only with a cache below its floor, or does not fit even with no cache, nothing is changed (the cache is never taken to 0 or below its floor at start, and not below one MiB; the log gives the reason and the real overrun), a warning is logged, and the plan stays on: it finds no room, so it refuses every growth of the capacity and of the cache.
+The first observation is taken before the server serves. If the memory in use is above the limit (a cache that was launched larger than the budget allows), the cache is shrunk to fit through the same cache resize (a plan transaction, `last_transaction.kind` `init_fit`, logged; a second pass follows if the untracked memory read after the rebuild is higher). The cache is never grown at start: the new size is bounded by the size that it was requested at, not by the bytes that it reports. If it fits only with a cache below its floor, or does not fit even with no cache (a budget below the fixed footprint), nothing is changed (the cache is never taken to 0 or below its floor at start, and not below one MiB; the log gives the reason and the real overrun), a warning is logged, and the plan stays on: it finds no room, so it refuses every growth of the capacity and of the cache.
 
 ## The idle path
 
@@ -96,19 +109,36 @@ Cost: a capacity change pauses generation for the resize (about 0.3 s in the mea
 ## Limitations
 
 - A planning model: the sums are device bytes of the buffers that the library reports plus `unaccounted` (what the devices report in use beyond them, read for the whole device). A growth of the memory that the devices do not show until later (the first use of a buffer) is not seen; the margin is for that. Measured on the reference setup: the first long prompt raised the device use by 320-370 MiB above the level at start (part of it, about 260 MiB, stays); with the cache at the most the plan allows at start (budget 13312 MiB), the sampled peak was 13305 MiB, 7 MiB under the budget. The plan is not a strict ceiling: when the cache is sized at the limit, set `LLAMA_MEM_MARGIN_MIB` to at least 512 (above the measured first-prompt growth).
-- Not with the upload stream. If `LLAMA_MEM_BUDGET_MIB` is set and `LLAMA_MOE_UPLOAD_STREAM` is set to a non-zero value, the server refuses to start (error: `LLAMA_MEM_BUDGET_MIB and LLAMA_MOE_UPLOAD_STREAM cannot be combined`) before it loads the model: a requested budget is never given up silently for an experimental feature. The stream's transit buffer is set up, resized and lost by the library on its own terms, which the plan cannot know before a rebuild; four review rounds of an accounting for it kept finding failure cases, so the combination is not supported in this release.
-- One GPU only. If the target or the draft model uses more than one device, or a tensor-split (`META`) device (every device that is not the CPU counts: GPU, integrated GPU, accelerator), the plan is turned off at start with a warning, and the server behaves as without `LLAMA_MEM_BUDGET_MIB`.
+- Not with the upload stream. If `LLAMA_MEM_BUDGET_MIB` is set to a positive value and `LLAMA_MOE_UPLOAD_STREAM` is set to a non-zero value, the server refuses to start (error: `LLAMA_MEM_BUDGET_MIB and LLAMA_MOE_UPLOAD_STREAM cannot be combined`) before it loads the model: a requested budget is never given up silently for an experimental feature. The stream's transit buffer is set up, resized and lost by the library on its own terms, which the plan cannot know before a rebuild; four review rounds of an accounting for it kept finding failure cases, so the combination is not supported in this release.
+- One GPU only. If the target and the draft model together use more than one device, or a tensor-split (`META`) device (every device that is not the CPU counts: GPU, integrated GPU, accelerator), a positive `LLAMA_MEM_BUDGET_MIB` makes the server refuse to start (see [Unsupported configurations](#unsupported-configurations-refused-at-start)); multi-GPU planning is not implemented. Tested as configuration logic only. A multimodal projector on another GPU (`--mmproj-device`) is not checked: its memory is not in the plan.
 - A rollback counts the compute buffers at their last known size (a context whose scheduler was lost reports none), because the cache rebuild reserves them again. Known bias, on the safe side: if the backend keeps the memory of a lost scheduler in a pool, it can be counted twice (as untracked memory and as the scheduler), and the restored cache can be smaller than it could be, never larger.
 - The draft context's memory is estimated at the draft's own padded capacity.
 - `GET /moe-cache` is built from two published pieces (the snapshot and the cumulative `stats`) read under two separate locks: a resize between the two reads can show the cache size of before with counters of after.
 - The memory module is split from the cache by what each context reports; a KV cache that is kept on the host (`-nkvo`) is not counted as device memory only to the extent that the context reports device buffers for it.
 - The first growth over-estimates the size of the new module (linear in the capacity); after the first resize the slope is measured from two sizes.
 - Only the cache and the capacity of the target and the draft context are planned. A transfer or staging buffer other than the transit buffer of the upload stream is not known to the plan; the margin is for it.
-- The idle path needs the timer thread; a server with idle sleep (`--sleep-idle-seconds`) cannot use the plan.
+- The idle path needs the timer thread; a positive budget with idle sleep (`--sleep-idle-seconds`) is refused at start.
 - After a cache shrink the plan credits all that was released as free for the check before the capacity step. A backend that keeps released buffers in a pool that the new KV allocation cannot reuse would make that peak higher than planned. Not seen on HIP (the cache buffers go back to the driver), but not excluded for other backends; the observation after the transaction records the difference.
 - A failed cache regrow after a capacity shrink lowers `cache_pref` to the size that was reached (pre-existing): the idle path does not retry the requested size until the operator requests a cache size again.
 - An idle regrow of a cache that holds all experts but reports a few hundred MiB less than it was requested at can repeat the same request every idle tick (the library answers "same size"; the cache is not rebuilt). It is harmless, and not suppressed unless the gap is large enough to be seen as saturation.
-- Not exercised on a device yet: the transaction against a real GPU (see the test plan below). On CPU the planner and the transaction driver are tested with mocked library calls; the CPU-only build has no device expert cache.
+- Hardware-tested on one GPU only (RX 6800 XT, HIP, one slot; see [Measured on the reference setup](#measured-on-the-reference-setup)). On CPU the planner and the transaction driver are tested with mocked library calls; the CPU-only build has no device expert cache.
+- The idle path gives context capacity back only when nothing that is kept needs it. The idle reclamation below was measured with `--cache-ram 0`; with the default host-RAM prompt cache (`--cache-ram`, 8 GiB) a saved prompt longer than the smaller capacity blocks the shrink, so the context may never contract.
+
+## Measured on the reference setup
+
+RX 6800 XT (16 GiB), HIP SDK 6.4.2 on Windows, Qwen4-35B-A3B UD-Q4_K_XL with `--cpu-moe`, configuration G of [performance-configuration.md](performance-configuration.md), one slot, `--cache-ram 0`, `LLAMA_CTX_AUTOGROW=1`, `LLAMA_MEM_BUDGET_MIB=13312`, `LLAMA_KV_GROW_INPLACE=1`:
+
+- Start at 4096 tokens with an expert cache of 8797 MiB (about 8.6 GiB); device memory in use 12612 MiB.
+- A conversation that outgrew the context grew it to 8192 and then 16384 tokens; before each growth that did not fit the expert cache was shrunk first. A shrink below the conversation answered HTTP 409. After the idle dwell the context went back to 4096 tokens and the cache to its launch size (device memory in use 12871 MiB after each idle return). Three such cycles in one process; sampled device peak 12980 MiB.
+- Correctness was checked on the continuation turns of that conversation only: turns t1-t3 in all three cycles and t4 in the first were identical to a reference server started at 16384 tokens with the same requests and settings. A fresh conversation started after a cycle was not compared. This is not a claim that output is identical in every configuration.
+- With the cache launched at the largest size the budget allows (fitted from 9300 to 9169 MiB at start), the sampled peak was 13305 MiB, 7 MiB under the budget: hence the recommended `LLAMA_MEM_MARGIN_MIB` of at least 512 near the limit.
+
+Failure behaviour of a context growth (production fault hook `LLAMA_CTX_RESIZE_FAIL`, simulated failures on the same GPU):
+
+- **Live rollback**: a failure before the old memory is given up (for example a layer that cannot be allocated during a growth in place) puts the old capacity back with the conversation kept; the next completion was identical to the reference.
+- **Invalidated-context refusal**: a failure after the old memory is given up leaves the context without memory (status -4). The server stays up and answers completions with HTTP 500 until a resize succeeds; it never served an answer from a broken context in these tests. (HTTP 409 is the answer to a size the plan refuses or to busy slots; a library failure is 500. A failed rollback of a draft context can also report -4 while both contexts keep memory at different sizes; the slots are then capped at the smaller capacity.)
+- **Explicit reconstruction**: a resize request (`POST /moe-cache {"n_ctx": N}`) rebuilds the context; the conversation state is lost and must be sent again. After a resize to 4096 the next completion was identical to the reference.
+- **Automatic reconstruction** is not implemented: an operator or controller must send the resize.
 
 ## How to test it
 

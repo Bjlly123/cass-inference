@@ -1,6 +1,6 @@
 # Upload stream: copying the read-ahead experts to the device during the compute
 
-Status: **experimental**, off unless `LLAMA_MOE_UPLOAD_STREAM=1` is set, and only effective together with the large-batch read-ahead ([prefill-readahead.md](prefill-readahead.md)). Needs a device with events and a second stream on the same device (HIP and CUDA have them).
+Status: **experimental, off by default, not recommended.** Off unless `LLAMA_MOE_UPLOAD_STREAM=1` is set, and only effective together with the large-batch read-ahead ([prefill-readahead.md](prefill-readahead.md)). Needs a device with events and a second stream on the same device (HIP and CUDA have them). Measured on one machine: a modest prefill gain (+2.8 % on a fresh server, +0.7 to +1.8 % with a warm cache), decode 3-5.3 % slower at equal memory, slower cancellation of a long prompt; it did not meet its targets (30 % less exposed transfer time, 15 % faster 2048-token prefill). It is not a general performance improvement. With `LLAMA_MEM_BUDGET_MIB` set to a positive value the server refuses to start ([unified-memory.md](unified-memory.md)).
 
 ## What it is for
 

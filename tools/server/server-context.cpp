@@ -1293,12 +1293,13 @@ private:
 
         const bool is_resume = sleeping;
 
-        // a requested memory budget is not given up for the experimental upload stream: the combination is refused before anything is loaded
-        // (the plan does not support the stream's transit buffer, see mem_plan_init; the variables are read as the plan and the library read them)
+        // a requested memory budget is never given up silently: a positive budget with a configuration the plan does not support is refused before anything is loaded
+        // (the upload stream and idle sleep here; several GPUs or a tensor split in mem_plan_init, once the devices of the loaded models are known; the variables are read as the plan and the library read them)
         if (mem_env("LLAMA_MEM_BUDGET_MIB", 0) > 0) {
-            if (const char * up = std::getenv("LLAMA_MOE_UPLOAD_STREAM"); up != nullptr && *up != '\0' && std::atoi(up) != 0) {
-                SRV_ERR("%s", "LLAMA_MEM_BUDGET_MIB and LLAMA_MOE_UPLOAD_STREAM cannot be combined: the memory plan does not support the upload stream; "
-                        "unset LLAMA_MOE_UPLOAD_STREAM to keep the budget, or unset LLAMA_MEM_BUDGET_MIB to use the stream without a plan\n");
+            const char * up = std::getenv("LLAMA_MOE_UPLOAD_STREAM");
+            const bool upload_stream = up != nullptr && *up != '\0' && std::atoi(up) != 0;
+            if (const char * why = llama_mem_plan_unsupported(upload_stream, params.sleep_idle_seconds >= 0, 0, false); why != nullptr) {
+                SRV_ERR("%s\n", why);
                 return false;
             }
         }
@@ -1877,7 +1878,12 @@ private:
             }
         }
 
-        // the memory plan reads the sizes of the loaded contexts, the slots exist now (off unless LLAMA_MEM_BUDGET_MIB is set)
+        // a positive LLAMA_MEM_BUDGET_MIB on several GPUs or with a tensor split is refused here, once the devices of the loaded models are known: the server does not start
+        if (const char * why = mem_plan_unsupported_reason(); why != nullptr) {
+            SRV_ERR("%s\n", why);
+            return false;
+        }
+        // the memory plan reads the sizes of the loaded contexts, the slots exist now (off unless LLAMA_MEM_BUDGET_MIB is set to a positive value)
         mem_plan_init();
         moe_info_refresh();
 
@@ -3787,6 +3793,30 @@ private:
         return v != nullptr && *v != '\0' ? (int64_t) std::atoll(v) : def;
     }
 
+    // why a positive LLAMA_MEM_BUDGET_MIB cannot be planned with this configuration (nullptr: it can, or no budget is set); read once the models are loaded
+    // single device only: the numbers are summed over the devices that are read, which is exact for one device; a model on several devices, or split by tensor (a META device), is not planned;
+    // the upload stream (LLAMA_MOE_UPLOAD_STREAM) is not planned: its transit buffer is set up, resized and lost by the library on its own terms, which the plan cannot know before a rebuild
+    const char * mem_plan_unsupported_reason() {
+        if (mem_env("LLAMA_MEM_BUDGET_MIB", 0) <= 0) {
+            return nullptr;
+        }
+        std::vector<ggml_backend_dev_t> devs;
+        bool meta = false;
+        for (const llama_model * m : { (const llama_model *) model_tgt, ctx_dft != nullptr ? llama_get_model(ctx_dft) : (const llama_model *) nullptr }) {
+            for (int i = 0; m != nullptr && i < llama_model_n_devices(m); i++) {
+                ggml_backend_dev_t dev = llama_model_get_device(m, i);
+                const enum ggml_backend_dev_type type = ggml_backend_dev_type(dev);
+                meta = meta || type == GGML_BACKEND_DEVICE_TYPE_META;
+                if (type != GGML_BACKEND_DEVICE_TYPE_CPU && std::find(devs.begin(), devs.end(), dev) == devs.end()) {
+                    devs.push_back(dev);
+                }
+            }
+        }
+        const char * up = std::getenv("LLAMA_MOE_UPLOAD_STREAM");
+        const bool upload_stream = up != nullptr && *up != '\0' && std::atoi(up) != 0;
+        return llama_mem_plan_unsupported(upload_stream, params_base.sleep_idle_seconds >= 0, devs.size(), meta);
+    }
+
     void mem_plan_init() {
         mem_plan_stop_thread(); // init() can run again after a resume
         mem_plan_on = false;
@@ -3794,33 +3824,10 @@ private:
         if (budget_mib <= 0 || ctx_tgt == nullptr) {
             return;
         }
-        if (params_base.sleep_idle_seconds >= 0) {
-            SRV_WRN("%s", "LLAMA_MEM_BUDGET_MIB is ignored: the memory plan cannot be combined with idle sleep (--sleep-idle-seconds)\n");
+        // a configuration the plan does not support never gets here: load_model refuses the upload stream and idle sleep, init() refuses several GPUs and a tensor split
+        // (mem_plan_unsupported_reason); this check only keeps the plan off should that ever change
+        if (mem_plan_unsupported_reason() != nullptr) {
             return;
-        }
-        // the upload stream (LLAMA_MOE_UPLOAD_STREAM) is not planned: its transit buffer is set up, resized and lost by the library on its own terms, which the plan cannot know before a rebuild
-        if (const char * up = std::getenv("LLAMA_MOE_UPLOAD_STREAM"); up != nullptr && *up != '\0' && std::atoi(up) != 0) {
-            SRV_WRN("%s", "LLAMA_MEM_BUDGET_MIB is ignored: the memory plan does not support LLAMA_MOE_UPLOAD_STREAM; plan off (not reached: load_model refuses the combination)\n");
-            return;
-        }
-        // single device only: the numbers are summed over the devices that are read, which is exact for one device; a model on several devices, or split by tensor (a META device), is not planned
-        {
-            std::vector<ggml_backend_dev_t> devs;
-            bool meta = false;
-            for (const llama_model * m : { (const llama_model *) model_tgt, ctx_dft != nullptr ? llama_get_model(ctx_dft) : (const llama_model *) nullptr }) {
-                for (int i = 0; m != nullptr && i < llama_model_n_devices(m); i++) {
-                    ggml_backend_dev_t dev = llama_model_get_device(m, i);
-                    const enum ggml_backend_dev_type type = ggml_backend_dev_type(dev);
-                    meta = meta || type == GGML_BACKEND_DEVICE_TYPE_META;
-                    if (type != GGML_BACKEND_DEVICE_TYPE_CPU && std::find(devs.begin(), devs.end(), dev) == devs.end()) {
-                        devs.push_back(dev);
-                    }
-                }
-            }
-            if (meta || devs.size() > 1) {
-                SRV_WRN("LLAMA_MEM_BUDGET_MIB is ignored: the memory plan supports one GPU only (the target and the draft use %zu devices%s)\n", devs.size(), meta ? ", one of them a tensor-split device" : "");
-                return;
-            }
         }
         constexpr uint64_t MIB = LLAMA_MEM_PLAN_MIB;
         mem_plan = llama_mem_plan_state();

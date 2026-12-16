@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -1247,6 +1248,28 @@ int main() {
         CHECK(r.new_ctx == 0);
         s.cfg.ctx_shrink = true;
         CHECK(llama_mem_plan_ctx_shrink_and_cache_regrow(s, idle).new_ctx == 6144);   // twice the 3000 cells in use, padded
+    }
+
+    // configurations the plan does not support are refused at start (a positive budget is never turned off silently); the server checks the upload stream and idle sleep
+    // before loading and the devices after loading. No hardware here: the device arrangements are given as counts, as the server reads them from the loaded models
+    {
+        CHECK(llama_mem_plan_unsupported(false, false, 0, false) == nullptr);   // CPU only
+        CHECK(llama_mem_plan_unsupported(false, false, 1, false) == nullptr);   // one GPU: supported
+        const char * up = llama_mem_plan_unsupported(true, false, 1, false);
+        CHECK(up != nullptr && strstr(up, "LLAMA_MOE_UPLOAD_STREAM") != nullptr);
+        const char * sl = llama_mem_plan_unsupported(false, true, 1, false);
+        CHECK(sl != nullptr && strstr(sl, "--sleep-idle-seconds") != nullptr);
+        const char * mg = llama_mem_plan_unsupported(false, false, 2, false);
+        CHECK(mg != nullptr && strstr(mg, "more than one GPU") != nullptr && strstr(mg, "--device-draft") != nullptr);
+        CHECK(llama_mem_plan_unsupported(false, false, 3, false) == mg);
+        const char * ts = llama_mem_plan_unsupported(false, false, 1, true);
+        CHECK(ts != nullptr && strstr(ts, "tensor split") != nullptr && strstr(ts, "--split-mode layer or none") != nullptr);
+        CHECK(llama_mem_plan_unsupported(false, false, 2, true) == ts);       // a split over two GPUs names the split
+        CHECK(llama_mem_plan_unsupported(true, true, 2, true) == up);          // the first reason is reported
+        CHECK(llama_mem_plan_unsupported(false, true, 2, false) == sl);
+        for (const char * why : { up, sl, mg, ts }) {
+            CHECK(strstr(why, "unset LLAMA_MEM_BUDGET_MIB") != nullptr);      // every refusal names the way out
+        }
     }
 
     // texts
