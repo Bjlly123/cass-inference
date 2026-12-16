@@ -816,7 +816,12 @@ struct llama_rope_params {
     ggml_tensor * k_norm  = nullptr; // K norm weight applied after RoPE, a K-shift has to undo it
 };
 
+class llama_moe_host_tier;
+
 struct llama_model {
+    // the host expert tier of the MoE cache (LLAMA_MOE_HOST_TIER_MIB): it belongs to the model so that it survives the rebuilds of the cache (a resize)
+    mutable std::shared_ptr<llama_moe_host_tier> moe_host_tier;
+
     llm_type type = LLM_TYPE_UNKNOWN;
     llm_arch arch = LLM_ARCH_UNKNOWN;
 

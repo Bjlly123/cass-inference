@@ -81,7 +81,19 @@ int main() {
     CHECK(has(json, "\"layer_hit_rate_worst\":[{\"layer\":0,\"rate\":0.0000}"));
     CHECK(has(json, "\"layer_hit_rate_max\":0.7500")); // layer 3: 6 hits, 2 misses
     // the dispositions of the reads: a prompt phase from the profile above, a seed phase that b adds
-    CHECK(has(json, "\"reads\":{\"prompt\":{\"ssd_read_bytes\":800,\"read_used\":500,\"read_unused_readahead\":240,\"read_padding_align\":60,\"read_cancelled\":18}"));
+    CHECK(has(json, "\"reads\":{\"prompt\":{\"ssd_read_bytes\":800,\"read_used\":500,\"read_unused_readahead\":240,\"read_padding_align\":60,\"read_cancelled\":18,\"host_tier_hit_bytes\":0}"));
+    CHECK(!has(json, "\"host_tier\":")); // no tier: no key
+    {
+        llama_moe_stats t = sum;
+        t.host_tier.present = true; t.host_tier.capacity = 1000; t.host_tier.hits = 3; t.host_tier.fill_bytes = 77; t.host_tier.evict_bytes = 5;
+        const std::string tj = llama_moe_stats_json(t);
+        CHECK(has(tj, "\"host_tier\":{\"policy\":\"lru\",\"verify\":false,\"capacity_bytes\":1000,\"used_bytes\":0,\"entries\":0,\"hits\":3,"));
+        CHECK(has(tj, "\"host_tier_fill_bytes\":77,\"host_tier_evict_bytes\":5}"));
+        CHECK(tj.back() == '}');
+        llama_moe_stats u;
+        u.add(t);
+        CHECK(u.host_tier.present && u.host_tier.hits == 3);
+    }
     CHECK(has(json, "\"decode\":{\"ssd_read_bytes\":0,") && has(json, "\"seed\":{\"ssd_read_bytes\":0,"));
     CHECK(json.front() == '{' && json.back() == '}');
     int depth = 0;

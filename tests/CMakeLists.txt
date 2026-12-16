@@ -387,6 +387,10 @@ target_include_directories(test-moe-resize PRIVATE ${PROJECT_SOURCE_DIR}/src)
 llama_build_and_test(test-moe-stats.cpp LABEL behavior LINK ggml)
 target_include_directories(test-moe-stats PRIVATE ${PROJECT_SOURCE_DIR}/src)
 
+# the host expert tier of the MoE cache (header only): the storage, the LRU, the pins, the bound and the splitting of a range around the experts that it holds
+llama_build_and_test(test-moe-host-tier.cpp LABEL behavior LINK ggml Threads::Threads)
+target_include_directories(test-moe-host-tier PRIVATE ${PROJECT_SOURCE_DIR}/src)
+
 # the sizes and the decision of the run-time resize of the context capacity (header only)
 llama_build_and_test(test-ctx-resize.cpp LABEL behavior LINK ggml)
 target_include_directories(test-ctx-resize PRIVATE ${PROJECT_SOURCE_DIR}/src)

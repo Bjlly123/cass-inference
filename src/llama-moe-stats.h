@@ -47,6 +47,9 @@ struct llama_moe_prefill_profile {
     size_t  bytes_tr_wasted = 0; // of these, never copied out (speculative reads of the next layer that the batch did not select, or a tensor that did not use them)
     int64_t us_tr_wait      = 0; // the copy callback waiting for the uploader to finish issuing a segment
     bool    transit         = false; // the upload stream is on (kept by reset)
+    // the host expert tier (LLAMA_MOE_HOST_TIER_MIB): experts that were uploaded from the tier instead of being read from the SSD
+    size_t  bytes_tier      = 0; // bytes of those uploads
+    int64_t n_tier          = 0; // pieces uploaded from the tier
     // the read dispositions: every aligned byte counted in bytes_ssd_read is exactly one of read_used, read_padding_align or read_unused_readahead
     size_t  read_used       = 0; // read and uploaded to the device (foreground reads, read-ahead extents that were uploaded)
     size_t  read_padding_align = 0; // read to satisfy the alignment of the direct I/O (skew before the first byte, round-up after the last), never uploaded
@@ -82,6 +85,7 @@ struct llama_moe_phase_stats {
     uint64_t bytes_transit = 0, bytes_tr_up = 0, bytes_tr_wasted = 0;
     // the dispositions of the bytes read from the SSD, see llama_moe_prefill_profile: ssd_read_bytes = read_used + read_padding_align + read_unused_readahead
     uint64_t read_used = 0, read_padding_align = 0, read_unused_readahead = 0, read_cancelled = 0;
+    uint64_t n_tier = 0, bytes_tier = 0; // uploaded from the host expert tier (read from the host memory of the tier, not from the SSD)
 
     // microseconds, only what the copy callbacks measure, not the whole time of the phase
     int64_t us_gap = 0;        // between callbacks: what the device computes plus what the scheduler waits for
@@ -109,6 +113,7 @@ struct llama_moe_phase_stats {
         us_tr_wait += p.us_tr_wait;
         read_used += p.read_used; read_padding_align += p.read_padding_align;
         read_unused_readahead += p.read_unused_readahead; read_cancelled += p.read_cancelled;
+        n_tier += p.n_tier; bytes_tier += p.bytes_tier;
         us_gap += p.us_gap;
         us_read_wait += p.us_read_wait;
         us_slot_wait += p.us_slot_wait;
@@ -159,6 +164,7 @@ struct llama_moe_phase_stats {
         bytes_transit += o.bytes_transit; bytes_tr_up += o.bytes_tr_up; bytes_tr_wasted += o.bytes_tr_wasted; us_tr_wait += o.us_tr_wait;
         read_used += o.read_used; read_padding_align += o.read_padding_align;
         read_unused_readahead += o.read_unused_readahead; read_cancelled += o.read_cancelled;
+        n_tier += o.n_tier; bytes_tier += o.bytes_tier;
         us_gap += o.us_gap; us_read_wait += o.us_read_wait; us_slot_wait += o.us_slot_wait; us_stage_wait += o.us_stage_wait;
         const size_t n = std::min(o.layer_hits.size(), o.layer_misses.size());
         if (!fit_layers(n)) {
@@ -171,6 +177,21 @@ struct llama_moe_phase_stats {
     }
 };
 
+// the host expert tier (llama-moe-host-tier.h) as the report shows it; counters are since the tier was created or last reset, capacity and used are the state now
+struct llama_moe_host_tier_stats {
+    bool     present = false;  // a tier exists
+    bool     verify  = false;  // LLAMA_MOE_HOST_TIER_VERIFY
+    bool     policy_fill = false; // LLAMA_MOE_HOST_TIER_POLICY=fill: no eviction (default lru)
+    uint64_t capacity = 0;     // bytes of host memory, allocated once, never grown
+    uint64_t used     = 0;     // bytes of experts held (pages in use are used_pages * page_size)
+    uint64_t entries  = 0;     // experts held
+    uint64_t hits = 0, misses = 0, hit_bytes = 0;      // experts that a copy took from the tier, experts that it had to read (not in a device cache either), bytes of the hits
+    uint64_t fills = 0, fill_bytes = 0;                 // experts admitted after a read from the SSD, and their bytes
+    uint64_t evictions = 0, evict_bytes = 0;            // experts replaced to make room
+    uint64_t rejected = 0;                              // admissions that found no room (every entry pinned, or larger than the tier)
+    uint64_t verify_bad = 0;                            // slots whose bytes differed from the mapping (LLAMA_MOE_HOST_TIER_VERIFY)
+};
+
 struct llama_moe_stats {
     llama_moe_phase_stats prompt;
     llama_moe_phase_stats decode;
@@ -178,8 +199,12 @@ struct llama_moe_stats {
     uint64_t n_cache_resizes = 0; // expert-cache resizes of the context (llama_moe_cache_resize), set by the context
     uint64_t n_ctx_resizes   = 0; // context-capacity resizes (llama_context_resize_ctx), set by the context
     bool     has_cache = false;   // a cache exists, otherwise the counters are those of the caches that were released
+    llama_moe_host_tier_stats host_tier; // the tier belongs to the model, not to a cache: the latest snapshot, not a sum
 
     void add(const llama_moe_stats & o) {
+        if (o.host_tier.present) {
+            host_tier = o.host_tier;
+        }
         prompt.add(o.prompt);
         decode.add(o.decode);
         seed.add(o.seed);
@@ -211,6 +236,7 @@ inline void llama_moe_stats_phase_json(std::string & json, const llama_moe_phase
     u("uploads_direct", p.n_direct); u("bytes_direct", p.bytes_direct);
     u("uploads_mmap", p.n_mmap);     u("bytes_mmap", p.bytes_mmap);
     u("uploads_staged", p.n_staged); u("bytes_staged", p.bytes_staged);
+    u("uploads_tier", p.n_tier);     u("bytes_tier", p.bytes_tier);
     u("ssd_reads", p.n_ssd_reads);   u("ssd_read_bytes", p.bytes_ssd_read);
     u("readahead_planned_bytes", p.bytes_ra_planned);
     u("readahead_used_bytes", p.bytes_ra_used);
@@ -261,6 +287,7 @@ inline void llama_moe_stats_reads_json(std::string & json, const llama_moe_stats
         json += ",\"read_unused_readahead\":" + std::to_string(p.read_unused_readahead);
         json += ",\"read_padding_align\":" + std::to_string(p.read_padding_align);
         json += ",\"read_cancelled\":" + std::to_string(p.read_cancelled);
+        json += ",\"host_tier_hit_bytes\":" + std::to_string(p.bytes_tier);
         json += "}";
     };
     json += ",\"reads\":{";
@@ -269,6 +296,26 @@ inline void llama_moe_stats_reads_json(std::string & json, const llama_moe_stats
     phase("decode", s.decode);
     json += ",";
     phase("seed", s.seed);
+    json += ",\"host_tier_fill_bytes\":" + std::to_string(s.host_tier.fill_bytes);
+    json += ",\"host_tier_evict_bytes\":" + std::to_string(s.host_tier.evict_bytes);
+    json += "}";
+}
+
+// the key "host_tier": absent from the report when there is no tier
+inline void llama_moe_stats_host_tier_json(std::string & json, const llama_moe_host_tier_stats & t) {
+    if (!t.present) {
+        return;
+    }
+    auto u = [&](const char * k, uint64_t v) {
+        json += std::string(",\"") + k + "\":" + std::to_string(v);
+    };
+    json += std::string(",\"host_tier\":{\"policy\":\"") + (t.policy_fill ? "fill" : "lru") + "\",\"verify\":";
+    json += t.verify ? "true" : "false";
+    u("capacity_bytes", t.capacity); u("used_bytes", t.used); u("entries", t.entries);
+    u("hits", t.hits); u("misses", t.misses); u("hit_bytes", t.hit_bytes);
+    u("fills", t.fills); u("fill_bytes", t.fill_bytes);
+    u("evictions", t.evictions); u("evict_bytes", t.evict_bytes);
+    u("rejected", t.rejected); u("verify_bad", t.verify_bad);
     json += "}";
 }
 
@@ -283,6 +330,7 @@ inline std::string llama_moe_stats_json(const llama_moe_stats & s) {
     llama_moe_stats_phase_json(json, s.decode);
     json += "}";
     llama_moe_stats_reads_json(json, s);
+    llama_moe_stats_host_tier_json(json, s.host_tier);
     json += "}";
     return json;
 }

@@ -5,6 +5,7 @@
 #include "llama-memory.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
+#include "llama-moe-host-tier.h"
 #include "llama-moe-resize.h"
 
 #include "ggml-cpp.h"
@@ -504,6 +505,8 @@ struct moe_cache_reader {
         size_t          offs; // in dst
         const uint8_t * src;  // in a mapping
         size_t          size;
+        // a whole expert that the host tier holds: its entry, pinned for this range (the reader releases it), the bytes come from the tier and src is only where they would be
+        uint32_t        tier_h = llama_moe_host_tier::none;
     };
 
     static constexpr int32_t n_threads = 8;
@@ -537,6 +540,14 @@ struct moe_cache_reader {
         const uint8_t * src;
         size_t          skew;   // of src in buf
         size_t          n;      // bytes uploaded
+        size_t          part0 = 0;  // a piece of host tier experts: its parts in tier_parts (the slot gets their bytes, no read), n_parts = 0 for a read
+        uint32_t        n_parts = 0;
+    };
+
+    // an expert of the host tier that a piece copies into its slot
+    struct tier_part {
+        uint32_t handle;
+        size_t   size;
     };
 
     struct slot {
@@ -555,6 +566,10 @@ struct moe_cache_reader {
     std::unordered_map<ggml_backend_t, stage> stages;
     bool   ok    = true; // false after a failed read, then the uploads read through mmap
     size_t bytes = 0;    // read with direct I/O
+
+    // the host expert tier (LLAMA_MOE_HOST_TIER_MIB), nullptr = off: the reads that finish are admitted to it, and ranges that hold a tier entry are copied from it
+    llama_moe_host_tier * tier = nullptr;
+    std::vector<tier_part> tier_parts; // of the pieces of the current upload
 
     // the workers read pieces[n_taken, n_ready), the calling thread uploads them in order
     std::vector<std::thread> workers;
@@ -731,11 +746,46 @@ struct moe_cache_reader {
             const size_t i = n_taken++;
             const piece p = pieces[i];
             lock.unlock();
-            const bool res = read_piece(p);
+            bool res = true;
+            if (p.n_parts > 0) {
+                res = copy_parts(p);
+            } else {
+                res = read_piece(p);
+                // the experts that the read holds entirely go to the tier, before the slot can be reused (the upload from it is not issued before the piece is marked read)
+                if (res && tier != nullptr && p.src != nullptr) {
+                    admit_span(tier, p.src, p.buf + p.skew, p.n);
+                }
+            }
             lock.lock();
             state[i] = res ? 1 : 2;
             cv_done.notify_all();
         }
+    }
+
+    // the experts that lie entirely in the n bytes at src (a range of a mapping) whose bytes are at data, into the tier
+    static void admit_span(llama_moe_host_tier * tier, const uint8_t * src, const uint8_t * data, size_t n) {
+        llama_moe_host_tier::expert_ref first;
+        const size_t n_exp = tier->whole_experts(src, n, first);
+        for (size_t k = 0; k < n_exp; ++k) {
+            const uint8_t * a = first.addr + k*first.size;
+            tier->admit(a, data + (a - src), first.size);
+        }
+    }
+
+    // a piece of tier experts: their bytes into the slot, one after the other (the entries are pinned by the caller)
+    bool copy_parts(const piece & p) const {
+        size_t off = 0;
+        for (uint32_t k = 0; k < p.n_parts; ++k) {
+            const tier_part & t = tier_parts[p.part0 + k];
+            tier->read(t.handle, p.buf + off, 0, t.size);
+            off += t.size;
+        }
+        if (tier->verify && memcmp(p.buf, p.src, off) != 0) {
+            tier->count_verify_bad();
+            LLAMA_LOG_ERROR("%s: the bytes of the host tier differ from the mapping, uploading from the mapping\n", __func__);
+            return false;
+        }
+        return true;
     }
 
     // the counters of the large ubatch being copied, nullptr unless LLAMA_MOE_PREFILL_PROFILE is set
@@ -752,8 +802,31 @@ struct moe_cache_reader {
     // owned here, not by the read-ahead, so that tearing the read-ahead down cannot forget a rejection; used only by the thread that issues the uploads
     std::unordered_set<const file *> bad_files;
 
-    // the ranges outside of the mappings with direct I/O are uploaded from their source
+    // the ranges of experts that the host tier holds (tier_h) are uploaded from it, the others as below; the entries are released when the upload is over
     void upload(ggml_backend_t backend, const std::vector<range> & all_ranges) {
+        if (tier == nullptr) {
+            upload_impl(backend, all_ranges, nullptr);
+            return;
+        }
+        std::vector<range> plain;
+        std::vector<range> hits;
+        for (const range & r : all_ranges) {
+            (r.tier_h != llama_moe_host_tier::none ? hits : plain).push_back(r);
+        }
+        struct unpin {
+            llama_moe_host_tier * tier;
+            std::vector<range> & hits;
+            ~unpin() {
+                for (const range & r : hits) {
+                    tier->release(r.tier_h);
+                }
+            }
+        } guard{ tier, hits };
+        upload_impl(backend, hits.empty() ? all_ranges : plain, &hits);
+    }
+
+    // the ranges outside of the mappings with direct I/O are uploaded from their source
+    void upload_impl(ggml_backend_t backend, const std::vector<range> & all_ranges, const std::vector<range> * hits) {
         const bool pf = prof != nullptr;
 
         // the ranges whose bytes the read-ahead has read (or is reading) are uploaded from its staging memory, the others are read below
@@ -775,7 +848,7 @@ struct moe_cache_reader {
                     rest.push_back(r);
                 }
             }
-            if (rest.empty()) {
+            if (rest.empty() && (hits == nullptr || hits->empty())) {
                 return;
             }
             todo = &rest;
@@ -789,6 +862,15 @@ struct moe_cache_reader {
                 if (pf) {
                     prof->bytes_mmap += r.size;
                     prof->n_mmap++;
+                }
+            }
+            if (hits != nullptr) {
+                for (const range & r : *hits) {
+                    ggml_backend_tensor_set_async(backend, r.dst, r.src, r.offs, r.size);
+                    if (pf) {
+                        prof->bytes_mmap += r.size;
+                        prof->n_mmap++;
+                    }
                 }
             }
             return;
@@ -810,11 +892,45 @@ struct moe_cache_reader {
             for (size_t done = 0; done < r.size; ) {
                 const size_t offs   = (r.src - f->addr) + done;
                 const size_t skew   = offs & (f->align - 1);
-                const size_t n      = std::min(r.size - done, slot_size - skew);
+                size_t n = std::min(r.size - done, slot_size - skew);
+                if (tier != nullptr && n < r.size - done) {
+                    n = tier->cut_at_expert(r.src + done, n); // no expert is cut between two pieces: each one is admitted by the read that holds it
+                }
                 const size_t n_read = GGML_PAD(skew + n, f->align);
                 const size_t start  = offs - skew;
                 pieces.push_back({ f->fd, start, n_read, std::min(n_read, f->size - start), f->align, nullptr, r.dst, r.offs + done, r.src + done, skew, n });
                 done += n;
+            }
+        }
+        // the tier experts: consecutive ones of a tensor that go to consecutive bytes of the same destination share a slot, up to the size of a slot
+        tier_parts.clear();
+        if (hits != nullptr) {
+            tier_parts.reserve(hits->size());
+            for (size_t i = 0; i < hits->size(); ) {
+                const range & r0 = (*hits)[i];
+                size_t total = 0;
+                size_t j = i;
+                while (j < hits->size() && total + (*hits)[j].size <= slot_size) {
+                    const range & r = (*hits)[j];
+                    if (j > i && (r.dst != r0.dst || r.offs != r0.offs + total || r.src != r0.src + total)) {
+                        break;
+                    }
+                    tier_parts.push_back({ r.tier_h, r.size });
+                    total += r.size;
+                    j++;
+                }
+                if (j == i) {
+                    // larger than a slot: the setup does not take such experts, but the bytes are still right if one gets here
+                    ggml_backend_tensor_set_async(backend, r0.dst, r0.src, r0.offs, r0.size);
+                    j = i + 1;
+                } else {
+                    piece p = {};
+                    p.dst = r0.dst; p.dst_offs = r0.offs; p.src = r0.src; p.n = p.size = p.n_need = total;
+                    p.part0 = tier_parts.size() - (j - i);
+                    p.n_parts = (uint32_t) (j - i);
+                    pieces.push_back(p);
+                }
+                i = j;
             }
         }
         {
@@ -861,7 +977,7 @@ struct moe_cache_reader {
                 const int64_t t_read = pf ? ggml_time_us() : 0;
                 std::unique_lock<std::mutex> lock(mutex);
                 cv_done.wait(lock, [&] { return state[i] != 0; });
-                if (state[i] == 2 && ok) {
+                if (state[i] == 2 && ok && p.n_parts == 0) {
                     LLAMA_LOG_WARN("%s: direct I/O read failed, reading the experts through mmap from now on\n", __func__);
                     ok = false;
                 }
@@ -876,14 +992,22 @@ struct moe_cache_reader {
                     ggml_backend_event_record(s.event, backend);
                 }
                 s.busy = true;
-                bytes += p.n;
-                if (pf) {
-                    prof->bytes_direct += p.n;
-                    prof->n_direct++;
-                    prof->n_ssd_reads++;
-                    prof->bytes_ssd_read += p.size;
-                    prof->read_used += p.n;
-                    prof->read_padding_align += p.size - p.n;
+                if (p.n_parts > 0) {
+                    // from the tier: host memory to the slot, no read of the SSD
+                    if (pf) {
+                        prof->bytes_tier += p.n;
+                        prof->n_tier++;
+                    }
+                } else {
+                    bytes += p.n;
+                    if (pf) {
+                        prof->bytes_direct += p.n;
+                        prof->n_direct++;
+                        prof->n_ssd_reads++;
+                        prof->bytes_ssd_read += p.size;
+                        prof->read_used += p.n;
+                        prof->read_padding_align += p.size - p.n;
+                    }
                 }
             } else {
                 ggml_backend_tensor_set_async(backend, p.dst, p.src, p.dst_offs, p.n);
@@ -913,6 +1037,10 @@ struct moe_cache_readahead {
         size_t          skew;   // of src in the aligned read
         size_t          off;    // of the aligned read in the arena
         size_t          piece0; // first piece of the extent
+        // with the host tier: the whole experts of the extent (it starts at an expert), and the first of them in job::adm
+        size_t          n_exp    = 0;
+        size_t          exp_size = 0;
+        size_t          exp_base = 0;
     };
 
     // LLAMA_MOE_UPLOAD_STREAM: a piece of a run of experts that is uploaded to the transit buffer in one copy
@@ -938,6 +1066,11 @@ struct moe_cache_readahead {
         size_t planned = 0;                  // bytes of the extents
         size_t used    = 0;                  // of which uploaded
         size_t cancelled = 0;                // aligned bytes of the pieces that were dropped before a thread took them (with the mutex)
+        std::vector<uint8_t> adm;            // with the host tier: of each whole expert of the runs, 1 once it was admitted (with the mutex)
+        // with the host tier: the experts that were left out of the extents because the tier held them, pinned until the job is released, by expert; the copy of the
+        // tensor takes exactly these from the tier, whatever the tier holds by then
+        bool tier_planned = false;
+        std::vector<std::pair<int64_t, uint32_t>> tier_plan;
         bool   queued  = false;              // has pieces that no thread has taken
         bool   issued  = false;              // an upload from the arena was issued since the job started
         bool   ev_rec  = false;              // ev was recorded after the uploads
@@ -972,6 +1105,7 @@ struct moe_cache_readahead {
     };
 
     moe_cache_reader & rd;
+    llama_moe_host_tier * tier = nullptr; // set by the cache after the construction: the reads that finish are admitted, the plans of the jobs are released to it
     ggml_backend_t backend;
     ggml_backend_buffer_ptr buf;
     uint8_t * base       = nullptr;
@@ -1088,6 +1222,15 @@ struct moe_cache_readahead {
             LLAMA_LOG_INFO("%s: read-ahead verify: %zu uploads compared with the mapping, %zu different\n", __func__, n_checked, n_bad);
         }
         shutdown();
+        // the tier belongs to the model and outlives this: the entries that the jobs still pin are released
+        if (tier != nullptr) {
+            for (job & j : jobs) {
+                for (const auto & [e, h] : j.tier_plan) {
+                    tier->release(h);
+                }
+                j.tier_plan.clear();
+            }
+        }
     }
 
     void worker() {
@@ -1108,8 +1251,65 @@ struct moe_cache_readahead {
             const bool res = moe_cache_reader::read_piece(p);
             lock.lock();
             j->state[i] = res ? 1 : 2;
+            std::vector<admit_item> adm; // the experts that this read completed
+            if (res && tier != nullptr && !j->adm.empty()) {
+                collect_admit(*j, i, adm);
+            }
+            if (!adm.empty()) {
+                // the job is not released before this piece is counted as done: the arena stays as it is while the experts are copied out of it
+                cv_done.notify_all();
+                lock.unlock();
+                for (const admit_item & a : adm) {
+                    tier->admit(a.addr, a.data, a.size);
+                }
+                lock.lock();
+            }
             j->n_done++;
             cv_done.notify_all();
+        }
+    }
+
+    struct admit_item {
+        const uint8_t * addr; // of the expert in the mapping
+        const uint8_t * data; // its bytes in the arena
+        size_t          size;
+    };
+
+    // with the mutex: the whole experts of the runs that piece i belongs to, whose pieces are all read and that were not admitted yet; marks them
+    void collect_admit(job & j, size_t i, std::vector<admit_item> & out) {
+        // the run of the piece: runs are in the order of their pieces
+        size_t ri = 0;
+        while (ri + 1 < j.runs.size() && j.runs[ri + 1].piece0 <= i) {
+            ri++;
+        }
+        const run & rn = j.runs[ri];
+        if (rn.n_exp == 0) {
+            return;
+        }
+        const size_t slot = moe_cache_reader::slot_size;
+        const size_t k    = i - rn.piece0;
+        // the bytes of the piece in the coordinates of the extent
+        const size_t lo = k*slot > rn.skew ? k*slot - rn.skew : 0;
+        const size_t hi = (k + 1)*slot > rn.skew ? (k + 1)*slot - rn.skew : 0;
+        if (hi <= lo) {
+            return;
+        }
+        const size_t e0 = lo/rn.exp_size;
+        const size_t e1 = std::min(rn.n_exp - 1, (hi - 1)/rn.exp_size);
+        for (size_t e = e0; e <= e1 && e < rn.n_exp; ++e) {
+            if (j.adm[rn.exp_base + e] != 0) {
+                continue;
+            }
+            const size_t p0 = (rn.skew + e*rn.exp_size)/slot;
+            const size_t p1 = (rn.skew + (e + 1)*rn.exp_size - 1)/slot;
+            bool all = true;
+            for (size_t q = p0; q <= p1 && all; ++q) {
+                all = rn.piece0 + q < j.state.size() && j.state[rn.piece0 + q] == 1;
+            }
+            if (all) {
+                j.adm[rn.exp_base + e] = 1;
+                out.push_back({ rn.src + e*rn.exp_size, j.arena + rn.off + rn.skew + e*rn.exp_size, rn.exp_size });
+            }
         }
     }
 
@@ -1164,6 +1364,24 @@ struct moe_cache_readahead {
                 j.runs.clear();
                 return false;
             }
+            j.adm.clear();
+            if (tier != nullptr) {
+                // the whole experts of each extent, to be admitted to the tier as their reads finish
+                size_t n_adm = 0;
+                for (run & rn : j.runs) {
+                    llama_moe_host_tier::expert_ref first;
+                    const size_t n = tier->whole_experts(rn.src, rn.len, first);
+                    if (n > 0 && first.addr == rn.src) {
+                        rn.n_exp    = n;
+                        rn.exp_size = first.size;
+                        rn.exp_base = n_adm;
+                        n_adm += n;
+                    }
+                }
+                if (n_adm > 0) {
+                    j.adm.assign(n_adm, 0);
+                }
+            }
             j.segs.clear();
             j.run_seg0.clear();
             j.seg_next  = 0;
@@ -1200,6 +1418,7 @@ struct moe_cache_readahead {
             j.runs.clear();
             j.pieces.clear();
             j.state.clear();
+            j.adm.clear();
             j.segs.clear();
             j.run_seg0.clear();
             j.queued = false;
@@ -1834,6 +2053,13 @@ struct moe_cache_readahead {
             j.ev_rec = false;
         }
         j.unfenced = false;
+        if (tier != nullptr) {
+            for (const auto & [e, h] : j.tier_plan) {
+                tier->release(h);
+            }
+        }
+        j.tier_plan.clear();
+        j.tier_planned = false;
         if (prof) {
             // the aligned bytes of the pieces that were read, split into the bytes of the extents and the bytes that the alignment added (the skew before the
             // first byte of an extent, the round-up after its last); what the callbacks uploaded from the job is read_used, the rest of the extent bytes was read for nothing
@@ -1874,6 +2100,7 @@ struct moe_cache_readahead {
         j.pos = -1;
         j.w   = nullptr;
         j.runs.clear();
+        j.adm.clear();
         j.pieces.clear();
         j.state.clear();
         j.segs.clear();
@@ -2172,6 +2399,11 @@ struct llama_moe_cache::impl {
     float    cpu_share = 0.0f;
     uint32_t cpu_share_q = 0; // cpu_share in 1/65536, integer so that a simulator can reproduce the rounding
     int32_t  n_zero    = 0; // zero slots per group
+
+    // LLAMA_MOE_HOST_TIER_MIB: the host expert tier, nullptr = off; it belongs to the model (the next cache of the same model, after a resize, finds it with its content);
+    // declared before the reader and the read-ahead, whose threads use it, so that it is freed after them
+    std::shared_ptr<llama_moe_host_tier> host_tier;
+    std::unordered_set<const ggml_tensor *> tier_ok; // the expert tensors whose experts the tier may hold: read with direct I/O, an expert fits a slot
 
     std::unique_ptr<moe_cache_reader> reader;
     std::vector<moe_cache_reader::range> uploads;
@@ -2701,8 +2933,113 @@ struct llama_moe_cache::impl {
                     }
                 }
             }
+            setup_host_tier(model);
             setup_prefill_env();
         }
+    }
+
+    // LLAMA_MOE_HOST_TIER_MIB=N: a tier of N MiB of host memory for the experts that the direct I/O reader reads, see docs/cie/host-tier.md
+    void setup_host_tier(const llama_model & model) {
+        const char * env = getenv("LLAMA_MOE_HOST_TIER_MIB");
+        const long long mib = env != nullptr && *env != '\0' ? atoll(env) : 0;
+        if (mib <= 0) {
+            return;
+        }
+        if (!reader) {
+            LLAMA_LOG_WARN("%s: no host expert tier, the experts are not read with direct I/O (the page cache serves them)\n", __func__);
+            return;
+        }
+        size_t n_tensors = 0;
+        size_t tier_experts_bytes = 0;
+        for (const layer & l : layers) {
+            if (l.ig < 0) {
+                continue;
+            }
+            for (const ggml_tensor * w : l.experts) {
+                if (!pins.has(w) && w->nb[2] <= moe_cache_reader::slot_size && w->ne[2] > 0) {
+                    tier_ok.insert(w);
+                    n_tensors++;
+                    tier_experts_bytes += ggml_nbytes(w);
+                }
+            }
+        }
+        if (tier_ok.empty()) {
+            LLAMA_LOG_WARN("%s: no host expert tier, no expert tensor is read with direct I/O\n", __func__);
+            return;
+        }
+        const size_t bytes = (size_t) mib*1024*1024;
+        std::shared_ptr<llama_moe_host_tier> t = model.moe_host_tier;
+        if (!t || !t->ok() || t->capacity() != bytes/llama_moe_host_tier::page_size*llama_moe_host_tier::page_size) {
+            t = std::make_shared<llama_moe_host_tier>(bytes);
+            if (!t->ok()) {
+                LLAMA_LOG_WARN("%s: no host expert tier, %lld MiB of host memory could not be allocated\n", __func__, mib);
+                tier_ok.clear();
+                return;
+            }
+            model.moe_host_tier = t;
+        }
+        for (const ggml_tensor * w : tier_ok) {
+            if (!t->add_region((const uint8_t *) w->data, (size_t) w->ne[2], w->nb[2])) {
+                LLAMA_LOG_WARN("%s: a region of experts of %s overlaps another, it does not use the host tier\n", __func__, w->name);
+            }
+        }
+        const char * env_verify = getenv("LLAMA_MOE_HOST_TIER_VERIFY");
+        t->verify = env_verify != nullptr && atoi(env_verify) != 0;
+        // LLAMA_MOE_HOST_TIER_POLICY: lru (default) replaces the least recently used expert; fill never replaces: a prefill walks the layers in order, so a tier
+        // that is smaller than what a batch reads is emptied by the LRU before the next batch comes back to a layer (it hits nothing), while fill keeps a fixed part of it
+        const char * env_policy = getenv("LLAMA_MOE_HOST_TIER_POLICY");
+        t->evicting = !(env_policy != nullptr && strcmp(env_policy, "fill") == 0);
+        host_tier = t;
+        reader->tier = t.get();
+        LLAMA_LOG_INFO("%s: host expert tier: %.0f MiB of host memory (%zu pages of %zu KiB), %s, for %zu expert tensors (%.2f GiB of experts read with direct I/O)%s\n", __func__,
+            t->capacity()/1024.0/1024.0, t->capacity()/llama_moe_host_tier::page_size, llama_moe_host_tier::page_size/1024, t->evicting ? "LRU" : "fill (no eviction)", n_tensors,
+            tier_experts_bytes/1024.0/1024.0/1024.0, t->verify ? ", verify" : "");
+    }
+
+    // the entry that the copy of expert e of w takes from the tier, pinned for one range (the reader releases it), or none
+    // with a read-ahead job for w that was planned with the tier, the experts that it left out of its reads are the ones taken, whatever the tier holds now
+    uint32_t tier_take(const ggml_tensor * w, int64_t e, bool count_miss, bool use_plan) {
+        if (!host_tier || tier_ok.count(w) == 0) {
+            return llama_moe_host_tier::none;
+        }
+        const size_t es = w->nb[2];
+        uint32_t h = llama_moe_host_tier::none;
+        const moe_cache_readahead::job * j = use_plan && ra && ra->cur != nullptr && ra->cur->w == w && ra->cur->tier_planned ? ra->cur : nullptr;
+        if (j != nullptr) {
+            const auto it = std::lower_bound(j->tier_plan.begin(), j->tier_plan.end(), e, [](const std::pair<int64_t, uint32_t> & a, int64_t x) { return a.first < x; });
+            if (it != j->tier_plan.end() && it->first == e) {
+                h = it->second;
+                host_tier->pin_again(h);
+            }
+        } else {
+            h = host_tier->acquire((const uint8_t *) w->data + (size_t) e*es, es);
+        }
+        if (h != llama_moe_host_tier::none) {
+            host_tier->count_hit(es);
+        } else if (count_miss) {
+            host_tier->count_miss();
+        }
+        return h;
+    }
+
+    // the experts from e on that the tier holds and the device cache does not, queued as ranges that the reader uploads from the tier; how many
+    int64_t tier_copy(ggml_backend_t backend, const binding & b, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last) {
+        if (!host_tier || !reader || !reader->ok || tier_ok.count(w) == 0) {
+            return 0;
+        }
+        const size_t es = w->nb[2];
+        int64_t n = 0;
+        for (; e + n <= last; ++n) {
+            if (n > 0 && cached_run(b, backend, e + n, e + n) > 0) {
+                break; // the device cache copies it
+            }
+            const uint32_t h = tier_take(w, e + n, n == 0, true);
+            if (h == llama_moe_host_tier::none) {
+                break;
+            }
+            uploads.push_back({ dst, (size_t) (e + n)*es, (const uint8_t *) w->data + (size_t) (e + n)*es, es, h });
+        }
+        return n;
     }
 
     // the device that caches layer il
@@ -2749,6 +3086,7 @@ struct llama_moe_cache::impl {
     }
 
     ~impl() {
+        drop_uploads();
         for (group & g : groups) {
             download(g);
         }
@@ -3087,7 +3425,8 @@ struct llama_moe_cache::impl {
         const binding & b = it->second;
         const int64_t n = cached_run(b, backend, e, last);
         if (n == 0) {
-            return 0;
+            // not in the device cache: the host tier may have it (the callback then does not read it)
+            return host_tier && backend == devices[groups[layers[b.il].ig].id].backend ? tier_copy(backend, b, w, dst, e, last) : 0;
         }
         const group & g = groups[layers[b.il].ig];
         const int32_t * slots = g.lru.slot_map[b.il];
@@ -3172,6 +3511,7 @@ struct llama_moe_cache::impl {
             return;
         }
         ra->prof = &prof;
+        ra->tier = host_tier.get();
         const char * env_verify = getenv("LLAMA_MOE_PREFILL_READAHEAD_VERIFY");
         ra->verify = env_verify != nullptr && atoi(env_verify) != 0;
         reader->staged = [this](ggml_backend_t be, const moe_cache_reader::range & r, std::vector<moe_cache_reader::range> & rest) {
@@ -3202,7 +3542,10 @@ struct llama_moe_cache::impl {
     // the experts of the host tensor w that a large ubatch uploads: (address in the mapping, bytes) of each run of experts that are used and not copied from
     // the cache, with the padding the copy callback adds after the last expert of a run of used experts (see llama_context::sched_copy_experts)
     // used = nullptr: all the experts are taken as used, for a tensor whose ubatch has not selected its experts yet
-    void ra_extents(const ggml_tensor * w, const std::vector<bool> * used, ggml_backend_t backend, std::vector<std::pair<const uint8_t *, size_t>> & out) const {
+    // with a tier, plan gets (expert, entry) of the used experts that the tier holds, pinned, in order of the expert: they are left out of the extents (as the experts of the
+    // device cache are), and the caller keeps the pins until the copy of the tensor is done
+    void ra_extents(const ggml_tensor * w, const std::vector<bool> * used, ggml_backend_t backend, std::vector<std::pair<const uint8_t *, size_t>> & out,
+            std::vector<std::pair<int64_t, uint32_t>> * plan = nullptr) {
         const auto it = bindings.find(w);
         if (it == bindings.end() || pins.has(w)) {
             return;
@@ -3221,7 +3564,19 @@ struct llama_moe_cache::impl {
             }
         };
         auto is_used = [&](int64_t e) { return used == nullptr || (*used)[e]; };
-        auto is_hit  = [&](int64_t e) { return cached_run(b, backend, e, e) > 0; };
+        std::vector<uint32_t> th; // the entries of the tier, none for the experts that it does not hold
+        if (plan != nullptr && host_tier && tier_ok.count(w) > 0) {
+            th.assign(n_expert, llama_moe_host_tier::none);
+            for (int64_t e = 0; e < n_expert; ++e) {
+                if (is_used(e) && cached_run(b, backend, e, e) == 0) {
+                    th[e] = host_tier->acquire(data + e*expert_size, expert_size);
+                    if (th[e] != llama_moe_host_tier::none) {
+                        plan->emplace_back(e, th[e]);
+                    }
+                }
+            }
+        }
+        auto is_hit  = [&](int64_t e) { return cached_run(b, backend, e, e) > 0 || (!th.empty() && th[e] != llama_moe_host_tier::none); };
         for (int64_t e = 0; e < n_expert; ++e) {
             if (is_used(e) && !is_hit(e)) {
                 if (start < 0) {
@@ -3246,8 +3601,20 @@ struct llama_moe_cache::impl {
     }
 
     // the copy of a tensor was left by an exception: its pending uploads are dropped, the uploads already issued from the staging memory get their fence
-    void abort_copy(ggml_backend_t backend) {
+    // queued ranges that will not be uploaded: the tier entries that they pin are released
+    void drop_uploads() noexcept {
+        if (host_tier) {
+            for (const moe_cache_reader::range & r : uploads) {
+                if (r.tier_h != llama_moe_host_tier::none) {
+                    host_tier->release(r.tier_h);
+                }
+            }
+        }
         uploads.clear();
+    }
+
+    void abort_copy(ggml_backend_t backend) {
+        drop_uploads();
         if (ra) {
             ra->done(backend);
         }
@@ -3257,7 +3624,7 @@ struct llama_moe_cache::impl {
     // an error in the read-ahead (an allocation): it is switched off, the plain reader goes on
     void ra_fail(ggml_backend_t backend) noexcept {
         try {
-            uploads.clear();
+            drop_uploads();
             if (ra) {
                 ra->done(backend);
                 ra->release_all();
@@ -3403,9 +3770,23 @@ struct llama_moe_cache::impl {
                 break;
             }
             std::vector<std::pair<const uint8_t *, size_t>> extents;
-            ra_extents(ra_order[pos], spec ? nullptr : &ra_used, backend, extents);
-            if (!extents.empty()) {
-                ra->submit(*j, pos, ra_order[pos], extents);
+            // the pins on the experts that the tier holds go to the job; if it is not started they are released
+            struct plan_guard {
+                llama_moe_host_tier * t;
+                std::vector<std::pair<int64_t, uint32_t>> v;
+                ~plan_guard() {
+                    if (t != nullptr) {
+                        for (const auto & p : v) {
+                            t->release(p.second);
+                        }
+                    }
+                }
+            } plan{ host_tier.get(), {} };
+            ra_extents(ra_order[pos], spec ? nullptr : &ra_used, backend, extents, host_tier ? &plan.v : nullptr);
+            if (!extents.empty() && ra->submit(*j, pos, ra_order[pos], extents)) {
+                j->tier_planned = host_tier != nullptr;
+                j->tier_plan    = std::move(plan.v);
+                plan.v.clear();
             }
         }
         ra_cur = -1;
@@ -3743,7 +4124,30 @@ struct llama_moe_cache::impl {
                     n++;
                 }
                 const uint8_t * src = (const uint8_t *) w->data + fl[i].expert*expert_size;
-                if (use_reader) {
+                if (use_reader && host_tier && reader->ok && tier_ok.count(w) > 0) {
+                    // the experts that the tier holds are uploaded from it, the runs between them are read
+                    size_t miss_k = 0;
+                    size_t miss_n = 0;
+                    auto flush_miss = [&]() {
+                        if (miss_n > 0) {
+                            uploads.push_back({ bank, (fl[i].slot + miss_k)*expert_size, src + miss_k*expert_size, miss_n*expert_size });
+                            miss_n = 0;
+                        }
+                    };
+                    for (size_t k = 0; k < n; ++k) {
+                        const uint32_t h = tier_take(w, fl[i].expert + (int64_t) k, true, false);
+                        if (h != llama_moe_host_tier::none) {
+                            flush_miss();
+                            uploads.push_back({ bank, (fl[i].slot + k)*expert_size, src + k*expert_size, expert_size, h });
+                        } else {
+                            if (miss_n == 0) {
+                                miss_k = k;
+                            }
+                            miss_n++;
+                        }
+                    }
+                    flush_miss();
+                } else if (use_reader) {
                     uploads.push_back({ bank, fl[i].slot*expert_size, src, n*expert_size });
                 } else {
                     ggml_backend_tensor_set_async(backend, bank, src, fl[i].slot*expert_size, n*expert_size);
@@ -4026,7 +4430,7 @@ struct llama_moe_cache::impl {
             }
         };
         ops.reset = [&]() {
-            uploads.clear(); // the queued reads must not go to a later miss (the devices were synchronized before)
+            drop_uploads(); // the queued reads must not go to a later miss (the devices were synchronized before)
             for (size_t ig = 0; ig < groups.size(); ++ig) {
                 if (capacity[ig] > 0) {
                     groups[ig].lru.clear();
@@ -4215,6 +4619,9 @@ struct llama_moe_cache::impl {
         llama_moe_stats s = tele;
         s.decode.add_profile(decode_prof);
         s.seed.add_profile(seed_prof);
+        if (host_tier) {
+            s.host_tier = host_tier->stats();
+        }
         s.prompt.fill_slots = pf_total.experts + pf_graph.experts - std::min(pf_total.experts + pf_graph.experts, tele_fill_experts);
         s.prompt.fill_bytes = pf_total.bytes   + pf_graph.bytes   - std::min(pf_total.bytes   + pf_graph.bytes,   tele_fill_bytes);
         s.has_cache = true;
@@ -4225,6 +4632,9 @@ struct llama_moe_cache::impl {
         tele = llama_moe_stats();
         decode_prof.reset();
         seed_prof.reset();
+        if (host_tier) {
+            host_tier->mark_reset();
+        }
         prof.reset();
         tele_cb_hits = 0;
         tele_fill_experts = pf_total.experts + pf_graph.experts;
@@ -4552,6 +4962,10 @@ bool llama_moe_cache::load_seed(const uint8_t * data, size_t size, bool check, s
 
 size_t llama_moe_cache::transit_bytes() const {
     return pimpl->ra ? pimpl->ra->tr_bytes() : 0;
+}
+
+size_t llama_moe_cache::host_tier_bytes() const {
+    return pimpl->host_tier ? pimpl->host_tier->capacity() : 0;
 }
 
 size_t llama_moe_cache::transit_expected() const {
