@@ -1877,13 +1877,14 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             ggml_backend_dev_props props;
             ggml_backend_dev_get_props(dev.dev, &props);
             if (!props.caps.mmap_support) {
-                // CIE: a model larger than the free host memory cannot be loaded without mmap (the copy would not fit,
-                // e.g. a 36 GB MoE model with streamed experts on a 30 GB unified-memory APU): keep mmap there, and say so
+                // CIE: on an integrated GPU the device memory is the host memory, so a model larger than the free host memory
+                // cannot be loaded by copying it (e.g. a 36 GB MoE model with streamed experts on a 30 GB unified-memory APU):
+                // keep mmap there, and say so. A discrete GPU keeps the upstream behaviour (its staged copy needs little host memory).
                 size_t host_free = 0, host_total = 0;
                 if (ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)) {
                     ggml_backend_dev_memory(cpu, &host_free, &host_total);
                 }
-                if (host_free > 0 && ml.n_bytes > host_free) {
+                if (props.type == GGML_BACKEND_DEVICE_TYPE_IGPU && host_free > 0 && ml.n_bytes > host_free) {
                     LLAMA_LOG_WARN("%s: device %s does not report mmap support, but the model (%zu MiB) is larger than the free host memory (%zu MiB): "
                         "keeping mmap, loading without it could not fit (set the load mode explicitly to override)\n",
                         __func__, ggml_backend_dev_name(dev.dev), ml.n_bytes/1024/1024, host_free/1024/1024);
