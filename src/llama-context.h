@@ -83,6 +83,7 @@ struct llama_context {
     const char * kv_tier_info();
     size_t kv_tier_host_bytes();
     bool kv_tier_pending() const;
+    bool kv_tier_graph_ready(const char * who);
     size_t kv_tier_device_bytes();
 
     int64_t moe_cache_save_seed(const char * path);

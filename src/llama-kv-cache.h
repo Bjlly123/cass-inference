@@ -367,6 +367,7 @@ private:
     };
     std::vector<kv_tier> tiers;
     size_t               tier_host_max = 0;
+    size_t               tier_verify_blk = 8u*1024*1024; // the chunk of the byte comparison of LLAMA_KV_RELOCATE_VERIFY (two buffers of it on the host): sized from the room that the host bounds leave, per relocate() call
 
     // replace the K and V tensors of layer ikv by tensors of the same shape and type on the host buffer type (to_host) or on the home buffer type, copying every byte
     // false: nothing was changed (the new tensors could not be allocated or the copy failed), err says why; test hooks inject the failures (LLAMA_KV_RELOCATE_FAIL, see relocate)

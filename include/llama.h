@@ -1196,7 +1196,7 @@ extern "C" {
     // On-device sequence checkpoints (LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) are refused while any layer is on the host tier, and a relocation drops them (their tensors are replaced)
 
     // [EXPERIMENTAL] JSON with the KV tier state: enabled, layers, layers_host, device_bytes, host_bytes (what the KV holds on each tier), host_max_bytes, counters, the last error
-    // Any thread: it is a copy made after each change; the string is valid until the next call on the same context
+    // Any thread: it is a copy made after each change; the string is valid until the next call of this function on the same context from the same thread (another context has its own)
     LLAMA_API const char * llama_kv_tier_info(struct llama_context * ctx);
 
     // [EXPERIMENTAL] True while the compute buffers released by a tier move have not been reserved again (a refused decode leaves it set): llama_kv_relocate(DEVICE) reserves them

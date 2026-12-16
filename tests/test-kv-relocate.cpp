@@ -8,6 +8,7 @@
 #include "llama.h"
 #include "llama-cpp.h"
 #include "common.h"
+#include "../src/llama-ext.h"
 #include "ggml-backend.h"
 
 #include <algorithm>
@@ -526,6 +527,36 @@ static void test_model(const std::string & dir, const cfg_t & cfg) {
             CHECK(!llama_kv_tier_reserve_pending(t.get()));
             CHECK(!jbool(info_of(t.get()), "reserve_pending"));
             run_step();   // the pressure is gone: the next decode runs, same logits as the reference
+        }
+
+        // llama_graph_reserve builds on the scheduler: with a layer parked (no scheduler) it is a clean failure, with a reservation pending it finishes it first
+        {
+            CHECK(llama_kv_relocate(t.get(), LLAMA_KV_TIER_HOST, nullptr, 0) == 1);
+            CHECK(llama_graph_reserve(t.get(), 1, 1, 1) == nullptr);
+            CHECK(llama_kv_tier_host_bytes(t.get()) > 0);
+            {
+                // the string of one context stays valid and unchanged while another context is asked (the target and the draft of the server)
+                const char * a = llama_kv_tier_info(t.get());
+                const std::string a_copy = a;
+                const char * b = llama_kv_tier_info(ref.get());
+                CHECK(a != b);
+                CHECK(a_copy == a);
+                CHECK(jnum(a, "layers_host") > 0 && jnum(b, "layers_host") == 0);
+            }
+            CHECK(llama_kv_relocate(t.get(), LLAMA_KV_TIER_DEVICE, nullptr, 0) == 1);
+            CHECK(llama_graph_reserve(t.get(), 1, 1, 1) != nullptr);
+
+            CHECK(llama_kv_relocate(t.get(), LLAMA_KV_TIER_HOST, nullptr, 0) == 1);
+            set_env("LLAMA_KV_RELOCATE_FAIL", "reserve");
+            int dr = 0;
+            decode_step(t.get(), steps[s_done], &dr);
+            CHECK(dr == LLAMA_KV_TIER_REFUSED);
+            CHECK(llama_kv_tier_reserve_pending(t.get()));
+            CHECK(llama_graph_reserve(t.get(), 1, 1, 1) == nullptr);   // the reservation is still failing: a clean failure
+            set_env("LLAMA_KV_RELOCATE_FAIL", nullptr);
+            CHECK(llama_graph_reserve(t.get(), 1, 1, 1) != nullptr);   // the pressure is gone: the pending reservation is finished first
+            CHECK(!llama_kv_tier_reserve_pending(t.get()));
+            run_step();
         }
     }
 

@@ -5477,15 +5477,28 @@ void llama_context::kv_tier_sync() noexcept {
 }
 
 const char * llama_context::kv_tier_info() {
-    // a copy for each thread: the HTTP threads of the server read it while the decoding thread publishes
-    static thread_local std::string s;
+    // a copy for each thread and context: the HTTP threads of the server read it while the decoding thread publishes, and the string of the target stays valid while the draft is asked
+    static thread_local std::map<const llama_context *, std::string> copies;
     try {
+        std::string & s = copies[this];
         std::lock_guard<std::mutex> lock(kv_tier_mutex);
         s = kv_tier_pub.empty() ? std::string("{\"enabled\":false}") : kv_tier_pub;
+        return s.c_str();
     } catch (...) {
-        s = "{\"enabled\":false,\"error\":\"out of memory\"}";
+        return "{\"enabled\":false,\"error\":\"out of memory\"}";
     }
-    return s.c_str();
+}
+
+// a public entry that builds on the scheduler (graph reservation, training) needs layers on the device and no reservation pending: a pending one is finished first
+bool llama_context::kv_tier_graph_ready(const char * who) {
+    if (kv_tier_host) {
+        LLAMA_LOG_ERROR("%s: refused: layers of the KV cache are on the host tier and the compute buffers are released, restore them first (llama_kv_relocate to the device)\n", who);
+        return false;
+    }
+    if (kv_tier_reserve_pending && !sched_reserve_checked(true)) {
+        return false;
+    }
+    return true;
 }
 
 bool llama_context::kv_tier_pending() const {
@@ -6465,6 +6478,9 @@ struct ggml_cgraph * llama_graph_reserve(
         uint32_t n_tokens,
         uint32_t n_seqs,
         uint32_t n_outputs) {
+    if (!ctx->kv_tier_graph_ready(__func__)) {
+        return nullptr;
+    }
     auto memory = ctx->get_memory();
     llama_memory_context_ptr mctx;
     if (memory) {
@@ -6776,6 +6792,9 @@ bool llama_opt_param_filter_all(const struct ggml_tensor * tensor, void * userda
 }
 
 void llama_opt_init(struct llama_context * ctx, struct llama_model * model, struct llama_opt_params lopt_params) {
+    if (!ctx->kv_tier_graph_ready(__func__)) {
+        return;   // nothing is initialized: llama_opt_epoch needs an initialized context as before
+    }
     ctx->opt_init(model, lopt_params);
 }
 

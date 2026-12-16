@@ -1246,7 +1246,7 @@ bool llama_kv_cache::relocate_layer(uint32_t ikv, bool to_host, const char * inj
         if (is("verify") || (env_verify != nullptr && atoi(env_verify) != 0)) {
             const auto same = [&](const ggml_tensor * a, const ggml_tensor * b) {
                 const size_t n   = ggml_nbytes(a);
-                const size_t blk = std::min<size_t>(n, 8u*1024*1024);
+                const size_t blk = std::max<size_t>(1, std::min<size_t>(n, tier_verify_blk));
                 std::vector<uint8_t> x(blk), y(blk);
                 for (size_t off = 0; off < n; off += blk) {
                     const size_t m = std::min(blk, n - off);
@@ -1405,6 +1405,28 @@ int32_t llama_kv_cache::relocate(bool to_host, const std::vector<int32_t> & ids,
             if (only != nullptr && strcmp(only, "indexer") == 0 && !idx_cache) {
                 inj_stage.clear();
             }
+        }
+
+        // the scratch of the verification (two chunks on the host) is host memory that no ledger counts: its chunk is sized from what the bounds leave after this move (the bound of the tier and the process budget)
+        {
+            size_t held = 0;
+            for (size_t i = 0; i < layers.size(); ++i) {
+                if (tiers[i].on_host) {
+                    const size_t n = ggml_backend_buffer_get_size(ctxs_bufs.bufs[i].second.get());
+                    held = held > SIZE_MAX - n ? SIZE_MAX : held + n;
+                }
+            }
+            const size_t after = to_host ? (held > SIZE_MAX - add ? SIZE_MAX : held + add) : held;
+            uint64_t head = tier_host_max > after ? tier_host_max - after : 0;
+            const uint64_t room = llama_mem_host::room_for(this);
+            if (room != UINT64_MAX) {
+                head = std::min<uint64_t>(head, room > after ? room - after : 0);
+            }
+            size_t blk = 8u*1024*1024;
+            while (blk > 4096 && (uint64_t) 2*blk > head) {
+                blk /= 2;
+            }
+            tier_verify_blk = blk;
         }
 
         if (before_first_move) {
