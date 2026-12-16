@@ -395,7 +395,13 @@ private:
         }
         // the entry is in the index but not ready: no lookup finds it, no victim search sees it (it is not in the list)
         if (test_before_publish) {
-            test_before_publish(); // tests: something happens to the tier while this entry is being filled
+            try {
+                test_before_publish(); // tests: something happens to the tier while this entry is being filled
+            } catch (...) {
+                std::lock_guard<std::mutex> lock(mutex);
+                abandon(idx);
+                throw;
+            }
         }
         {
             // the pages of a filling entry are touched by this thread only
@@ -410,11 +416,7 @@ private:
             entry & e = entries[idx];
             if (disabled) {
                 // the tier was disabled while the entry was being filled: it is not published, and its pages and slot come back
-                index.erase(e.key);
-                pages_used -= e.n_pages;
-                give_pages(e);
-                e.state = unused;
-                free_entries.push_back(idx);
+                abandon(idx);
                 return false;
             }
             e.state = ready;
@@ -425,6 +427,16 @@ private:
             n_entries++;
         }
         return true;
+    }
+
+    // with the mutex: an entry that is being filled is given up, its index entry, pages and slot come back
+    void abandon(uint32_t idx) {
+        entry & e = entries[idx];
+        index.erase(e.key);
+        pages_used -= e.n_pages;
+        give_pages(e);
+        e.state = unused;
+        free_entries.push_back(idx);
     }
 
     // the pages of an entry go back to the head of the chain of the free pages

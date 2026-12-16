@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstring>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -538,6 +539,18 @@ static void test_usable_for() {
     CHECK(checked.usable_for(false) && checked.usable_for(true));
 }
 
+// a hook (or anything between the reservation and the publication) that throws: the reservation is rolled back, the key can be admitted again
+static void test_throw_while_filling() {
+    const size_t es = 2*tier_t::page_size;
+    const auto file = make_file(10*es);
+    tier_t t(6*es);
+    t.test_before_publish = [] { throw std::runtime_error("injected"); };
+    CHECK(!t.admit(file.data(), file.data(), es));
+    t.test_before_publish = nullptr;
+    CHECK(t.stats().entries == 0 && t.pages_in_use() == 0);
+    CHECK(t.admit(file.data(), file.data(), es) && t.contains(file.data(), es));
+}
+
 static void test_off() {
     tier_t t(100); // less than a page: no memory, nothing is admitted or found
     CHECK(!t.ok() && t.capacity() == 0);
@@ -559,6 +572,7 @@ int main() {
     test_disable_while_filling();
     test_no_partial_eviction();
     test_usable_for();
+    test_throw_while_filling();
     test_off();
     if (n_failed == 0) {
         printf("test-moe-host-tier: ok\n");

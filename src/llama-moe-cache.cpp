@@ -540,6 +540,8 @@ struct moe_cache_reader {
         const uint8_t * src;
         size_t          skew;   // of src in buf
         size_t          n;      // bytes uploaded
+        size_t          got = 0;      // set by the thread that read it: the bytes that the reads returned, in all the calls it took (a retry reads some bytes again)
+        uint8_t         rejected = 0; // set by it: the read succeeded and the verification rejected the bytes (they are not uploaded)
         size_t          part0 = 0;  // a piece of host tier experts: its parts in tier_parts (the slot gets their bytes, no read), n_parts = 0 for a read
         uint32_t        n_parts = 0;
     };
@@ -578,7 +580,6 @@ struct moe_cache_reader {
     std::condition_variable cv_done;
     std::vector<piece>   pieces;
     std::vector<uint8_t> state; // of each piece: 0 = pending, 1 = read, 2 = failed
-    std::vector<size_t>  got_bytes; // of each piece: the bytes that the reads returned
     size_t n_ready = 0;
     size_t n_taken = 0;
     bool   stop    = false;
@@ -692,11 +693,12 @@ struct moe_cache_reader {
     }
 
     // a short read continues at an aligned offset
-    // got: the bytes that the reads returned from the start of the piece (more than n_need if the file grew, never more than the size asked for)
+    // got: the bytes that the calls returned in all (a read that continues at an aligned offset returns some bytes twice; more than n_need if the file grew)
     static bool read_piece(const piece & p, size_t & got) {
         got = 0;
 #if defined(__linux__) || defined(_WIN32) || defined(__APPLE__)
         size_t done = 0;
+        size_t ret  = 0;
         while (done < p.n_need) {
 #ifdef _WIN32
             const uint64_t offs = p.offs + done;
@@ -723,8 +725,9 @@ struct moe_cache_reader {
                 return false;
             }
 #endif
+            ret += (size_t) n;
             if (done + (size_t) n >= p.n_need) {
-                got = std::min(p.size, done + (size_t) n);
+                got = ret;
                 break;
             }
             const size_t next = (done + (size_t) n) & ~(p.align - 1);
@@ -752,10 +755,18 @@ struct moe_cache_reader {
             lock.unlock();
             bool res = true;
             size_t got = 0;
+            uint8_t rej = 0;
             if (p.n_parts > 0) {
                 res = copy_parts(p);
             } else {
                 res = read_piece(p, got);
+                // with a verification mode, what was read is compared with the mapping before the piece can be published (its upload is not issued before)
+                if (res && tier != nullptr && tier->verify && p.src != nullptr && memcmp(p.buf + p.skew, p.src, p.n) != 0) {
+                    tier->count_verify_bad();
+                    tier->disable();
+                    res = false;
+                    rej = 1;
+                }
                 // the experts that the read holds entirely go to the tier, before the slot can be reused (the upload from it is not issued before the piece is marked read)
                 if (res && tier != nullptr && p.src != nullptr) {
                     try {
@@ -767,7 +778,8 @@ struct moe_cache_reader {
             }
             lock.lock();
             state[i] = res ? 1 : 2;
-            got_bytes[i] = got;
+            pieces[i].got = got;
+            pieces[i].rejected = rej;
             cv_done.notify_all();
         }
     }
@@ -999,7 +1011,6 @@ struct moe_cache_reader {
         {
             std::lock_guard<std::mutex> lock(mutex);
             state.assign(pieces.size(), 0);
-            got_bytes.assign(pieces.size(), 0);
             n_ready = 0;
             n_taken = 0;
         }
@@ -1049,6 +1060,17 @@ struct moe_cache_reader {
                     prof->us_read_wait += ggml_time_us() - t_read;
                 }
             }
+            // the shared rejection is looked at again when the piece is submitted: a tier that was disabled meanwhile (by this or another context) is not used
+            if (p.buf != nullptr && state[i] == 1 && p.n_parts > 0 && tier->is_disabled()) {
+                const std::lock_guard<std::mutex> lock(mutex);
+                state[i] = 2;
+            }
+            if (p.buf != nullptr && state[i] == 2 && p.rejected != 0 && pf) {
+                // a read that the verification rejected was read and is not uploaded
+                prof->n_ssd_reads++;
+                prof->bytes_ssd_read += std::max(p.got, p.skew + p.n);
+                prof->read_unused_readahead += std::max(p.got, p.skew + p.n);
+            }
             if (p.buf != nullptr && state[i] == 1) {
                 ggml_backend_tensor_set_async(backend, p.dst, p.buf + p.skew, p.dst_offs, p.n);
                 slot & s = st.slots[(st.next + i) % st.slots.size()];
@@ -1068,7 +1090,7 @@ struct moe_cache_reader {
                         prof->bytes_direct += p.n;
                         prof->n_direct++;
                         prof->n_ssd_reads++;
-                        const size_t got = std::max(got_bytes[i], p.skew + p.n); // what the reads returned, not the aligned size asked for (they differ at the end of a file)
+                        const size_t got = std::max(p.got, p.skew + p.n); // what the reads returned, not the aligned size asked for (they differ at the end of a file)
                         prof->bytes_ssd_read += got;
                         prof->read_used += p.n;
                         prof->read_padding_align += got - p.n;
@@ -1126,7 +1148,6 @@ struct moe_cache_readahead {
         std::vector<run>    runs;
         std::vector<moe_cache_reader::piece> pieces;
         std::vector<uint8_t> state;          // of each piece: 0 = pending, 1 = read, 2 = failed or cancelled
-        std::vector<size_t>  got;            // of each piece: the bytes that the reads returned
         size_t n_taken = 0;
         size_t n_done  = 0;
         size_t planned = 0;                  // bytes of the extents
@@ -1315,10 +1336,20 @@ struct moe_cache_readahead {
             const moe_cache_reader::piece p = j->pieces[i];
             lock.unlock();
             size_t got = 0;
-            const bool res = moe_cache_reader::read_piece(p, got);
+            bool res = moe_cache_reader::read_piece(p, got);
+            uint8_t rej = 0;
+            // with a verification mode the bytes are compared with the mapping BEFORE the piece is published: no upload (arena, transit, tier) can use bytes that
+            // were not compared, and a piece that fails is never ready
+            if (res && tier != nullptr && tier->verify && !piece_matches(*j, i, p)) {
+                tier->count_verify_bad();
+                tier->disable();
+                res = false;
+                rej = 1;
+            }
             lock.lock();
             j->state[i] = res ? 1 : 2;
-            j->got[i]   = got;
+            j->pieces[i].got = got;
+            j->pieces[i].rejected = rej;
             std::vector<admit_item> adm; // the experts that this read completed
             if (res && tier != nullptr && !j->adm.empty()) {
                 try {
@@ -1331,24 +1362,10 @@ struct moe_cache_readahead {
                 // the job is not released before this piece is counted as done: the arena stays as it is while the experts are copied out of it
                 cv_done.notify_all();
                 lock.unlock();
-                const admit_item * bad = nullptr;
                 for (const admit_item & a : adm) {
-                    if (tier->verify && memcmp(a.data, a.addr, a.size) != 0) {
-                        // what was read is not what the mapping holds: nothing is kept, and what is kept is dropped
-                        tier->count_verify_bad();
-                        tier->disable();
-                        bad = &a;
-                        break;
-                    }
                     tier->admit(a.addr, a.data, a.size); // does not throw
                 }
                 lock.lock();
-                if (bad != nullptr) {
-                    // known-bad bytes are not served from the arena: the pieces of the expert are failed, its uploads read it again
-                    for (size_t q = bad->piece_lo; q <= bad->piece_hi && q < j->state.size(); ++q) {
-                        j->state[q] = 2;
-                    }
-                }
             }
             j->n_done++;
             cv_done.notify_all();
@@ -1359,9 +1376,20 @@ struct moe_cache_readahead {
         const uint8_t * addr; // of the expert in the mapping
         const uint8_t * data; // its bytes in the arena
         size_t          size;
-        size_t          piece_lo; // the pieces of the job that hold it
-        size_t          piece_hi;
     };
+
+    // the bytes of the extent that piece i of the job holds, against the mapping (the job's runs do not change while it is in use)
+    static bool piece_matches(const job & j, size_t i, const moe_cache_reader::piece & p) {
+        size_t ri = 0;
+        while (ri + 1 < j.runs.size() && j.runs[ri + 1].piece0 <= i) {
+            ri++;
+        }
+        const run & rn = j.runs[ri];
+        const size_t lo = (i - rn.piece0)*moe_cache_reader::slot_size; // of the piece in the aligned read of the run
+        const size_t a  = std::max(lo, rn.skew);
+        const size_t b  = std::min(lo + std::min(p.size, p.n_need), rn.skew + rn.len);
+        return b <= a || memcmp(p.buf + (a - lo), rn.src + (a - rn.skew), b - a) == 0;
+    }
 
     // with the mutex: the whole experts of the runs that piece i belongs to, whose pieces are all read and that were not admitted yet; marks them
     void collect_admit(job & j, size_t i, std::vector<admit_item> & out) {
@@ -1396,7 +1424,7 @@ struct moe_cache_readahead {
             }
             if (all) {
                 j.adm[rn.exp_base + e] = 1;
-                out.push_back({ rn.src + e*rn.exp_size, j.arena + rn.off + rn.skew + e*rn.exp_size, rn.exp_size, rn.piece0 + p0, rn.piece0 + p1 });
+                out.push_back({ rn.src + e*rn.exp_size, j.arena + rn.off + rn.skew + e*rn.exp_size, rn.exp_size });
             }
         }
     }
@@ -1492,12 +1520,10 @@ struct moe_cache_readahead {
                 }
             }
             std::vector<uint8_t> state(j.pieces.size(), 0);
-            std::vector<size_t>  got(j.pieces.size(), 0);
             {
                 std::lock_guard<std::mutex> lock(mutex);
                 queue.push_back(&j); // may throw: nothing is published yet
                 j.state  = std::move(state);
-                j.got    = std::move(got);
                 j.queued = true;
                 j.pos    = pos;
                 j.w      = w;
@@ -1508,8 +1534,6 @@ struct moe_cache_readahead {
             j.runs.clear();
             j.pieces.clear();
             j.state.clear();
-        j.got.clear();
-            j.got.clear();
             j.adm.clear();
             j.segs.clear();
             j.run_seg0.clear();
@@ -2161,14 +2185,16 @@ struct moe_cache_readahead {
                 const run & rn = j.runs[ri];
                 const size_t p_end = ri + 1 < j.runs.size() ? j.runs[ri + 1].piece0 : j.pieces.size();
                 for (size_t i = rn.piece0; i < p_end && i < j.state.size(); ++i) {
-                    if (j.state[i] != 1) {
+                    // a piece that the verification rejected was read: it counts, and since nothing was uploaded from it its bytes are unused
+                    if (j.state[i] != 1 && !(j.state[i] == 2 && j.pieces[i].rejected != 0)) {
                         continue;
                     }
-                    const size_t sz = std::min(j.pieces[i].size, std::max(j.got[i], j.pieces[i].n_need)); // the bytes that the reads returned: less than the aligned size at the end of a file
+                    const size_t span = std::min(j.pieces[i].size, j.pieces[i].n_need);   // the bytes that the piece covers: less than the aligned size at the end of a file
                     const size_t lo = (i - rn.piece0)*moe_cache_reader::slot_size; // of the piece in the aligned read of the run
                     const size_t a  = std::max(lo, rn.skew);
-                    const size_t b  = std::min(lo + sz, rn.skew + rn.len);
+                    const size_t b  = std::min(lo + span, rn.skew + rn.len);
                     const size_t ov = b > a ? b - a : 0;
+                    const size_t sz = std::max(j.pieces[i].got, ov); // what the reads returned in all (a retry returns some bytes twice)
                     extent_read += ov;
                     padding     += sz - ov;
                     prof->n_ssd_reads++;
@@ -2195,7 +2221,6 @@ struct moe_cache_readahead {
         j.adm.clear();
         j.pieces.clear();
         j.state.clear();
-        j.got.clear();
         j.segs.clear();
         j.run_seg0.clear();
         j.seg_next = 0;
@@ -4724,7 +4749,16 @@ struct llama_moe_cache::impl {
                     c.fill_prof = nullptr;
                 }
             } scope(*this);
-            bytes = upload_fills(backend, g, l, fills);
+            try {
+                bytes = upload_fills(backend, g, l, fills);
+            } catch (...) {
+                // the plan has recorded the incoming experts in the slots, and their bytes did not (all) get there: a retry must not find a slot that holds another
+                // expert's bytes. The cache of the group is emptied (its experts are read again), and what was queued is dropped
+                drop_uploads();
+                g.lru.clear();
+                g.dev.host_newer = true;
+                throw;
+            }
         }
         tele.decode.add_layer(il, n_hit, fills.size() + cpu.size());
         tele.decode.cpu_misses += cpu.size();
