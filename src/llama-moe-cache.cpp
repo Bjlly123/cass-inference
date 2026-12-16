@@ -626,10 +626,6 @@ struct moe_cache_reader {
             LLAMA_LOG_WARN("%s: the experts are not mmap'd from the model files, direct I/O is not used\n", __func__);
             return;
         }
-        bad_flags.reset(new (std::nothrow) std::atomic<bool>[files.size()]);
-        for (size_t i = 0; bad_flags && i < files.size(); ++i) {
-            bad_flags[i].store(false);
-        }
         for (ggml_backend_t backend : backends) {
             ggml_backend_dev_t dev = ggml_backend_get_device(backend);
             ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(dev);
@@ -773,7 +769,7 @@ struct moe_cache_reader {
             uint8_t rej = 0;
             if (p.n_parts > 0) {
                 res = copy_parts(p);
-            } else if (p.src != nullptr && any_bad() && is_bad(find(p.src, 1))) {
+            } else if (p.src != nullptr && bad_flags && flag_bad(find(p.src, 1))) {
                 // the file was rejected after this piece was queued: it is not read, its bytes are uploaded from the mapping (rej = 2: skipped, nothing was read)
                 res = false;
                 rej = 2;
@@ -782,6 +778,7 @@ struct moe_cache_reader {
                 // with a verification mode, what was read is compared with the mapping before the piece can be published (its upload is not issued before)
                 if (res && tier != nullptr && tier->verify && p.src != nullptr && memcmp(p.buf + p.skew, p.src, p.n) != 0) {
                     tier->count_verify_bad();
+                    publish_bad(find(p.src, 1)); // the file is flagged at the detection: the queued reads of it are not started
                     tier->disable();
                     res = false;
                     rej = 1;
@@ -853,29 +850,49 @@ struct moe_cache_reader {
     // files whose staged bytes differed from the mapping (read-ahead verification): nothing is read from them with direct I/O or staged any more,
     // their uploads come from the mapping, also after the read-ahead is switched off and for ranges that were queued before the file was rejected
     // owned here, not by the read-ahead, so that tearing the read-ahead down cannot forget a rejection; used only by the thread that issues the uploads
-    // one flag per file, allocated with the reader: recording a rejection allocates nothing and cannot fail (if the flags could not be allocated, a rejection stands for every file)
+    // without a host tier this is the whole record, as it was (a set, used by the thread that issues the uploads only)
+    std::unordered_set<const file *> bad_files;
+    // with a host tier: one atomic flag per file, allocated when the tier is set up (set_flags, before the tier is published), so that recording a rejection allocates
+    // nothing and cannot fail, and the read threads can look at it; bad_files is then not used
     std::unique_ptr<std::atomic<bool>[]> bad_flags;
     std::atomic<bool> any_bad_flag{false};
-    std::atomic<bool> all_bad_flag{false};
 
+    // allocates the flags (may throw: called before anything is published)
+    void set_flags() {
+        if (bad_flags) {
+            return;
+        }
+        auto flags = std::make_unique<std::atomic<bool>[]>(files.size());
+        for (size_t i = 0; i < files.size(); ++i) {
+            flags[i].store(false);
+        }
+        bad_flags = std::move(flags);
+    }
+    // the flag of a file, for the threads that read (false without flags)
+    bool flag_bad(const file * f) const {
+        return bad_flags && f != nullptr && any_bad_flag.load(std::memory_order_acquire) && bad_flags[(size_t) (f - files.data())].load(std::memory_order_acquire);
+    }
+    // publishes the rejection of f as soon as a read thread detects it (with flags only)
+    void publish_bad(const file * f) noexcept {
+        if (bad_flags && f != nullptr) {
+            bad_flags[(size_t) (f - files.data())].store(true, std::memory_order_release);
+            any_bad_flag.store(true, std::memory_order_release);
+        }
+    }
     bool any_bad() const {
-        return any_bad_flag.load(std::memory_order_acquire);
+        return bad_flags ? any_bad_flag.load(std::memory_order_acquire) : !bad_files.empty();
     }
     bool is_bad(const file * f) const {
-        if (!any_bad()) {
-            return false;
-        }
-        return all_bad_flag.load(std::memory_order_acquire) || (f != nullptr && bad_flags && bad_flags[(size_t) (f - files.data())].load(std::memory_order_acquire));
+        return bad_flags ? flag_bad(f) : bad_files.count(f) > 0;
     }
 
     // a file whose bytes differ from its mapping: nothing is staged from it, and the host tier (which may hold bytes of it) is dropped and no longer used
-    void reject_file(const file * f) noexcept {
-        if (bad_flags && f != nullptr) {
-            bad_flags[(size_t) (f - files.data())].store(true, std::memory_order_release);
+    void reject_file(const file * f) {
+        if (bad_flags) {
+            publish_bad(f); // allocates nothing
         } else {
-            all_bad_flag.store(true, std::memory_order_release);
+            bad_files.insert(f);
         }
-        any_bad_flag.store(true, std::memory_order_release);
         if (tier != nullptr) {
             tier->disable();
         }
@@ -1941,7 +1958,7 @@ struct moe_cache_readahead {
     // uploads r: the segments of it that are in the transit are copied from there on the device (after the event of their upload), the other parts of r come
     // from the arena, or are added to rest if the arena cannot serve them
     bool serve(ggml_backend_t be, const moe_cache_reader::range & r, std::vector<moe_cache_reader::range> & rest) {
-        if (!tr_on || cur == nullptr || be != backend || r.size == 0 || cur->segs.empty() || (rd.any_bad() && rd.is_bad(rd.find(r.src, r.size)))) {
+        if (!tr_on || cur == nullptr || be != backend || r.size == 0 || cur->segs.empty() || (rd.bad_flags ? (rd.any_bad() && rd.is_bad(rd.find(r.src, r.size))) : rd.any_bad())) {
             return serve_arena(be, r);
         }
         job & j = *cur;
@@ -3294,19 +3311,20 @@ struct llama_moe_cache::impl {
                 struct placeholder { const void * o; ~placeholder() { llama_mem_host::set(o, LLAMA_MEM_HOST_OWNER_EXPERT_TIER, 0); } } placeholder_{ this };
                 size_t grant = (size_t) llama_mem_host::reserve_upto(this, LLAMA_MEM_HOST_OWNER_EXPERT_TIER, bytes);
                 if (grant < bytes) {
-                    LLAMA_LOG_WARN("%s: the host expert tier is limited to %.0f MiB (%lld MiB requested) by the host memory budget (LLAMA_MEM_HOST_BUDGET_MIB)\n", __func__, grant/1024.0/1024.0, mib);
+                    note(true, "the host expert tier is limited to %.0f MiB (%lld MiB requested) by the host memory budget (LLAMA_MEM_HOST_BUDGET_MIB)", grant/1024.0/1024.0, mib);
                     if (grant/llama_moe_host_tier::page_size == 0) {
-                        LLAMA_LOG_WARN("%s: no host expert tier, the host memory budget leaves no room for it\n", __func__);
-                        tier_ok.clear();
-                        return;
+                        note(true, "no host expert tier, the host memory budget leaves no room for it");
+                        usable = false;
                     }
                 }
-                t = std::make_shared<llama_moe_host_tier>(grant, lru, verify); // does not throw: a failure leaves it not ok
-                if (!t->ok()) {
-                    note(true, "no host expert tier, %lld MiB of host memory could not be allocated", (long long) mib);
-                    usable = false;
+                if (usable) {
+                    t = std::make_shared<llama_moe_host_tier>(grant, lru, verify); // does not throw: a failure leaves it not ok
+                    if (!t->ok()) {
+                        note(true, "no host expert tier, %lld MiB of host memory could not be allocated", (long long) mib);
+                        usable = false;
+                    }
+                    created = true;
                 }
-                created = true;
             } else if (!t->usable_for(verify)) {
                 // this context wants every admission and hit compared with the mapping, and the tier of the model was built without that: it is not used by this context
                 note(true, "the host expert tier of this model was created without verification, this context asks for it and does not use the tier");
@@ -3327,6 +3345,7 @@ struct llama_moe_cache::impl {
                 if (tier_max_batch > 0) {
                     note(false, "the host tier serves ubatches of up to %lld tokens, larger ones read as without it (LLAMA_MOE_HOST_TIER_MAX_BATCH)", (long long) tier_max_batch);
                 }
+                reader->set_flags(); // the last allocation (may throw: nothing is published yet)
                 // everything that can fail is done: from here nothing throws (assignments of shared and plain pointers)
                 if (created) {
                     model.moe_host_tier = t;
