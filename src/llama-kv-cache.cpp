@@ -1088,10 +1088,6 @@ int32_t llama_kv_cache::resize_inplace(uint32_t kv_size_new, int32_t * fail_budg
 // runs the attention of that layer on the CPU (as with --no-kv-offload), which the context avoids by restoring the layers before a decode
 //
 
-llama_kv_cache::~llama_kv_cache() {
-    llama_mem_host::set(this, LLAMA_MEM_HOST_OWNER_KV, 0);
-}
-
 llama_memory_i::kv_tier_stats llama_kv_cache::get_kv_tier_stats() const {
     kv_tier_stats st;
 

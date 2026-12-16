@@ -64,6 +64,19 @@ inline uint64_t total_except(const void * owner) {
     return t;
 }
 
+// what the owners of one kind hold (the expert host tier of every model of the process, whether or not a cache of a context still points to it)
+inline uint64_t total_kind(int kind) {
+    ledger & l = get();
+    std::lock_guard<std::mutex> lock(l.mutex);
+    uint64_t t = 0;
+    for (const auto & [o, kb] : l.held) {
+        if (kb.first == kind) {
+            t += kb.second;
+        }
+    }
+    return t;
+}
+
 // how much `owner` may hold: the budget less what the others hold; UINT64_MAX without a budget
 inline uint64_t room_for(const void * owner) {
     const uint64_t b = budget_bytes();
@@ -120,5 +133,14 @@ inline uint64_t reserve_upto(const void * owner, int kind, uint64_t requested) {
     }
     return granted;
 }
+
+// gives the entry of its owner back when it is destroyed. Declared before the members that hold the memory, it is destroyed after them: the charge is released once the buffers are freed
+struct charge {
+    const void * owner;
+    explicit charge(const void * o) : owner(o) {}
+    charge(const charge &) = delete;
+    charge & operator=(const charge &) = delete;
+    ~charge() { set(owner, 0, 0); }
+};
 
 } // namespace llama_mem_host

@@ -16,7 +16,6 @@
 #include <mutex>
 #include <string>
 #include <map>
-#include <memory>
 #include <vector>
 
 struct llama_model;
@@ -344,23 +343,6 @@ private:
     // create a new backend scheduler with the given parameters, unless the current one can be reused
     void sched_new(const sched_params & params);
 
-    // ctx_parent if the scheduler can allocate its graphs in the compute buffers of the parent, see ggml_backend_sched_new_child
-    llama_context * sched_shared_parent() const;
-
-    // wait until the parent and the other children, which share the compute buffers, are done with them
-    void sched_sync_family();
-
-    // the children let go of the compute buffers of this context before its scheduler is replaced or freed; a context leaves its parent when it gets a scheduler of its own
-    void sched_detach_children(bool dying);
-    void sched_leave_parent();
-
-    // the compute buffers are shared (LLAMA_SHARE_COMPUTE_BUFFERS, or LLAMA_MEM_PHASE_REUSE with a budget)
-    static bool sched_share_enabled();
-
-    // a family (a context and the contexts made with it as ctx_other) that shares compute buffers works one context at a time: decode, encode, the resizes and the relocation of the KV cache hold this lock
-    // (recursive: a decode that restores the KV cache calls the relocation). Not locked when nothing is shared
-    std::unique_lock<std::recursive_mutex> family_lock();
-
     // ggml_backend_sched copy callback, copies only the experts used by MUL_MAT_ID and updates the MoE cache
     static bool sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data);
 
@@ -510,33 +492,6 @@ private:
     std::vector<swap_info> output_swaps;
 
     ggml_backend_sched_ptr sched;
-
-    // the context passed as llama_context_params::ctx_other, e.g. the target of a draft context, it must outlive this context
-    llama_context * ctx_parent = nullptr;
-
-    // the scheduler is a child of the scheduler of ctx_parent and allocates its graphs in the compute buffers of the parent
-    bool sched_child = false;
-
-    // the constructor is done: a child that attaches to its parent later registers itself
-    bool ctor_done = false;
-
-    // the contexts whose scheduler is a child of the scheduler of this context
-    std::vector<llama_context *> ctx_children;
-
-    // every context that was made with this one as ctx_other, attached to its compute buffers or not: the lifetime of ctx_parent does not depend on the attachment
-    // (a draft whose parent was freed after a resize detached it must not keep a pointer to it)
-    std::vector<llama_context *> ctx_dependents;
-
-    // one per family, shared by the context and its dependents; only when compute buffers are shared (sched_share_enabled), otherwise there is neither a mutex nor a registry
-    std::shared_ptr<std::recursive_mutex> fam_mutex;
-    bool share_enabled = false;
-
-    // this context was made with a ctx_other that its graphs read (an assistant, DFlash, Eagle3): when that context is freed (a registry exists only when sharing) ctx_other is cleared and the context is refused
-    bool needs_parent = false;
-public:
-    size_t n_dependents() const { return ctx_dependents.size(); }
-private:
-    bool parent_lost() const { return needs_parent && cparams.ctx_other == nullptr; }
 
     sched_params sched_params_cur;
 

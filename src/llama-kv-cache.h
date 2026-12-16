@@ -3,6 +3,7 @@
 #include "llama-batch.h"
 #include "llama-graph.h"
 #include "llama-kv-cells.h"
+#include "llama-mem-host.h"
 #include "llama-memory.h"
 
 #include <unordered_map>
@@ -118,7 +119,7 @@ public:
         // lightning indexer keys are rotated with the indexer RoPE parameters
                        bool   is_indexer = false);
 
-    ~llama_kv_cache();
+    ~llama_kv_cache() = default;
 
     //
     // llama_memory_i
@@ -286,6 +287,9 @@ public:
     void get_cells_in_pos_range(llama_seq_id seq_id, llama_pos p0, llama_pos p1, uint32_t n_kv, std::vector<uint32_t> & res) const;
 
 private:
+    // the host memory that this cache holds counts in the ledger of the process (LLAMA_MEM_HOST_BUDGET_MIB) until its buffers are freed: the first member, destroyed last
+    llama_mem_host::charge host_charge{this};
+
     const llama_model & model;
     const llama_hparams & hparams;
 

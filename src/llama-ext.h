@@ -42,9 +42,6 @@ LLAMA_API struct ggml_cgraph * llama_graph_reserve(
         uint32_t n_seqs,
         uint32_t n_outputs);
 
-// The contexts made with this one as ctx_other that it keeps a pointer to: only when compute buffers are shared (0 otherwise: with every option unset a context records nothing about the contexts made from it)
-LLAMA_API size_t llama_context_n_dependents(const struct llama_context * ctx);
-
 // Get the default ggml_type for a given ftype.
 LLAMA_API ggml_type llama_ftype_get_default_type(llama_ftype ftype);
 

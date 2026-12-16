@@ -72,7 +72,9 @@ private:
 
 public:
     ~llama_moe_host_tier() {
-        llama_mem_host::set(this, LLAMA_MEM_HOST_OWNER_EXPERT_TIER, 0); // the slab itself is freed by mem_owner
+        mem_owner.reset();   // the slab goes first, then its charge is given back
+        mem = nullptr;
+        llama_mem_host::set(this, LLAMA_MEM_HOST_OWNER_EXPERT_TIER, 0);
     }
 
     llama_moe_host_tier(const llama_moe_host_tier &) = delete;

@@ -20,6 +20,7 @@
 #include "llama.h"
 #include "../../src/llama-ext.h" // staging API: llama_get_embeddings_pool_span
 #include "../../src/llama-mem-plan.h" // the unified memory plan (LLAMA_MEM_BUDGET_MIB)
+#include "../../src/llama-mem-host.h" // the host memory ledger of the process (the expert tier is read from it)
 #include "../../src/llama-mem-caps.h" // what the plan reads of a device (discrete or unified memory, the backend)
 #include "log.h"
 #include "sampling.h"
@@ -4184,22 +4185,16 @@ private:
             // the consumers of host memory: the host expert tier (belongs to the model: counted once per model), the layers of the KV cache on the host tier, and the device bytes that a restore of them needs
             // (the KV bytes above are the device ones; the slope and the anchors use the whole KV, the layers on the host included)
             uint64_t host_tier = 0, kvh_t = 0, kvh_d = 0, restore = 0;
-            auto tier_of = [&](llama_context * c) {
-                const json mi = json::parse_no_throw(llama_moe_cache_info(c));
-                return mi.is_object() ? mi.value("host_tier_bytes", (uint64_t) 0) : (uint64_t) 0;
-            };
             auto kv_of = [&](llama_context * c, uint64_t & host) {
                 host = llama_kv_tier_host_bytes(c);
                 const json ti = json::parse_no_throw(llama_kv_tier_info(c));
                 const uint64_t r = ti.is_object() ? ti.value("restore_bytes", (uint64_t) host) : host;
                 restore = restore > UINT64_MAX - r ? UINT64_MAX : restore + r;   // a size that the KV cache could not say (SIZE_MAX) must not wrap
             };
-            host_tier += tier_of(ctx_tgt);
+            // the expert host tier belongs to its model and stays allocated when the cache of a context is resized to 0: it is read from the ledger of the process (once per model)
+            host_tier = llama_mem_host::total_kind(LLAMA_MEM_HOST_OWNER_EXPERT_TIER);
             kv_of(ctx_tgt, kvh_t);
             if (ctx_dft != nullptr) {
-                if (llama_get_model(ctx_dft) != llama_get_model(ctx_tgt)) {
-                    host_tier += tier_of(ctx_dft);
-                }
                 kv_of(ctx_dft, kvh_d);
             }
             const uint64_t kv_t_all = kv_t + kvh_t;

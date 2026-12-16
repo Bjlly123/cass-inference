@@ -1746,6 +1746,22 @@ int main() {
             CHECK(llama_mem_host::room_for(nullptr) == 512 * MIB - t.capacity());
         }
         CHECK(llama_mem_host::total_except(nullptr) == 0);
+        // the charge of an owner is given back after the memory it counts is freed: the member that holds the charge is declared first, so it is destroyed last
+        {
+            struct probe { bool * held_at_free; ~probe() { *held_at_free = llama_mem_host::total_kind(LLAMA_MEM_HOST_OWNER_KV) > 0; } };
+            struct holder {
+                llama_mem_host::charge c;
+                probe p;
+                explicit holder(bool * f) : c(this), p{ f } {}
+            };
+            bool held_at_free = false;
+            {
+                holder hd(&held_at_free);
+                llama_mem_host::set(&hd, LLAMA_MEM_HOST_OWNER_KV, 64 * MIB);
+                CHECK(llama_mem_host::total_kind(LLAMA_MEM_HOST_OWNER_KV) == 64 * MIB && llama_mem_host::total_kind(LLAMA_MEM_HOST_OWNER_EXPERT_TIER) == 0);
+            }
+            CHECK(held_at_free && llama_mem_host::total_kind(LLAMA_MEM_HOST_OWNER_KV) == 0);
+        }
         // no budget: no ceiling
 #ifdef _WIN32
         _putenv_s("LLAMA_MEM_HOST_BUDGET_MIB", "");
