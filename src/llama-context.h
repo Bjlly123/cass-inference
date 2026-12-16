@@ -75,6 +75,13 @@ struct llama_context {
     // rebuild the memory module (KV cache, recurrent state, indexer cache) at a new capacity on the live context, keeping what is in it, see llama_context_resize_ctx
     int32_t memory_resize(uint32_t n_ctx_new, bool dry_run);
     const char * memory_resize_info();
+
+    // KV tiers (LLAMA_KV_HOST_MIB), see llama_kv_relocate and docs/cie/kv-tiers.md
+    int32_t kv_relocate(llama_kv_tier tier, const int32_t * layers, int32_t n_layers);
+    const char * kv_tier_info();
+    size_t kv_tier_host_bytes();
+    size_t kv_tier_device_bytes();
+
     int64_t moe_cache_save_seed(const char * path);
 
     const llama_model   & get_model()   const;
@@ -410,6 +417,24 @@ private:
     size_t      mem_resize_last_peak   = 0;    // estimate of the device memory of the memory module at the peak of that resize, from the tensor sizes
     std::string mem_resize_last_error;
     std::string mem_info_json;
+
+    // KV tiers (LLAMA_KV_HOST_MIB), see kv_relocate
+    bool        kv_tier_host = false;          // some layer of the memory is on the host tier: decode and encode restore it first (demand restore), a failed restore refuses them
+    int64_t     kv_tier_to_host = 0;           // calls that moved layers to the host tier
+    int64_t     kv_tier_to_device = 0;         // calls that moved layers back
+    int64_t     kv_tier_demand = 0;            // restores done by a decode, an encode or a resize
+    int64_t     kv_tier_fails = 0;             // calls that failed or were refused
+    int64_t     kv_tier_last_us = 0;
+    size_t      kv_tier_last_bytes = 0;        // the bytes that the last call moved
+    std::string kv_tier_last_error;
+    std::mutex  kv_tier_mutex;                 // of kv_tier_pub
+    std::string kv_tier_pub;                   // the JSON of kv_tier_info as of the last change, for the other threads
+    void kv_tier_release_graphs();             // the graph results and the scheduler (with the compute buffers) go: nothing may point into a KV buffer that is replaced
+    void kv_tier_publish() noexcept;
+    // restores the layers that are on the host tier before a decode, an encode or a resize: false if that failed (why in err, the layers that were not restored stay on the host tier)
+    bool kv_tier_restore(const char * who, std::string * err);
+    // the move itself: reserve = reserve the compute buffers again when no layer is left on the host tier
+    int32_t kv_relocate_impl(bool to_host, const std::vector<int32_t> & ids, bool reserve, bool demand, std::string & err);
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};

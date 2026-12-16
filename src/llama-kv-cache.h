@@ -154,6 +154,11 @@ public:
     size_t  resize_inplace_extra(uint32_t kv_size_new) const override;
     uint32_t resize_inplace_size() const override;
 
+    // KV tiers (LLAMA_KV_HOST_MIB), see llama_memory_i
+    kv_tier_stats get_kv_tier_stats() const override;
+    bool    can_relocate(std::string * why) const override;
+    int32_t relocate(bool to_host, const std::vector<int32_t> & layers, const std::function<void()> & before_first_move, uint32_t * n_hit, std::string * err) override;
+
     // state write/load
 
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
@@ -349,6 +354,19 @@ private:
     // replace the K and V tensors of layer ikv by tensors of kv_size_new cells, copying the cells that both hold
     // false: the new tensors could not be allocated, the layer is unchanged
     bool resize_layer(uint32_t ikv, uint32_t kv_size_new, std::string * err);
+
+    // KV tiers (env LLAMA_KV_HOST_MIB: the bound of the host tier in MiB, 0 = off). With layer_bufs, `tiers` has an entry for each layer, in the order of `layers`
+    struct kv_tier {
+        ggml_backend_buffer_type_t home = nullptr; // the buffer type that the layer was created on
+        bool                       on_host = false;
+    };
+    std::vector<kv_tier> tiers;
+    size_t               tier_host_max = 0;
+
+    // replace the K and V tensors of layer ikv by tensors of the same shape and type on the host buffer type (to_host) or on the home buffer type, copying every byte
+    // false: nothing was changed (the new tensors could not be allocated or the copy failed), err says why; test hooks inject the failures (LLAMA_KV_RELOCATE_FAIL, see relocate)
+    // inject (may be null): the stage at which a test hook makes this layer fail: "alloc", "copy" or "verify"
+    bool relocate_layer(uint32_t ikv, bool to_host, const char * inject, std::string * err);
 
     // the current index from where we start searching for a free slot in the ring buffer of KV cells (see find_slot())
     // note: this is not part of the KV state and it's only used to speed-up the find_slot() method

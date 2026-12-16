@@ -295,6 +295,17 @@ set_tests_properties(test-llama-context PROPERTIES
     ENVIRONMENT "GGML_SCHED_DEBUG_REALLOC=1"
 )
 
+# KV tiers (LLAMA_KV_HOST_MIB): the K and V of layers move to a bounded host allocation and back, on the generated test models (the CPU backend: bytes and logic)
+llama_build(test-kv-relocate.cpp)
+llama_test(
+    test-kv-relocate
+    LABEL "main behavior backend"
+    ARGS --models "${MODEL_DIR}"
+)
+set_tests_properties(test-kv-relocate PROPERTIES
+    FIXTURES_REQUIRED generate-models
+)
+
 llama_build(test-fusion.cpp)
 
 llama_build_and_test(test-chat-peg-parser.cpp peg-parser/simple-tokenize.cpp  LABEL behavior)

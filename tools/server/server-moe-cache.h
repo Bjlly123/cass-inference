@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <map>
 #include <string>
+#include <vector>
 
 // compares without an early exit on the first mismatch, the length difference is folded in
 inline bool server_moe_cache_token_equal(const std::string & want, const std::string & given) {
@@ -63,6 +64,9 @@ struct server_moe_cache_request {
     bool       save_seed = false;                 // {"save_seed": true}: write the seed file named at startup (LLAMA_MOE_CACHE_SEED_FILE), set when ok
     bool       ctx_resize = false;                // {"n_ctx": N}: set the context capacity to N tokens, set when ok
     int64_t    n_ctx = 0;                         // the requested capacity in tokens, set when ctx_resize
+    bool       kv_tier = false;                   // {"kv_tier": "host"|"device"}: move the KV of the layers to the tier (LLAMA_KV_HOST_MIB), set when ok
+    bool       kv_tier_host = false;              // the requested tier is the host, set when kv_tier
+    std::vector<int32_t> kv_layers;               // {"layers": [il, ...]}: the model layers, empty = all, set when kv_tier
 };
 
 // checks a POST /moe-cache request, in this order:
@@ -80,7 +84,8 @@ inline server_moe_cache_request server_moe_cache_check_post(
         const std::string & body,
         int64_t ceiling_mib,
         const std::string & seed_file = "",
-        int64_t ctx_ceiling_tokens = 0) {
+        int64_t ctx_ceiling_tokens = 0,
+        bool kv_tier_enabled = false) {
     server_moe_cache_request out;
     auto fail = [&out](error_type type, const char * message) {
         out.ok      = false;
@@ -113,6 +118,33 @@ inline server_moe_cache_request server_moe_cache_check_post(
         }
         out.ok        = true;
         out.save_seed = true;
+        return out;
+    }
+    // {"kv_tier": "host"|"device", "layers": [il, ...]} (optional layers): only on a server that has KV tiers (LLAMA_KV_HOST_MIB at startup); otherwise the key is not looked at, as before it existed
+    if (kv_tier_enabled && parsed.is_object() && parsed.contains("kv_tier")) {
+        for (const auto & [key, value] : parsed.items()) {
+            GGML_UNUSED(value);
+            if (key != "kv_tier" && key != "layers") {
+                return fail(ERROR_TYPE_INVALID_REQUEST, "a kv_tier request has the keys \"kv_tier\" and, optionally, \"layers\"");
+            }
+        }
+        if (!parsed.at("kv_tier").is_string() || (parsed.at("kv_tier").get<std::string>() != "host" && parsed.at("kv_tier").get<std::string>() != "device")) {
+            return fail(ERROR_TYPE_INVALID_REQUEST, "\"kv_tier\" must be \"host\" or \"device\"");
+        }
+        if (parsed.contains("layers")) {
+            if (!parsed.at("layers").is_array() || parsed.at("layers").size() > 4096) {
+                return fail(ERROR_TYPE_INVALID_REQUEST, "\"layers\" must be an array of model layer numbers");
+            }
+            for (const auto & l : parsed.at("layers")) {
+                if (!l.is_number_integer() || l.get<int64_t>() < 0 || l.get<int64_t>() > INT32_MAX) {
+                    return fail(ERROR_TYPE_INVALID_REQUEST, "\"layers\" must be an array of model layer numbers");
+                }
+                out.kv_layers.push_back((int32_t) l.get<int64_t>());
+            }
+        }
+        out.ok           = true;
+        out.kv_tier      = true;
+        out.kv_tier_host = parsed.at("kv_tier").get<std::string>() == "host";
         return out;
     }
     if (ctx_ceiling_tokens > 0 && parsed.is_object() && parsed.contains("n_ctx")) {

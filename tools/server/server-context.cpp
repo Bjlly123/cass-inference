@@ -1132,6 +1132,16 @@ public:
         }
     }
 
+    // the KV tier state for GET /moe-cache (see llama_kv_tier_info): the context publishes a copy after each change, also when a decode restored the layers
+    std::string kv_tiers_json() {
+        try {
+            std::lock_guard<std::mutex> lock(mutex_moe_info);
+            return ctx_stats != nullptr ? std::string(llama_kv_tier_info(ctx_stats)) : std::string();
+        } catch (...) {
+            return std::string();
+        }
+    }
+
     void moe_info_refresh() noexcept {
         try {
             std::string s = ctx_tgt != nullptr ? std::string("{\"loaded\":true,\"moe_cache\":") + llama_moe_cache_info(ctx_tgt) + ",\"context\":" + llama_context_resize_info(ctx_tgt) +
@@ -3517,6 +3527,10 @@ private:
                             n_processing_slots++;
                         }
                     }
+                    if (task.kv_tier >= 0) {
+                        handle_kv_tier(task, n_processing_slots);
+                        break;
+                    }
                     if (task.ctx_n > 0) {
                         handle_ctx_resize(task, n_processing_slots);
                         break;
@@ -3697,6 +3711,56 @@ private:
         }
         moe_info_refresh();
         return status;
+    }
+
+    // POST /moe-cache {"kv_tier": "host"|"device", "layers": [...]}: moves the K and V of the layers of the KV cache between the device and the bounded host tier (LLAMA_KV_HOST_MIB), see docs/cie/kv-tiers.md
+    // runs on the main loop, only when no slot is processing. The slots, their positions and the cached prompts are untouched: the cells do not change. The next request restores the layers first (demand restore)
+    // without "layers" the draft context (multi-token prediction) follows the target when it has tiers; if it cannot, the target goes back to where it was
+    void handle_kv_tier(const server_task & task, int n_processing_slots) {
+        const bool to_host = task.kv_tier == 1;
+        const enum llama_kv_tier tier = to_host ? LLAMA_KV_TIER_HOST : LLAMA_KV_TIER_DEVICE;
+        const json before = json::parse_no_throw(llama_kv_tier_info(ctx_tgt));
+        int status = -1;
+        int status_dft = 0;
+        std::string reason;
+        const bool busy = n_processing_slots > 0;
+
+        if (busy) {
+            reason = "busy: a slot is processing a request, move the KV cache when the server is idle";
+        } else {
+            status = llama_kv_relocate(ctx_tgt, tier, task.kv_layers.empty() ? nullptr : task.kv_layers.data(), (int32_t) task.kv_layers.size());
+            if (status < 0) {
+                reason = json::parse_no_throw(llama_kv_tier_info(ctx_tgt)).value("last_error", std::string("failed"));
+            } else if (ctx_dft != nullptr && task.kv_layers.empty() && json::parse_no_throw(llama_kv_tier_info(ctx_dft)).value("enabled", false)) {
+                status_dft = llama_kv_relocate(ctx_dft, tier, nullptr, 0);
+                if (status_dft < 0) {
+                    reason = "the draft context could not follow: " + json::parse_no_throw(llama_kv_tier_info(ctx_dft)).value("last_error", std::string("failed"));
+                    // the target goes back to where it was (a restore that fails leaves it on the host tier: the next request restores it, or refuses)
+                    const int back = llama_kv_relocate(ctx_tgt, to_host ? LLAMA_KV_TIER_DEVICE : LLAMA_KV_TIER_HOST, nullptr, 0);
+                    reason += back >= 0 ? " (the target went back)" : " (the target could not go back)";
+                    status = -1;
+                }
+            }
+        }
+        moe_info_refresh();
+
+        auto res = std::make_unique<server_task_result_moe_cache>();
+        res->id = task.id;
+        res->data = {
+            { "kv_tier",          true },
+            { "tier",             to_host ? "host" : "device" },
+            { "status",           status }, // 1 moved, 0 nothing to do, -1 refused (nothing changed), -2 some layers are on the host tier (refused until restored, the host copy is kept)
+            { "reason",           reason },
+            { "busy",             busy },
+            { "slots_processing", n_processing_slots },
+            { "before",           before },
+            { "after",            json::parse_no_throw(llama_kv_tier_info(ctx_tgt)) },
+        };
+        if (ctx_dft != nullptr) {
+            res->data["draft"] = { { "status", status_dft }, { "after", json::parse_no_throw(llama_kv_tier_info(ctx_dft)) } };
+        }
+        SRV_INF("KV tier %s: status %d%s%s\n", to_host ? "host" : "device", status, reason.empty() ? "" : ", ", reason.c_str());
+        queue_results.send(std::move(res));
     }
 
     // POST /moe-cache {"n_ctx": N}: runs on the main loop, only when no slot is processing (the sequences are idle, and nothing is generated while the memory is rebuilt)
@@ -7945,6 +8009,14 @@ void server_routes::init_routes() {
                 snapshot += ",\"stats\":" + stats + "}";
             }
         }
+        // the KV tiers (new key): the copy that the context makes after each change
+        {
+            const std::string tiers = ctx_server.kv_tiers_json();
+            if (!tiers.empty() && snapshot.size() > 1 && snapshot.back() == '}') {
+                snapshot.pop_back();
+                snapshot += ",\"kv_tiers\":" + tiers + "}";
+            }
+        }
         res->status = 200;
         res->data   = std::move(snapshot);
         return res;
@@ -7959,11 +8031,13 @@ void server_routes::init_routes() {
     const std::string moe_cache_seed_file = []() { const char * v = std::getenv("LLAMA_MOE_CACHE_SEED_FILE"); return std::string(v ? v : ""); }();
     // POST {"n_ctx": N} sets the context capacity in tokens, with the same token and the endpoint flag; the ceiling is LLAMA_CTX_RESIZE_MAX, or the size at launch if that is not set (or smaller)
     const int64_t ctx_resize_max_env = []() { const char * v = std::getenv("LLAMA_CTX_RESIZE_MAX"); return v != nullptr ? std::min<int64_t>((int64_t) std::atoll(v), (int64_t) UINT32_MAX) : (int64_t) 0; }();
-    this->post_moe_cache = [this, moe_cache_token, moe_cache_ceiling, moe_cache_seed_file, ctx_resize_max_env](const server_http_req & req) {
+    // POST {"kv_tier": "host"|"device"} moves the KV cache of the layers between the device and the bounded host tier (LLAMA_KV_HOST_MIB, which also has to be set at startup): without it the key is not looked at
+    const bool kv_tier_on = []() { const char * v = std::getenv("LLAMA_KV_HOST_MIB"); return v != nullptr && std::atoll(v) > 0; }();
+    this->post_moe_cache = [this, moe_cache_token, moe_cache_ceiling, moe_cache_seed_file, ctx_resize_max_env, kv_tier_on](const server_http_req & req) {
         // never wakes a sleeping server: the endpoint cannot be combined with idle sleep, and a refused request must not load the model
         auto res = create_response(true);
         const auto check = server_moe_cache_check_post(params.endpoint_moe_cache, moe_cache_token, req.headers, req.body, (int64_t) (moe_cache_ceiling/(1024*1024)), moe_cache_seed_file,
-            std::max<int64_t>(ctx_resize_max_env, ctx_server.n_ctx_launch));
+            std::max<int64_t>(ctx_resize_max_env, ctx_server.n_ctx_launch), kv_tier_on);
         if (!check.ok) {
             res->error(format_error_response(check.message, check.type));
             return res;
@@ -7974,6 +8048,8 @@ void server_routes::init_routes() {
             task.id = rd.get_new_id();
             task.moe_cache_mib = check.mib;
             task.ctx_n = check.ctx_resize ? check.n_ctx : 0;
+            task.kv_tier   = check.kv_tier ? (check.kv_tier_host ? 1 : 0) : -1;
+            task.kv_layers = check.kv_layers;
             task.moe_cache_save_seed = check.save_seed;
             task.moe_cache_seed_path = moe_cache_seed_file;
             rd.post_task(std::move(task)); // normal priority: resizes run in arrival order and never overtake one another
@@ -7992,11 +8068,13 @@ void server_routes::init_routes() {
         if (data.value("status", 0) < 0) {
             // the context was left with the previous cache or without one, the state is in the response
             const bool is_ctx = data.value("ctx_resize", false);
-            json err = format_error_response(is_ctx ? "context resize refused or failed: " + data.value("reason", std::string("see status")) :
+            const bool is_kv  = data.value("kv_tier", false);
+            json err = format_error_response(is_kv ? "KV tier change refused or failed: " + data.value("reason", std::string("see status")) :
+                is_ctx ? "context resize refused or failed: " + data.value("reason", std::string("see status")) :
                 data.value("save_seed", false) ? "MoE cache seed file could not be written (no cache, or the file could not be written)" :
                 "MoE cache resize failed, see \"after\" for the state of the cache", ERROR_TYPE_SERVER);
             err["moe_cache"] = data;
-            if (is_ctx && (data.value("busy", false) || data.value("refused_by_plan", false))) {
+            if ((is_ctx || is_kv) && (data.value("busy", false) || data.value("refused_by_plan", false))) {
                 // not a failure: the server is processing a request (retry when it is idle), or the memory plan says that the size does not fit the state of the server (its reason is in the answer)
                 err["code"] = 409;
                 err["type"] = "conflict_error";

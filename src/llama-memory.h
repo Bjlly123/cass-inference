@@ -192,6 +192,52 @@ struct llama_memory_i {
     }
 
     //
+    // KV tiers (LLAMA_KV_HOST_MIB, see docs/cie/kv-tiers.md): the K and V tensors of a layer move between the buffer type the layer was created on and a host buffer
+    //
+
+    // the layers of the memory that can change tier, and the bytes of their K and V on each tier (the buffers of the tiers, not the tensor sizes)
+    struct kv_tier_stats {
+        bool     supported         = false; // the memory has layers that can change tier (the cache has a buffer for each layer, and LLAMA_KV_HOST_MIB is set)
+        uint32_t n_layers          = 0;
+        uint32_t n_layers_host     = 0;
+        size_t   device_bytes      = 0;     // the K and V of the layers that are on their home buffer type
+        size_t   host_bytes        = 0;     // the K and V of the layers that are on the host tier
+        size_t   host_max_bytes    = 0;     // the bound of the host tier (LLAMA_KV_HOST_MIB)
+    };
+
+    virtual kv_tier_stats get_kv_tier_stats() const {
+        return {};
+    }
+
+    // true if relocate() can work on this memory; if not, why (if given) says what stands in the way
+    virtual bool can_relocate(std::string * why) const {
+        if (why) {
+            *why = "this memory type has no KV tiers";
+        }
+        return false;
+    }
+
+    // moves the layers of `layers` (model layer ids, empty = all that the memory holds) to the host tier or back to their home buffer type
+    // before_first_move (may be empty) runs once, before the first buffer is replaced: the caller releases what points into the buffers (graphs, scheduler) there
+    // a layer is replaced by a new one on the other tier (allocated, copied byte for byte, verified when LLAMA_KV_RELOCATE_VERIFY is set), and only then is the old one freed
+    // n_hit is the number of requested layers that the memory holds (all of them, with an empty list)
+    // 1: done. 0: nothing to do (the layers were there, or none is held). -1: refused or failed, the layers are where they were (a move to the host that failed half way is put back).
+    // -2: a restore failed after some layers were restored: the rest is on the host tier, with its host copy, and a later call finishes the job
+    // never throws
+    virtual int32_t relocate(bool to_host, const std::vector<int32_t> & layers, const std::function<void()> & before_first_move, uint32_t * n_hit, std::string * err) {
+        GGML_UNUSED(to_host);
+        GGML_UNUSED(layers);
+        GGML_UNUSED(before_first_move);
+        if (n_hit) {
+            *n_hit = 0;
+        }
+        if (err) {
+            *err = "this memory type has no KV tiers";
+        }
+        return -1;
+    }
+
+    //
     // state write/read
     //
 

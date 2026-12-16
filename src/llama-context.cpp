@@ -558,6 +558,7 @@ llama_context::llama_context(
 
         mem_params = params_mem;
         memory.reset(model.create_memory(params_mem, cparams));
+        kv_tier_publish();
     }
 
     // init backends
@@ -1203,6 +1204,11 @@ llama_memory_t llama_context::get_memory() const {
 
 bool llama_context::memory_update(bool optimize) {
     if (!memory) {
+        return false;
+    }
+
+    // KV tiers: the shift graph is built on the device buffers, a cache that is on the host tier is updated by the decode that restores it
+    if (kv_tier_host) {
         return false;
     }
 
@@ -2089,6 +2095,15 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
         return -1;
     }
 
+    // KV tiers: layers on the host tier come back to the device first (demand restore); a decode never runs on a partly restored cache
+    if (kv_tier_host) {
+        std::string kv_err;
+        if (!kv_tier_restore(__func__, &kv_err)) {
+            LLAMA_LOG_ERROR("%s: refused: the KV cache is on the host tier and could not be restored (%s), restore it (llama_kv_relocate) or free device memory and try again\n", __func__, kv_err.c_str());
+            return -1;
+        }
+    }
+
     if (batch_inp.tokens.empty()) {
         LLAMA_LOG_ERROR("%s: n_tokens == 0\n", __func__);
         return -1;
@@ -2359,6 +2374,15 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (mem_unusable) {
         LLAMA_LOG_ERROR("%s: a context resize failed and the context has no memory, resize the context again first\n", __func__);
         return -1;
+    }
+
+    // KV tiers: layers on the host tier come back to the device first (demand restore); a decode never runs on a partly restored cache
+    if (kv_tier_host) {
+        std::string kv_err;
+        if (!kv_tier_restore(__func__, &kv_err)) {
+            LLAMA_LOG_ERROR("%s: refused: the KV cache is on the host tier and could not be restored (%s), restore it (llama_kv_relocate) or free device memory and try again\n", __func__, kv_err.c_str());
+            return -1;
+        }
     }
 
     if (!memory) {
@@ -5000,6 +5024,14 @@ int32_t llama_context::memory_resize(uint32_t n_ctx_req, bool dry_run) {
             return fail(-1, llama_ctx_resize_verdict_text(plan.verdict));
         }
 
+        // KV tiers: a memory with layers on the host tier is restored first (the state is copied from the device buffers, and the graphs are reserved on them); if that fails the resize is refused and nothing has changed
+        if (kv_tier_host) {
+            std::string kv_err;
+            if (!kv_tier_restore(__func__, &kv_err)) {
+                return fail(-1, "refused: the KV cache is on the host tier and could not be restored (" + kv_err + "), the context is unchanged");
+            }
+        }
+
         const int64_t t0 = ggml_time_us();
         synchronize();
 
@@ -5162,6 +5194,7 @@ int32_t llama_context::memory_resize(uint32_t n_ctx_req, bool dry_run) {
                     mem_resize_last_after   = bytes_of(memory);
                     mem_resize_last_inplace = true;
                     moe_stats_publish();
+                    kv_tier_publish();
                     mem_resize_last_peak    = mem_resize_last_after + extra;
                     try {
                         LLAMA_LOG_INFO("%s: context resized in place: n_ctx %u -> %u (n_ctx_seq %u -> %u), memory %.2f -> %.2f MiB, peak estimate %.2f MiB (a rebuild: %.2f MiB), %.1f ms\n", __func__,
@@ -5325,6 +5358,7 @@ int32_t llama_context::memory_resize(uint32_t n_ctx_req, bool dry_run) {
             mem_resize_last_before = before;
             mem_resize_last_after  = bytes_of(memory);
             moe_stats_publish();
+            kv_tier_publish();
             mem_resize_last_inplace = false;
             mem_resize_last_peak    = before + mem_resize_last_after;
             try {
@@ -5431,6 +5465,209 @@ const char * llama_context::memory_resize_info() {
     }
     return mem_info_json.c_str();
 }
+//
+// KV tiers (LLAMA_KV_HOST_MIB): the K and V of layers move between the device and a bounded host allocation, docs/cie/kv-tiers.md
+// not paging and not streamed attention: whole per-layer tensors change buffer, byte for byte, between two decodes
+//
+
+// what points into the buffers of the memory goes first: the graph results and the scheduler (its compute buffers are freed, they are reserved again by the next decode)
+void llama_context::kv_tier_release_graphs() {
+    for (auto & r : gf_res_prev) {
+        r->reset();
+    }
+    gf_res_reserve->reset();
+    gf_res_prev_active = nullptr;
+    sched.reset();
+    sched_need_reserve = true;
+}
+
+void llama_context::kv_tier_publish() noexcept {
+    try {
+        llama_memory_i::kv_tier_stats st;
+        if (memory) {
+            st = memory->get_kv_tier_stats();
+        }
+        std::string j = "{\"enabled\":";
+        j += st.supported ? "true" : "false";
+        j += ",\"layers\":" + std::to_string(st.n_layers);
+        j += ",\"layers_host\":" + std::to_string(st.n_layers_host);
+        j += ",\"on_host\":" + std::string(st.n_layers_host > 0 ? "true" : "false");
+        j += ",\"device_bytes\":" + std::to_string(st.device_bytes);
+        j += ",\"host_bytes\":" + std::to_string(st.host_bytes);
+        j += ",\"host_max_bytes\":" + std::to_string(st.host_max_bytes);
+        // what the device must have free for the layers to come back (the memory plan keeps it reserved)
+        j += ",\"restore_bytes\":" + std::to_string(st.host_bytes);
+        j += ",\"to_host\":" + std::to_string(kv_tier_to_host);
+        j += ",\"to_device\":" + std::to_string(kv_tier_to_device);
+        j += ",\"demand_restores\":" + std::to_string(kv_tier_demand);
+        j += ",\"failed\":" + std::to_string(kv_tier_fails);
+        j += ",\"last_us\":" + std::to_string(kv_tier_last_us);
+        j += ",\"last_bytes\":" + std::to_string(kv_tier_last_bytes);
+        j += ",\"last_error\":";
+        llama_json_append_string(j, kv_tier_last_error.c_str());
+        j += "}";
+        std::lock_guard<std::mutex> lock(kv_tier_mutex);
+        kv_tier_pub = std::move(j);
+    } catch (...) {
+    }
+}
+
+const char * llama_context::kv_tier_info() {
+    // a copy for each thread: the HTTP threads of the server read it while the decoding thread publishes
+    static thread_local std::string s;
+    try {
+        std::lock_guard<std::mutex> lock(kv_tier_mutex);
+        s = kv_tier_pub.empty() ? std::string("{\"enabled\":false}") : kv_tier_pub;
+    } catch (...) {
+        s = "{\"enabled\":false,\"error\":\"out of memory\"}";
+    }
+    return s.c_str();
+}
+
+size_t llama_context::kv_tier_host_bytes() {
+    return memory ? memory->get_kv_tier_stats().host_bytes : 0;
+}
+
+size_t llama_context::kv_tier_device_bytes() {
+    return memory ? memory->get_kv_tier_stats().device_bytes : 0;
+}
+
+// 1 = moved, 0 = nothing to do, -1 = refused or failed with nothing changed, -2 = some layers are on the host tier after a failure (refused until restored, the host copy is kept)
+// between two decodes: the caller serializes it with decode, encode, memory_resize and moe_cache_resize
+int32_t llama_context::kv_relocate_impl(bool to_host, const std::vector<int32_t> & ids, bool reserve, bool demand, std::string & err) {
+    const int64_t t0 = ggml_time_us();
+    int32_t ret = -1;
+    bool released = false;
+    size_t host_before = 0;
+    size_t host_after  = 0;
+
+    try {
+        if (!memory || mem_unusable) {
+            err = "the context has no memory";
+        } else if (opt_ctx != nullptr) {
+            err = "a context with an initialized optimizer";
+        } else if (model.no_alloc()) {
+            err = "a model loaded without allocation";
+        } else if (moe_cache_unusable) {
+            err = "a MoE cache resize failed and the context has no scheduler, resize the cache again first";
+        } else if (std::string why; !memory->can_relocate(&why)) {
+            err = why;
+        } else {
+            synchronize();
+            host_before = memory->get_kv_tier_stats().host_bytes;
+
+            uint32_t hit = 0;
+            ret = memory->relocate(to_host, ids, [this, &released]() {
+                released = true;
+                kv_tier_release_graphs();
+            }, &hit, &err);
+            if (ret == 0 && !ids.empty() && hit == 0) {
+                ret = -1;
+                err = "none of the layers has a KV cache in this context";
+            }
+
+            const auto st = memory->get_kv_tier_stats();
+            kv_tier_host = st.n_layers_host > 0;
+            host_after   = st.host_bytes;
+
+            // the graphs were released: with the KV cache on the device the compute buffers are reserved again here, as the in-place growth does
+            // (with layers on the host tier they are not: the next decode restores the layers first, then reserves)
+            if (released && reserve && !kv_tier_host) {
+                try {
+                    sched_reserve();
+                } catch (const std::exception & e) {
+                    kv_tier_release_graphs();
+                    err += std::string(err.empty() ? "" : "; ") + "the compute buffers could not be reserved again (" + e.what() + "), the next decode reserves them";
+                    ret = ret == 1 ? -2 : ret;
+                } catch (...) {
+                    kv_tier_release_graphs();
+                    err += std::string(err.empty() ? "" : "; ") + "the compute buffers could not be reserved again, the next decode reserves them";
+                    ret = ret == 1 ? -2 : ret;
+                }
+            }
+        }
+    } catch (const std::exception & e) {
+        ret = memory && kv_tier_host ? -2 : -1;
+        try { err = std::string("exception (") + e.what() + ")"; } catch (...) {}
+    } catch (...) {
+        ret = memory && kv_tier_host ? -2 : -1;
+    }
+
+    kv_tier_last_us    = ggml_time_us() - t0;
+    kv_tier_last_bytes = host_after > host_before ? host_after - host_before : host_before - host_after;
+    if (ret > 0) {
+        (to_host ? kv_tier_to_host : demand ? kv_tier_demand : kv_tier_to_device)++;
+        kv_tier_last_error.clear();
+    } else if (ret < 0) {
+        kv_tier_fails++;
+        try { kv_tier_last_error = err; } catch (...) {}
+    }
+    kv_tier_publish();
+
+    if (ret > 0) {
+        LLAMA_LOG_INFO("%s: KV cache %s: %.2f MiB %s the host tier, %.1f ms%s\n", __func__, to_host ? "relocated to the host tier" : "restored to the device",
+                kv_tier_last_bytes/1048576.0, to_host ? "now on" : "back from", kv_tier_last_us/1000.0, demand ? " (demand restore)" : "");
+    } else if (ret < 0) {
+        LLAMA_LOG_ERROR("%s: KV %s failed (%s), status %d%s\n", __func__, to_host ? "relocation" : "restore", err.c_str(), ret,
+                kv_tier_host ? ": layers are on the host tier, decode is refused until they are restored" : "");
+    }
+
+    return ret;
+}
+
+bool llama_context::kv_tier_restore(const char * who, std::string * err) {
+    if (!kv_tier_host) {
+        return true;
+    }
+
+    std::string e;
+    const int32_t r = kv_relocate_impl(false, std::vector<int32_t>(), false, true, e);
+    if (r >= 0 && !kv_tier_host) {
+        return true;
+    }
+
+    if (err) {
+        *err = e;
+    }
+    LLAMA_LOG_ERROR("%s: the KV cache is on the host tier and could not be restored for %s (%s)\n", __func__, who, e.c_str());
+    return false;
+}
+
+int32_t llama_context::kv_relocate(llama_kv_tier tier, const int32_t * layers, int32_t n_layers) {
+    std::string err;
+    int32_t r = -1;
+
+    try {
+        const int32_t n_layer_all = (int32_t) model.hparams.n_layer_all;
+        std::vector<int32_t> ids;
+
+        if (tier != LLAMA_KV_TIER_DEVICE && tier != LLAMA_KV_TIER_HOST) {
+            err = "unknown tier";
+        } else if (n_layers < 0 || (n_layers > 0 && layers == nullptr)) {
+            err = "invalid list of layers";
+        } else {
+            for (int32_t i = 0; i < n_layers; ++i) {
+                if (layers[i] < 0 || layers[i] >= n_layer_all) {
+                    err = "layer " + std::to_string(layers[i]) + " is not a layer of the model";
+                    break;
+                }
+                ids.push_back(layers[i]);
+            }
+            if (err.empty()) {
+                return kv_relocate_impl(tier == LLAMA_KV_TIER_HOST, ids, true, false, err);
+            }
+        }
+    } catch (...) {
+        err = "exception";
+    }
+
+    kv_tier_fails++;
+    try { kv_tier_last_error = err; } catch (...) {}
+    kv_tier_publish();
+    LLAMA_LOG_ERROR("%s: KV relocation refused (%s)\n", __func__, err.c_str());
+    return r;
+}
+
 //
 // perf
 //
@@ -6023,6 +6260,35 @@ int32_t llama_context_resize_ctx_check(llama_context * ctx, uint32_t n_ctx) {
 
 const char * llama_context_resize_info(llama_context * ctx) {
     return ctx->memory_resize_info();
+}
+
+int32_t llama_kv_relocate(llama_context * ctx, enum llama_kv_tier tier, const int32_t * layers, int32_t n_layers) {
+    // no exception crosses the C API
+    try {
+        return ctx->kv_relocate(tier, layers, n_layers);
+    } catch (...) {
+        return -1;
+    }
+}
+
+const char * llama_kv_tier_info(llama_context * ctx) {
+    return ctx->kv_tier_info();
+}
+
+size_t llama_kv_tier_host_bytes(llama_context * ctx) {
+    try {
+        return ctx->kv_tier_host_bytes();
+    } catch (...) {
+        return 0;
+    }
+}
+
+size_t llama_kv_tier_device_bytes(llama_context * ctx) {
+    try {
+        return ctx->kv_tier_device_bytes();
+    } catch (...) {
+        return 0;
+    }
 }
 
 int32_t llama_moe_cache_resize(llama_context * ctx, size_t size) {

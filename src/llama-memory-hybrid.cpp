@@ -206,6 +206,18 @@ size_t llama_memory_hybrid::resize_inplace_extra(uint32_t kv_size_new) const {
     return mem_attn->resize_inplace_extra(kv_size_new);
 }
 
+llama_memory_i::kv_tier_stats llama_memory_hybrid::get_kv_tier_stats() const {
+    return mem_attn->get_kv_tier_stats();
+}
+
+bool llama_memory_hybrid::can_relocate(std::string * why) const {
+    return mem_attn->can_relocate(why);
+}
+
+int32_t llama_memory_hybrid::relocate(bool to_host, const std::vector<int32_t> & layers, const std::function<void()> & before_first_move, uint32_t * n_hit, std::string * err) {
+    return mem_attn->relocate(to_host, layers, before_first_move, n_hit, err);
+}
+
 void llama_memory_hybrid::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     mem_attn->state_write(io, seq_id, flags);
     mem_recr->state_write(io, seq_id, flags);

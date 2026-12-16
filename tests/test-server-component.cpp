@@ -1236,6 +1236,26 @@ static void test_moe_cache_post(testing & t) {
         t.assert_true("n_ctx without a ceiling is the old refusal", !off.ok && off.type == ERROR_TYPE_INVALID_REQUEST);
         t.assert_true("n_ctx next to save_seed is refused", !server_moe_cache_check_post(true, "s3cret", good, "{\"save_seed\": true, \"n_ctx\": 8192}", 4096, "seed.bin", 16384).ok);
     }
+    {
+        // KV tiers: {"kv_tier": "host"|"device", "layers": [...]}, only on a server started with LLAMA_KV_HOST_MIB (the key is not looked at without it)
+        auto kv = [&](const std::map<std::string, std::string> & headers, const std::string & b, bool on = true) {
+            return server_moe_cache_check_post(true, "s3cret", headers, b, 4096, "", 16384, on);
+        };
+        const auto h = kv(good, "{\"kv_tier\": \"host\"}");
+        t.assert_true("kv_tier host is accepted", h.ok && h.kv_tier && h.kv_tier_host && h.kv_layers.empty() && !h.ctx_resize && h.mib == 0);
+        const auto d = kv(good, "{\"kv_tier\":\"device\",\"layers\":[0,3,7]}");
+        t.assert_true("kv_tier device with layers is accepted", d.ok && d.kv_tier && !d.kv_tier_host && d.kv_layers == std::vector<int32_t>({ 0, 3, 7 }));
+        t.assert_true("kv_tier needs the token", !kv(none, "{\"kv_tier\": \"host\"}").ok && kv(wrong, "{\"kv_tier\": \"host\"}").type == ERROR_TYPE_PERMISSION);
+        for (const char * bad : { "{\"kv_tier\": \"disk\"}", "{\"kv_tier\": true}", "{\"kv_tier\": 1}", "{\"kv_tier\": \"host\", \"mib\": 10}", "{\"kv_tier\": \"host\", \"n_ctx\": 4096}",
+                                  "{\"kv_tier\": \"host\", \"layers\": 3}", "{\"kv_tier\": \"host\", \"layers\": [-1]}", "{\"kv_tier\": \"host\", \"layers\": [1.5]}", "{\"kv_tier\": \"host\", \"layers\": [\"a\"]}" }) {
+            const auto b = kv(good, bad);
+            t.assert_true(std::string("invalid kv_tier refused: ") + bad, !b.ok && b.type == ERROR_TYPE_INVALID_REQUEST);
+        }
+        // without KV tiers at startup the key falls through to the v0.4 refusal
+        const auto off = kv(good, "{\"kv_tier\": \"host\"}", false);
+        t.assert_true("kv_tier without tiers is the old refusal", !off.ok && off.type == ERROR_TYPE_INVALID_REQUEST && !off.kv_tier);
+        t.assert_true("a resize of the cache is not a kv_tier request", kv(good, "{\"mib\": 1024}").ok && !kv(good, "{\"mib\": 1024}").kv_tier);
+    }
 
     {
         const auto r = check(false, "s3cret", good, body);

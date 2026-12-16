@@ -142,7 +142,12 @@ llama_kv_cache::llama_kv_cache(
     {
         const char * env_grow = getenv("LLAMA_KV_GROW_INPLACE");
 
-        layer_bufs = env_grow != nullptr && atoi(env_grow) != 0 && n_stream == 1 && !other && !no_alloc;
+        // KV tiers (LLAMA_KV_HOST_MIB) also need a buffer for each layer: the bound of the host tier in MiB, unset or 0 = off
+        const char * env_host = getenv("LLAMA_KV_HOST_MIB");
+        const long long host_mib = env_host != nullptr ? atoll(env_host) : 0;
+        tier_host_max = host_mib > 0 ? (size_t) host_mib*1024*1024 : 0;
+
+        layer_bufs = ((env_grow != nullptr && atoi(env_grow) != 0) || tier_host_max > 0) && n_stream == 1 && !other && !no_alloc;
     }
 
     // the context of each layer, in the order of `layers`, when layer_bufs is set
@@ -322,6 +327,16 @@ llama_kv_cache::llama_kv_cache(
             GGML_ASSERT(layer_ctxs.size() == layers.size());
 
             LLAMA_LOG_INFO("%s: LLAMA_KV_GROW_INPLACE: %zu KV buffers (one for each layer), %8.2f MiB\n", __func__, layers.size(), layer_bytes/1024.0/1024.0);
+
+            // the home of each layer is the buffer type it was created on
+            tiers.resize(layers.size());
+            for (size_t i = 0; i < layers.size(); ++i) {
+                tiers[i].home    = ggml_backend_buffer_get_type(layers[i].k->buffer);
+                tiers[i].on_host = false;
+            }
+            if (tier_host_max > 0) {
+                LLAMA_LOG_INFO("%s: LLAMA_KV_HOST_MIB: KV tiers on, host bound %.2f MiB\n", __func__, tier_host_max/1048576.0);
+            }
         }
     }
 
@@ -1061,6 +1076,295 @@ int32_t llama_kv_cache::resize_inplace(uint32_t kv_size_new, int32_t * fail_budg
     }
 
     return 0;
+}
+
+//
+// KV tiers (LLAMA_KV_HOST_MIB), docs/cie/kv-tiers.md
+//
+// a layer changes tier by being replaced: new K and V tensors of the same type and shape are allocated on the other buffer type (the host, or the buffer type the layer was
+// created on), every byte is copied, and only then are the old tensors and their buffer freed. The ggml tensors are new, the layer (il), the cells, the positions and the sequences are not touched.
+// While a layer is on the host tier the cache is still a complete cache (the state functions, clear and the sequence operations work on it); a graph that is built on it
+// runs the attention of that layer on the CPU (as with --no-kv-offload), which the context avoids by restoring the layers before a decode
+//
+
+llama_memory_i::kv_tier_stats llama_kv_cache::get_kv_tier_stats() const {
+    kv_tier_stats st;
+
+    st.host_max_bytes = tier_host_max;
+
+    if (!layer_bufs || tiers.size() != layers.size() || ctxs_bufs.bufs.size() != layers.size()) {
+        return st;
+    }
+
+    st.supported = tier_host_max > 0;
+    st.n_layers  = (uint32_t) layers.size();
+
+    for (size_t i = 0; i < layers.size(); ++i) {
+        const auto & buf = ctxs_bufs.bufs[i].second;
+        const size_t n = buf ? ggml_backend_buffer_get_size(buf.get()) : 0;
+        if (tiers[i].on_host) {
+            st.n_layers_host++;
+            st.host_bytes += n;
+        } else {
+            st.device_bytes += n;
+        }
+    }
+
+    return st;
+}
+
+bool llama_kv_cache::can_relocate(std::string * why) const {
+    const char * r = nullptr;
+
+    if (tier_host_max == 0) {
+        r = "KV tiers are off (LLAMA_KV_HOST_MIB is not set, it is the bound of the host tier in MiB)";
+    } else if (!layer_bufs || tiers.size() != layers.size()) {
+        r = "the KV cache has no buffer for each layer (it has several streams, shares cells or has no allocation)";
+    } else if (n_stream != 1 || other) {
+        r = "the KV cache has several streams or shares cells";
+    } else if (shared_by_other) {
+        r = "another cache views the layers of this KV cache";
+    } else if (!sc_info.empty()) {
+        r = "a copy between streams is pending";
+    } else {
+        for (const auto & layer : layers) {
+            if (!layer.k || !layer.k->buffer || (layer.v && !layer.v->buffer)) {
+                r = "a layer has no buffer";
+                break;
+            }
+            if (layer.v && layer.v_stream.size() != 1) {
+                r = "a layer has several streams";
+                break;
+            }
+        }
+    }
+
+    if (r && why) {
+        *why = r;
+    }
+
+    return r == nullptr;
+}
+
+bool llama_kv_cache::relocate_layer(uint32_t ikv, bool to_host, const char * inject, std::string * err) {
+    auto & layer = layers[ikv];
+
+    auto fail = [&](const std::string & why) {
+        if (err) {
+            *err = "layer " + std::to_string(layer.il) + ": " + why;
+        }
+        return false;
+    };
+
+    const auto is = [&](const char * stage) {
+        return inject != nullptr && strcmp(inject, stage) == 0;
+    };
+
+    // nothing in the cache changes before the swap at the end, which does not allocate: whatever is thrown before it leaves the layer as it was
+    try {
+
+    ggml_backend_buffer_type_t buft = to_host ? ggml_backend_cpu_buffer_type() : tiers[ikv].home;
+
+    ggml_init_params params = {
+        /*.mem_size   =*/ size_t(2u*(1 + n_stream)*ggml_tensor_overhead()),
+        /*.mem_buffer =*/ NULL,
+        /*.no_alloc   =*/ true,
+    };
+
+    ggml_context_ptr ctx(ggml_init(params));
+    if (!ctx) {
+        return fail("failed to create the ggml context");
+    }
+
+    ggml_tensor * k = ggml_new_tensor_3d(ctx.get(), layer.k->type, layer.k->ne[0], layer.k->ne[1], layer.k->ne[2]);
+    ggml_tensor * v = layer.v ? ggml_new_tensor_3d(ctx.get(), layer.v->type, layer.v->ne[0], layer.v->ne[1], layer.v->ne[2]) : nullptr;
+
+    ggml_set_name(k, layer.k->name);
+    if (v) {
+        ggml_set_name(v, layer.v->name);
+    }
+
+    std::vector<ggml_tensor *> k_stream = { ggml_view_2d(ctx.get(), k, k->ne[0], k->ne[1], k->nb[1], 0) };
+    std::vector<ggml_tensor *> v_stream = { v ? ggml_view_2d(ctx.get(), v, v->ne[0], v->ne[1], v->nb[1], 0) : nullptr };
+
+    if (is("alloc")) {
+        return fail(std::string("injected failure (LLAMA_KV_RELOCATE_FAIL): the ") + (to_host ? "host" : "device") + " buffer cannot be allocated");
+    }
+
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft));
+    if (!buf) {
+        return fail(std::string("failed to allocate the ") + (to_host ? "host" : "device") + " buffer of " +
+                std::to_string((ggml_nbytes(layer.k) + (layer.v ? ggml_nbytes(layer.v) : 0))/1048576) + " MiB");
+    }
+
+    // every byte of the tensors, in the layout it has (the same type and shape: a quantized or transposed cache is not interpreted)
+    ggml_backend_tensor_copy(layer.k, k);
+    if (v) {
+        if (is("copy")) {
+            return fail("injected failure (LLAMA_KV_RELOCATE_FAIL): the copy of V fails");
+        }
+        ggml_backend_tensor_copy(layer.v, v);
+    } else if (is("copy")) {
+        return fail("injected failure (LLAMA_KV_RELOCATE_FAIL): the copy fails");
+    }
+
+    // LLAMA_KV_RELOCATE_VERIFY: read both sides back and compare, before the old tensors are freed (it costs one more read of the layer on each side)
+    {
+        const char * env_verify = getenv("LLAMA_KV_RELOCATE_VERIFY");
+        if (is("verify") || (env_verify != nullptr && atoi(env_verify) != 0)) {
+            const auto same = [&](const ggml_tensor * a, const ggml_tensor * b) {
+                const size_t n   = ggml_nbytes(a);
+                const size_t blk = std::min<size_t>(n, 8u*1024*1024);
+                std::vector<uint8_t> x(blk), y(blk);
+                for (size_t off = 0; off < n; off += blk) {
+                    const size_t m = std::min(blk, n - off);
+                    ggml_backend_tensor_get(a, x.data(), off, m);
+                    ggml_backend_tensor_get(b, y.data(), off, m);
+                    if (memcmp(x.data(), y.data(), m) != 0) {
+                        return false;
+                    }
+                }
+                return true;
+            };
+            if (is("verify") || !same(layer.k, k) || (v && !same(layer.v, v))) {
+                return fail(is("verify") ? "injected failure (LLAMA_KV_RELOCATE_FAIL): the copy does not match" : "the copy does not match the source");
+            }
+        }
+    }
+
+    // test hook: the old bytes are overwritten before they are freed, so that bytes that read back right can only come from the copy
+    {
+        const char * env_poison = getenv("LLAMA_KV_RELOCATE_POISON");
+        if (env_poison != nullptr && atoi(env_poison) != 0) {
+            ggml_backend_buffer_clear(ctxs_bufs.bufs[ikv].second.get(), 0xA5);
+        }
+    }
+
+    // swap: the layer points to the new tensors, the old context and buffer are freed by the assignment
+    layer.k        = k;
+    layer.v        = v;
+    layer.k_stream = std::move(k_stream);
+    layer.v_stream = std::move(v_stream);
+
+    ctxs_bufs.bufs[ikv] = { std::move(ctx), std::move(buf) };
+
+    tiers[ikv].on_host = to_host;
+
+    return true;
+
+    } catch (const std::exception & e) {
+        return fail(std::string("exception (") + e.what() + ")");
+    } catch (...) {
+        return fail("unknown exception");
+    }
+}
+
+int32_t llama_kv_cache::relocate(bool to_host, const std::vector<int32_t> & ids, const std::function<void()> & before_first_move, uint32_t * n_hit, std::string * err) {
+    if (n_hit) {
+        *n_hit = 0;
+    }
+
+    try {
+        std::string why;
+        if (!can_relocate(&why)) {
+            if (err) {
+                *err = why;
+            }
+            return -1;
+        }
+
+        // the layers that were asked for (all with an empty list), and of those the ones that change tier
+        std::vector<uint32_t> todo;
+        uint32_t hit = 0;
+        size_t add = 0;
+        for (uint32_t i = 0; i < layers.size(); ++i) {
+            if (!ids.empty() && std::find(ids.begin(), ids.end(), (int32_t) layers[i].il) == ids.end()) {
+                continue;
+            }
+            hit++;
+            if (tiers[i].on_host != to_host) {
+                todo.push_back(i);
+                add += ggml_backend_buffer_get_size(ctxs_bufs.bufs[i].second.get());
+            }
+        }
+        if (n_hit) {
+            *n_hit = hit;
+        }
+        if (todo.empty()) {
+            return 0;
+        }
+
+        if (to_host) {
+            const size_t in_use = get_kv_tier_stats().host_bytes;
+            if (in_use + add > tier_host_max) {
+                if (err) {
+                    *err = "the host tier would exceed its bound (LLAMA_KV_HOST_MIB = " + std::to_string(tier_host_max/1048576) + " MiB): " +
+                            std::to_string((in_use + add + 1048575)/1048576) + " MiB needed, " + std::to_string(in_use/1048576) + " MiB in use";
+                }
+                return -1;
+            }
+        }
+
+        // test hook: LLAMA_KV_RELOCATE_FAIL=<stage>[:<n>] makes the layer n (default 0) of this call fail at the stage: alloc (the buffer of the target tier), copy, or verify
+        std::string inj_stage;
+        size_t      inj_layer = 0;
+        if (const char * inj = getenv("LLAMA_KV_RELOCATE_FAIL")) {
+            const char * colon = strchr(inj, ':');
+            inj_stage = colon ? std::string(inj, colon) : std::string(inj);
+            inj_layer = colon ? (size_t) std::max(0, atoi(colon + 1)) : 0;
+            if (inj_stage != "alloc" && inj_stage != "copy" && inj_stage != "verify") {
+                inj_stage.clear();
+            }
+        }
+
+        if (before_first_move) {
+            before_first_move();
+        }
+
+        std::vector<uint32_t> moved;
+        std::string e;
+        bool ok = true;
+        for (size_t j = 0; j < todo.size(); ++j) {
+            if (!relocate_layer(todo[j], to_host, !inj_stage.empty() && j == inj_layer ? inj_stage.c_str() : nullptr, &e)) {
+                ok = false;
+                break;
+            }
+            moved.push_back(todo[j]);
+        }
+
+        if (ok) {
+            LLAMA_LOG_INFO("%s: %zu layers moved to the %s tier, %.2f MiB\n", __func__, todo.size(), to_host ? "host" : "device", add/1048576.0);
+            return 1;
+        }
+
+        if (!to_host) {
+            // the layers that were restored stay restored, the rest is on the host tier with its host copy: a later call goes on from here
+            if (err) {
+                *err = e + " (" + std::to_string(moved.size()) + " of " + std::to_string(todo.size()) + " layers restored, the others stay on the host tier)";
+            }
+            return -2;
+        }
+
+        // the layers that were moved are put back, without the test hook
+        std::string e_back;
+        size_t n_stuck = 0;
+        for (size_t j = moved.size(); j-- > 0; ) {
+            if (!relocate_layer(moved[j], false, nullptr, &e_back)) {
+                n_stuck++;
+            }
+        }
+        if (err) {
+            *err = e + (n_stuck ? "; " + std::to_string(n_stuck) + " layers could not be put back (" + e_back + "), they stay on the host tier" : std::string(", the layers are where they were"));
+        }
+        return n_stuck ? -2 : -1;
+    } catch (const std::exception & ex) {
+        if (err) {
+            try { *err = std::string("exception (") + ex.what() + ")"; } catch (...) {}
+        }
+        return get_kv_tier_stats().n_layers_host > 0 ? -2 : -1;
+    } catch (...) {
+        return get_kv_tier_stats().n_layers_host > 0 ? -2 : -1;
+    }
 }
 
 llama_memory_context_ptr llama_kv_cache::init_batch(

@@ -73,6 +73,11 @@ public:
     int32_t resize_inplace(uint32_t kv_size_new, int32_t * fail_budget, std::string * err) override;
     size_t  resize_inplace_extra(uint32_t kv_size_new) const override;
 
+    // KV tiers (LLAMA_KV_HOST_MIB): the layers of the attention cache and of the indexer cache
+    kv_tier_stats get_kv_tier_stats() const override;
+    bool    can_relocate(std::string * why) const override;
+    int32_t relocate(bool to_host, const std::vector<int32_t> & layers, const std::function<void()> & before_first_move, uint32_t * n_hit, std::string * err) override;
+
     // state write/load
 
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;

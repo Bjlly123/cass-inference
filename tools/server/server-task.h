@@ -253,6 +253,8 @@ struct server_task {
     bool moe_cache_save_seed = false;  // write the seed file instead of resizing
     int64_t ctx_n = 0;                 // > 0: set the context capacity to this many tokens instead (POST /moe-cache {"n_ctx": N})
     std::string moe_cache_seed_path;   // the file, from the environment of the server
+    int kv_tier = -1;                  // >= 0: move the KV cache to a tier instead (POST /moe-cache {"kv_tier": "host"|"device"}): 1 = host, 0 = device
+    std::vector<int32_t> kv_layers;    // the model layers of that request, empty = all
     bool mem_plan_idle = false;        // an internal task of the memory plan (LLAMA_MEM_BUDGET_MIB): look at the idle server, nothing to answer
 
     // used by SERVER_TASK_TYPE_SET_LORA

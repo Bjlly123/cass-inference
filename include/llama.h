@@ -1169,6 +1169,33 @@ extern "C" {
     // The string is valid until the next call on the same context
     LLAMA_API const char * llama_context_resize_info(struct llama_context * ctx);
 
+    // [EXPERIMENTAL] KV tiers: move the K and V tensors of layers of the KV cache between the device and a bounded host allocation, see docs/cie/kv-tiers.md
+    // This is a relocation of whole per-layer tensors, byte for byte, between two memory domains. It is not paging and attention is not streamed.
+    // Opt-in: the library only does it when LLAMA_KV_HOST_MIB=<MiB> is set when the context is created (the host bound; unset = the functions refuse, nothing changes)
+    enum llama_kv_tier {
+        LLAMA_KV_TIER_DEVICE = 0, // the buffer type the layer was created on (restore)
+        LLAMA_KV_TIER_HOST   = 1, // a host buffer; the device buffers of the layers are freed
+    };
+
+    // Moves the KV of the model layers listed in layers[0..n_layers) to the tier; layers == NULL or n_layers == 0 means every layer that has a KV cache
+    // Layer ids are model layer indices (the il of the graph); a layer that has no KV in this context is an error
+    // Between two decodes only (the caller serializes it with llama_decode, llama_context_resize_ctx and llama_moe_cache_resize). The graph results and the scheduler (the compute buffers) are released
+    // and are reserved again by the next decode or when the KV is back on the device. The cells, positions and sequences are untouched; the bytes, types, shapes and layer identity are kept
+    // While any layer is on the host tier a decode or encode first restores the KV to the device (demand restore); if that fails the decode is refused (-1) and the context stays recoverable
+    // llama_context_resize_ctx restores first, the state functions (llama_state_*) work on the host copy as on the device
+    // Returns 1 = moved, 0 = nothing to do (already there), -1 = refused or failed with nothing changed,
+    //   -2 = failed with some layers on the host tier (the context is refused until a later llama_kv_relocate(LLAMA_KV_TIER_DEVICE) or a decode restores them: the host copy is kept)
+    // No exception is thrown. The reason of the last failure is in llama_kv_tier_info
+    LLAMA_API int32_t llama_kv_relocate(struct llama_context * ctx, enum llama_kv_tier tier, const int32_t * layers, int32_t n_layers);
+
+    // [EXPERIMENTAL] JSON with the KV tier state: enabled, layers, layers_host, device_bytes, host_bytes (what the KV holds on each tier), host_max_bytes, counters, the last error
+    // Any thread: it is a copy made after each change; the string is valid until the next call on the same context
+    LLAMA_API const char * llama_kv_tier_info(struct llama_context * ctx);
+
+    // [EXPERIMENTAL] The bytes of the KV cache on each tier (0 if the memory has no tiers); the memory plan reads these
+    LLAMA_API size_t llama_kv_tier_host_bytes  (struct llama_context * ctx);
+    LLAMA_API size_t llama_kv_tier_device_bytes(struct llama_context * ctx);
+
     // [EXPERIMENTAL] Rebuild the MoE expert cache of the context at a new size, between two decodes
     // size is in bytes, split among the devices like --moe-cache-mib N; 0 removes the cache
     // The old device buffers are released first, then the new ones are allocated and the graphs are reserved again
