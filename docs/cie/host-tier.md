@@ -13,7 +13,12 @@ LLAMA_MOE_HOST_TIER_MIB=12288          tier of 12 GiB of host memory (allocated 
 LLAMA_MOE_HOST_TIER_POLICY=lru|fill    lru (default): the least recently used expert is replaced; fill: nothing is replaced, the tier keeps what it filled first
 LLAMA_MOE_HOST_TIER_VERIFY=1           compare every expert admitted to the tier and every expert taken from it with the model mapping (slow, for tests); LLAMA_MOE_PREFILL_READAHEAD_VERIFY=1 turns it on too
                                        a mismatch counts verify_bad, drops the tier's content and stops its use (the tier is disabled for the model)
+LLAMA_MOE_HOST_TIER_MAX_BATCH=1024     tokens (default 1024, 0 = no cap): the tier serves the hits of the ubatches of up to this many tokens (decode, small prefill); a larger
+                                       ubatch is planned and read exactly as without a tier (the v0.4 read-ahead path: its SSD reads overlap the device, a foreground copy from the tier
+                                       does not), but what it reads is still admitted, so a large prefill fills the tier for the next requests
 ```
+
+The cap is per context and is read when the cache is created; a value that is not a number logs a warning and uses the default. The decision is one check (`llama_moe_host_tier::serves_batch`) at the points that ask the tier for a hit: the copy callback of a large ubatch (`tier_copy`), the read-ahead plan that leaves tier-held experts out of its reads (and the pins it takes), and the decode upload; a ubatch above the cap pins and counts nothing. The ubatch size is the token count of the graph being copied.
 
 It needs direct I/O to be on for the experts (the log line `reading the uploaded experts with direct I/O` appears); otherwise it logs `no host expert tier` and does nothing (then the page cache plays that role). It is counted in host memory, not device memory: size it with the free RAM in mind (the process also pins the read-ahead arenas and the slots, see `moe-cache` documentation). The memory plan reads the bytes from `llama_moe_cache::host_tier_bytes()`; the tier is not in `memory_breakdown()`.
 

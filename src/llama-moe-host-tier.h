@@ -298,6 +298,34 @@ public:
         c_verify_bad++;
     }
 
+    // LLAMA_MOE_HOST_TIER_MAX_BATCH (tokens): the tier serves the hits of the ubatches of up to this many tokens; a larger ubatch (a large prefill) is read and read ahead exactly as
+    // without a tier (the read-ahead overlaps the SSD with the device, a foreground copy from the tier does not), but what it reads is still admitted; 0 = no cap
+    static constexpr int64_t default_max_batch = 1024;
+    // the value of the environment variable: unset or empty = the default; a decimal number >= 0 = that; anything else = the default, and *valid is false
+    static int64_t parse_max_batch(const char * s, bool * valid = nullptr) {
+        if (valid != nullptr) {
+            *valid = true;
+        }
+        if (s == nullptr || *s == '\0') {
+            return default_max_batch;
+        }
+        int64_t v = 0;
+        for (const char * c = s; *c != '\0'; ++c) {
+            if (*c < '0' || *c > '9' || v > (INT64_MAX - 9)/10) {
+                if (valid != nullptr) {
+                    *valid = false;
+                }
+                return default_max_batch;
+            }
+            v = v*10 + (*c - '0');
+        }
+        return v;
+    }
+    // whether a ubatch of n_tokens tokens takes hits from the tier, with the cap max_batch (<= 0: no cap)
+    static bool serves_batch(int64_t max_batch, int64_t n_tokens) {
+        return max_batch <= 0 || n_tokens <= max_batch;
+    }
+
     static inline std::function<void()> test_ctor_hook; // tests only: called by the constructor, may throw
     // admissions read, disable() writes: a tier piece is submitted with this held shared, so that it is either submitted before the tier is disabled or sees it disabled
     mutable std::shared_mutex submit_mutex;

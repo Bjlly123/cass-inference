@@ -573,6 +573,27 @@ static void test_ctor_failure() {
     CHECK(good.ok());
 }
 
+// the cap of the tokens of a ubatch that the tier serves: the decision and the parsing of the variable
+static void test_max_batch() {
+    using T = tier_t;
+    CHECK(T::default_max_batch == 1024);
+    CHECK(T::serves_batch(1024, 1) && T::serves_batch(1024, 1024) && !T::serves_batch(1024, 1025) && !T::serves_batch(1024, 7000));
+    CHECK(T::serves_batch(0, 1) && T::serves_batch(0, 1 << 30)); // 0 = no cap
+    CHECK(T::serves_batch(-1, 4096));
+    CHECK(T::serves_batch(32, 32) && !T::serves_batch(32, 33));
+    bool valid = false;
+    CHECK(T::parse_max_batch(nullptr, &valid) == 1024 && valid);
+    CHECK(T::parse_max_batch("", &valid) == 1024 && valid);
+    CHECK(T::parse_max_batch("0", &valid) == 0 && valid);
+    CHECK(T::parse_max_batch("512", &valid) == 512 && valid);
+    CHECK(T::parse_max_batch("4096", &valid) == 4096 && valid);
+    CHECK(T::parse_max_batch("abc", &valid) == 1024 && !valid);
+    CHECK(T::parse_max_batch("-5", &valid) == 1024 && !valid);
+    CHECK(T::parse_max_batch("12x", &valid) == 1024 && !valid);
+    CHECK(T::parse_max_batch("99999999999999999999999", &valid) == 1024 && !valid);
+    CHECK(T::parse_max_batch("512") == 512);
+}
+
 static void test_off() {
     tier_t t(100); // less than a page: no memory, nothing is admitted or found
     CHECK(!t.ok() && t.capacity() == 0);
@@ -596,6 +617,7 @@ int main() {
     test_usable_for();
     test_throw_while_filling();
     test_ctor_failure();
+    test_max_batch();
     test_off();
     if (n_failed == 0) {
         printf("test-moe-host-tier: ok\n");
