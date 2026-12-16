@@ -1535,6 +1535,66 @@ int main() {
         CHECK(run2.saturated && st2.cache_pref == st2.cache_cur);
     }
 
+    // the consumers: the host expert tier (stream A) and the KV on the host tier (stream C), with fake byte counts
+    {
+        // the host tier is a host reservation; a discrete GPU's device plan does not change, one physical pool pays for it
+        auto d = base();
+        llama_mem_plan_host_tier_set(d, 3000 * MIB);
+        CHECK(d.host_res[LLAMA_MEM_HOST_EXPERT_TIER] == 3000 * MIB && llama_mem_plan_host_total(d) == 3000 * MIB);
+        CHECK(llama_mem_plan_limit(d) == llama_mem_plan_limit(base()));
+        auto u = d;
+        u.uma = true;
+        CHECK(llama_mem_plan_limit(u) + 3000 * MIB == llama_mem_plan_limit(base()));
+        llama_mem_plan_host_tier_set(d, 0);
+        CHECK(llama_mem_plan_host_total(d) == 0);
+
+        // the KV of 1024 MiB on the device, and the same KV after all its layers went to the host tier: the device bytes it had are free, but a restore needs them again
+        auto dev = base();
+        dev.cache_cur = 2000 * MIB; dev.cache_pref = 2000 * MIB; dev.cache_ceiling = 9000 * MIB;
+        auto host = dev;
+        host.kv_tgt_cur = 0;
+        llama_mem_plan_kv_tiers_set(host, 1024 * MIB, 0, 1024 * MIB);
+        CHECK(host.kv_tgt_host == 1024 * MIB && host.kv_restore == 1024 * MIB && host.host_res[LLAMA_MEM_HOST_KV] == 1024 * MIB);
+        CHECK(llama_mem_plan_steady(host) + 1024 * MIB == llama_mem_plan_steady(dev));      // the device really has them free
+        CHECK(llama_mem_plan_limit(host) + 1024 * MIB == llama_mem_plan_limit(dev));        // and the plan keeps them reserved
+        // so nothing can take them: the same headroom, the same grants
+        CHECK(llama_mem_plan_limit(host) - llama_mem_plan_steady(host) == llama_mem_plan_limit(dev) - llama_mem_plan_steady(dev));
+        CHECK(llama_mem_plan_cache_request(host, 9000 * MIB, host.cache_cur).granted == llama_mem_plan_cache_request(dev, 9000 * MIB, dev.cache_cur).granted);
+        CHECK(llama_mem_plan_max_cache_steady(host, host.ctx_cur) == llama_mem_plan_max_cache_steady(dev, dev.ctx_cur));
+        // without the reserve the freed bytes would be granted to the cache (what the reserve prevents)
+        auto bad = host;
+        bad.kv_restore = 0;
+        CHECK(llama_mem_plan_cache_request(bad, 9000 * MIB, bad.cache_cur).granted >= llama_mem_plan_cache_request(dev, 9000 * MIB, dev.cache_cur).granted + 1000 * MIB);
+        // the cache that the idle path gives back, and the cache that a capacity growth leaves, are the same as with the KV on the device
+        llama_mem_plan_idle idle;
+        idle.idle_ms = 120000; idle.low_ms = 120000; idle.since_change_ms = 120000; idle.used_peak = 100;
+        auto sh = dev; sh.cache_pref = 8000 * MIB; sh.cfg.shrink_dwell_ms = 1000;
+        auto sh2 = host; sh2.cache_pref = 8000 * MIB; sh2.cfg.shrink_dwell_ms = 1000;
+        const auto ra = llama_mem_plan_ctx_shrink_and_cache_regrow(sh, idle);
+        const auto rb = llama_mem_plan_ctx_shrink_and_cache_regrow(sh2, idle);
+        CHECK(ra.verdict == rb.verdict && ra.new_ctx == rb.new_ctx && ra.cache_post == rb.cache_post);
+        // a capacity growth restores the layers first and builds the new module next to them: the module is anchored at the whole KV
+        CHECK(llama_mem_plan_kv(host, 8192) == llama_mem_plan_kv(dev, 8192));
+        CHECK(llama_mem_plan_kv(host, host.ctx_cur) + 1024 * MIB == llama_mem_plan_kv(dev, dev.ctx_cur));   // at the capacity it has, only what is on the device
+        const auto ga = llama_mem_plan_ctx_grow(dev, 4097);
+        const auto gb = llama_mem_plan_ctx_grow(host, 4097);
+        CHECK(ga.verdict == gb.verdict && ga.new_ctx == gb.new_ctx && ga.cache_pre == gb.cache_pre);
+        // a draft context's KV on the host is counted too
+        auto both = host;
+        llama_mem_plan_kv_tiers_set(both, 1024 * MIB, 64 * MIB, 1088 * MIB);
+        CHECK(both.host_res[LLAMA_MEM_HOST_KV] == 1088 * MIB && both.kv_dft_host == 64 * MIB);
+        // back on the device: the reserve is gone and the numbers are those of before
+        auto back = dev;
+        llama_mem_plan_kv_tiers_set(back, 0, 0, 0);
+        CHECK(llama_mem_plan_limit(back) == llama_mem_plan_limit(dev) && llama_mem_plan_host_total(back) == 0);
+        // one physical pool: the host copy pays too, and the restore reserve is on top (a restore holds the host copy and the new device buffers together)
+        auto uh = host;
+        uh.uma = true;
+        CHECK(llama_mem_plan_limit(uh) + 2048 * MIB == llama_mem_plan_limit(dev));
+        // the host room that is left for another consumer on a unified pool is the same device headroom, less what the host KV already holds
+        CHECK(llama_mem_plan_host_room(uh, LLAMA_MEM_HOST_STAGING) == llama_mem_plan_sat_sub(llama_mem_plan_limit(uh), llama_mem_plan_steady(uh)));
+    }
+
     // texts
     for (int v = 0; v <= (int) LLAMA_MEM_PLAN_REFUSE_SIZE; v++) {
         CHECK(llama_mem_plan_verdict_text((llama_mem_plan_verdict) v)[0] != '?');

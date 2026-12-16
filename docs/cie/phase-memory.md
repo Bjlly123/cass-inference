@@ -53,3 +53,12 @@ The upstream commit f8b2ea0be (prefill scratch used as expert cache during decod
 ## Tests
 
 `test-mem-plan` (no device: decisions, UMA single budget, host grants, refusal paths unchanged, everything off equal to v0.4), `test-alloc` (ggml shared buffers), `test-llama-archs --shared-compute` (CPU, every architecture: a draft with `ctx_other` decodes like an unshared one across a resize of the target, a resize of the draft, a shrink, and the target freed first). No GPU test was run by the author.
+
+## The consumers in the plan (host expert tier, host-resident KV)
+
+Each observation of the plan reads what the consumers hold and reports it to the host domain; nothing is read unless the consumer exists (`LLAMA_MOE_HOST_TIER_MIB`, `LLAMA_KV_HOST_MIB`), so without them the numbers are those of before.
+
+- **Host expert tier** (`llama_moe_cache::host_tier_bytes`, published as `host_tier_bytes` in `llama_moe_cache_info`): the capacity of the tier is the host reservation `expert_tier_mib` (once per model: a draft context on the same model does not add it again).
+- **KV on the host tier** (`llama_kv_tier_host_bytes`, `restore_bytes` of `llama_kv_tier_info`): the host bytes of the target and of the draft context are the reservation `kv_mib`. The plan's `kv_mib` stays the device part. The device bytes that a restore needs (`restore_bytes`) are **reserved on the device while the KV is on the host** (`kv_restore_reserved_mib`): the limit is lowered by them, so a cache request, the idle regrow of the cache and a capacity growth get exactly the room they got with the KV on the device, and the bytes that a demand restore needs can never be taken. A capacity change restores the layers first and builds the new module next to them, so the module at another capacity is estimated from the whole KV (device and host), and the peak is the restored old module plus the new one.
+- On a **unified** pool both the host copy and the restore reserve count against the one budget (a restore holds the host copy and the new device buffers together); on a discrete GPU the host copy counts against `LLAMA_MEM_HOST_BUDGET_MIB` only.
+- The relocation itself is not asked of the plan: a move of KV to the host is the caller's decision (`llama_kv_relocate`), the plan only keeps the numbers right afterwards (the next observation).

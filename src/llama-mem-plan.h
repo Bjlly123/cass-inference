@@ -154,6 +154,12 @@ struct llama_mem_plan_state {
     uint64_t graph_reserve = 0;
     uint64_t graph_seen    = 0;
     uint64_t graph_credit  = 0;
+    // KV tiers (stream C): part of the KV cache can be on the host (llama_kv_relocate); the plan's kv_*_cur are the device bytes
+    //   kv_tgt_host / kv_dft_host: the KV bytes of the target / draft context on the host tier (they are in host_res[LLAMA_MEM_HOST_KV] too)
+    //   kv_restore:                the device bytes that a restore of them needs: held by the limit while the KV is on the host, so that no cache growth, idle regrow or capacity growth takes them
+    uint64_t kv_tgt_host   = 0;
+    uint64_t kv_dft_host   = 0;
+    uint64_t kv_restore    = 0;
 
     // estimated (the slope of a memory module with the capacity, the growth of the compute buffers, a reserve for the compute buffers that are reserved again)
     uint64_t kv_tgt_per_token = 0;
@@ -191,9 +197,14 @@ inline uint64_t llama_mem_plan_dft_capacity(const llama_mem_plan_state & s, uint
     return llama_ctx_resize_sizes((uint32_t) n, s.dft_n_seq_max, s.dft_unified, z) ? z.n_ctx : n;
 }
 
+// the memory module at a capacity of n tokens: at another capacity it is anchored at the whole KV of each context (the layers on the host tier included), because a capacity change restores
+// them first and builds the new module on the device; at the capacity it has now it is what is on the device (the restore reserve in the limit pays for the rest)
 inline uint64_t llama_mem_plan_kv(const llama_mem_plan_state & s, uint64_t n) {
     const uint32_t dft_cur = s.ctx_dft_cur != 0 ? s.ctx_dft_cur : s.ctx_cur;
-    return llama_mem_plan_kv_at(s.kv_tgt_cur, s.kv_tgt_per_token, s.ctx_cur, n) + llama_mem_plan_kv_at(s.kv_dft_cur, s.kv_dft_per_token, dft_cur, llama_mem_plan_dft_capacity(s, n));
+    const uint64_t n_dft   = llama_mem_plan_dft_capacity(s, n);
+    const uint64_t tgt_cur = n == s.ctx_cur ? s.kv_tgt_cur : s.kv_tgt_cur + s.kv_tgt_host;
+    const uint64_t dft_now = n_dft == dft_cur ? s.kv_dft_cur : s.kv_dft_cur + s.kv_dft_host;
+    return llama_mem_plan_kv_at(tgt_cur, s.kv_tgt_per_token, s.ctx_cur, n) + llama_mem_plan_kv_at(dft_now, s.kv_dft_per_token, dft_cur, n_dft);
 }
 
 // the cells that a smaller capacity must hold: the sum over the sequences when the pool is shared (unified), the largest sequence with a pool per sequence (as llama-ctx-resize.h)
@@ -313,19 +324,32 @@ inline uint64_t llama_mem_plan_cache_peak(const llama_mem_plan_state & s, uint64
     return std::max(llama_mem_plan_ctx_steady(s, n, cache_from), llama_mem_plan_ctx_steady(s, n, cache_to)) + s.compute_slack;   // the old cache goes before the new one is built, each with its own transit buffer
 }
 
-// the highest peak that the plan allows: the budget less the margin, and when the free memory of the device is known, what is in use now plus what is free less the margin
 // the graph reserve that is still held: the estimate of the memory that the backend keeps for captured graphs, less what has appeared in the untracked memory since (it is counted there from then on)
 inline uint64_t llama_mem_plan_graph_held(const llama_mem_plan_state & s) {
     return llama_mem_plan_sat_sub(s.graph_reserve, s.graph_seen);
 }
 
-// with one physical pool the host reservations come off the budget (the free memory of the devices already shows the host memory that is allocated); the graph reserve comes off both
+// the consumers report what they keep on the host: the expert host tier (stream A, llama_moe_cache::host_tier_bytes), and the KV on the host tier with the device bytes that its restore needs (stream C)
+inline void llama_mem_plan_host_tier_set(llama_mem_plan_state & s, uint64_t tier_bytes) {
+    llama_mem_plan_host_set(s, LLAMA_MEM_HOST_EXPERT_TIER, tier_bytes);
+}
+
+inline void llama_mem_plan_kv_tiers_set(llama_mem_plan_state & s, uint64_t host_tgt, uint64_t host_dft, uint64_t restore_bytes) {
+    s.kv_tgt_host = host_tgt;
+    s.kv_dft_host = host_dft;
+    s.kv_restore  = restore_bytes;
+    llama_mem_plan_host_set(s, LLAMA_MEM_HOST_KV, host_tgt + host_dft);
+}
+
+// the highest peak that the plan allows: the budget less the margin, and when the free memory of the device is known, what is in use now plus what is free less the margin
+// with one physical pool the host reservations come off the budget (the free memory of the devices already shows the host memory that is allocated); the graph reserve comes off both,
+// and so does the restore reserve of the KV that is on the host
 inline uint64_t llama_mem_plan_limit(const llama_mem_plan_state & s) {
     uint64_t limit = llama_mem_plan_sat_sub(llama_mem_plan_sat_sub(s.budget, s.margin), llama_mem_plan_host_in_device_budget(s));
     if (s.free_known) {
         limit = std::min(limit, llama_mem_plan_sat_sub(llama_mem_plan_steady(s) + s.dev_free, s.margin));
     }
-    return llama_mem_plan_sat_sub(limit, llama_mem_plan_graph_held(s));
+    return llama_mem_plan_sat_sub(limit, llama_mem_plan_graph_held(s) + s.kv_restore);
 }
 
 // the largest cache for which a capacity change to n is within the limit, false if even an empty cache does not fit

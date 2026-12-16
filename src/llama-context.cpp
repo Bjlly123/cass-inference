@@ -3442,6 +3442,7 @@ const char * llama_context::moe_cache_info() {
         json += ",\"cache_mib\":" + std::to_string(cache/1048576);
         json += ",\"transit_bytes\":" + std::to_string(transit);                     // in cache_bytes: the transit buffer of the upload stream, 0 if the stream is off, failed or not allocated
         json += ",\"transit_expected_bytes\":" + std::to_string(moe_transit_expected); // what a cache that is built again has when the stream is set up, 0 if it never was
+        json += ",\"host_tier_bytes\":" + std::to_string(moe_cache ? moe_cache->host_tier_bytes() : 0); // the host memory of the expert host tier (LLAMA_MOE_HOST_TIER_MIB), 0 without one: the memory plan's host domain reads it
         json += ",\"resizes\":" + std::to_string(moe_resizes);
         json += ",\"failed\":" + std::to_string(moe_resize_fails);
         json += ",\"last_us\":" + std::to_string(moe_resize_last_us);

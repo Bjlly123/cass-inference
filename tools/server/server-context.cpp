@@ -4166,11 +4166,33 @@ private:
             if (ctx_dft != nullptr) {
                 one(ctx_dft, llama_get_model(ctx_dft) != llama_get_model(ctx_tgt), kv_d);
             }
+            // the consumers of host memory: the host expert tier (belongs to the model: counted once per model), the layers of the KV cache on the host tier, and the device bytes that a restore of them needs
+            // (the KV bytes above are the device ones; the slope and the anchors use the whole KV, the layers on the host included)
+            uint64_t host_tier = 0, kvh_t = 0, kvh_d = 0, restore = 0;
+            auto tier_of = [&](llama_context * c) {
+                const json mi = json::parse_no_throw(llama_moe_cache_info(c));
+                return mi.is_object() ? mi.value("host_tier_bytes", (uint64_t) 0) : (uint64_t) 0;
+            };
+            auto kv_of = [&](llama_context * c, uint64_t & host) {
+                host = llama_kv_tier_host_bytes(c);
+                const json ti = json::parse_no_throw(llama_kv_tier_info(c));
+                restore += ti.is_object() ? ti.value("restore_bytes", (uint64_t) host) : host;
+            };
+            host_tier += tier_of(ctx_tgt);
+            kv_of(ctx_tgt, kvh_t);
+            if (ctx_dft != nullptr) {
+                if (llama_get_model(ctx_dft) != llama_get_model(ctx_tgt)) {
+                    host_tier += tier_of(ctx_dft);
+                }
+                kv_of(ctx_dft, kvh_d);
+            }
+            const uint64_t kv_t_all = kv_t + kvh_t;
+            const uint64_t kv_d_all = kv_d + kvh_d;
             const uint32_t n = llama_n_ctx(ctx_tgt);
             const uint32_t n_d = ctx_dft != nullptr ? llama_n_ctx(ctx_dft) : 0;   // the draft pads its capacity on its own
             if (mem_anchor_n == 0) {
-                s.kv_tgt_per_token = n > 0 ? kv_t / n : 0;
-                s.kv_dft_per_token = n_d > 0 ? kv_d / n_d : 0;
+                s.kv_tgt_per_token = n > 0 ? kv_t_all / n : 0;
+                s.kv_dft_per_token = n_d > 0 ? kv_d_all / n_d : 0;
                 // the compute buffers may grow with the capacity: until a growth has been measured, a share of them is assumed to grow in proportion
                 s.compute_per_token = llama_mem_plan_compute_seed(compute, n, mem_plan_compute_pct);
                 mem_anchor_n = n;
@@ -4178,7 +4200,7 @@ private:
             } else {
                 if (n != mem_anchor_n) {
                     // two sizes were seen: the slope without what does not depend on the capacity
-                    s.kv_tgt_per_token = llama_mem_plan_kv_slope(mem_anchor_kv_tgt, mem_anchor_n, kv_t, n);
+                    s.kv_tgt_per_token = llama_mem_plan_kv_slope(mem_anchor_kv_tgt, mem_anchor_n, kv_t_all, n);
                     if (n > mem_anchor_n && compute > 0) {
                         // measured: what the compute buffers did (not less than nothing)
                         s.compute_per_token = compute > mem_anchor_compute ? (compute - mem_anchor_compute + (n - mem_anchor_n) - 1) / (n - mem_anchor_n) : 0;
@@ -4186,12 +4208,12 @@ private:
                     mem_anchor_n = n;
                 }
                 if (n_d != mem_anchor_n_dft && n_d != 0) {
-                    s.kv_dft_per_token = llama_mem_plan_kv_slope(mem_anchor_kv_dft, mem_anchor_n_dft, kv_d, n_d);
+                    s.kv_dft_per_token = llama_mem_plan_kv_slope(mem_anchor_kv_dft, mem_anchor_n_dft, kv_d_all, n_d);
                     mem_anchor_n_dft = n_d;
                 }
             }
-            mem_anchor_kv_tgt  = kv_t;
-            mem_anchor_kv_dft  = kv_d;
+            mem_anchor_kv_tgt  = kv_t_all;
+            mem_anchor_kv_dft  = kv_d_all;
             mem_anchor_compute = compute;
             s.fixed      = model + other;
             s.compute    = compute;
@@ -4202,6 +4224,8 @@ private:
             s.cache_cur   = llama_mem_plan_cache_slots(s, cache_tot);
             s.kv_tgt_cur = kv_t;
             s.kv_dft_cur = kv_d;
+            llama_mem_plan_host_tier_set(s, host_tier);
+            llama_mem_plan_kv_tiers_set(s, kvh_t, kvh_d, restore);
             s.ctx_cur    = n;
             s.ctx_dft_cur = n_d;
             if (compute > 0) {
@@ -4343,6 +4367,7 @@ private:
                 { "kv_mib",           mib(s.host_res[LLAMA_MEM_HOST_KV]) },
                 { "staging_mib",      mib(s.host_res[LLAMA_MEM_HOST_STAGING]) },
                 { "in_device_budget_mib", mib(llama_mem_plan_host_in_device_budget(s)) },
+                { "kv_restore_reserved_mib", mib(s.kv_restore) },           // device bytes held by the limit while the KV is on the host
             } },
             { "phase", {
                 { "backend",          mem_phase_backend },
