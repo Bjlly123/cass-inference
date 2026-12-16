@@ -3729,16 +3729,27 @@ private:
             reason = "busy: a slot is processing a request, move the KV cache when the server is idle";
         } else {
             status = llama_kv_relocate(ctx_tgt, tier, task.kv_layers.empty() ? nullptr : task.kv_layers.data(), (int32_t) task.kv_layers.size());
+            // the layers that this request moved on the target: what is put back if the draft cannot follow (layers that were on the host tier before are not touched)
+            std::vector<int32_t> moved_tgt;
+            if (status == 1) {
+                const json last = json::parse_no_throw(llama_kv_tier_info(ctx_tgt)).value("last_layers", json::array());
+                for (const auto & l : last) {
+                    if (l.is_number_integer()) {
+                        moved_tgt.push_back(l.get<int32_t>());
+                    }
+                }
+            }
             if (status < 0) {
                 reason = json::parse_no_throw(llama_kv_tier_info(ctx_tgt)).value("last_error", std::string("failed"));
             } else if (ctx_dft != nullptr && task.kv_layers.empty() && json::parse_no_throw(llama_kv_tier_info(ctx_dft)).value("enabled", false)) {
                 status_dft = llama_kv_relocate(ctx_dft, tier, nullptr, 0);
                 if (status_dft < 0) {
                     reason = "the draft context could not follow: " + json::parse_no_throw(llama_kv_tier_info(ctx_dft)).value("last_error", std::string("failed"));
-                    // the target goes back to where it was (a restore that fails leaves it on the host tier: the next request restores it, or refuses)
-                    const int back = llama_kv_relocate(ctx_tgt, to_host ? LLAMA_KV_TIER_DEVICE : LLAMA_KV_TIER_HOST, nullptr, 0);
+                    // exactly the layers that this request moved on the target go back (a restore that fails leaves them on the host tier: the next request restores them, or refuses)
+                    const int back = moved_tgt.empty() ? 0 : llama_kv_relocate(ctx_tgt, to_host ? LLAMA_KV_TIER_DEVICE : LLAMA_KV_TIER_HOST, moved_tgt.data(), (int32_t) moved_tgt.size());
                     reason += back >= 0 ? " (the target went back)" : " (the target could not go back)";
-                    status = -1;
+                    // -1 only when nothing is different from before the request: the target is back and the draft kept (or put back) its layers
+                    status = back >= 0 && status_dft != -2 ? -1 : -2;
                 }
             }
         }
@@ -4880,6 +4891,30 @@ private:
             }
         }
 
+        // KV tiers: a request that arrives while the KV cache is on the host tier brings it back to the device before any batch is built, so that a failure leaves the slots,
+        // their cached prompts and the cells as they are (nothing of the request reached the memory); the requests that are waiting get an error, free device memory and send them again
+        if (llama_kv_tier_host_bytes(ctx_tgt) > 0 || (ctx_dft != nullptr && llama_kv_tier_host_bytes(ctx_dft) > 0)) {
+            const auto restore = [](llama_context * c) {
+                if (c == nullptr || llama_kv_tier_host_bytes(c) == 0) {
+                    return true;
+                }
+                return llama_kv_relocate(c, LLAMA_KV_TIER_DEVICE, nullptr, 0) >= 0 && llama_kv_tier_host_bytes(c) == 0;
+            };
+            const bool restored = restore(ctx_tgt) && restore(ctx_dft);
+            moe_info_refresh();
+            if (!restored) {
+                const std::string why = json::parse_no_throw(llama_kv_tier_info(ctx_tgt)).value("last_error", std::string("failed"));
+                SRV_ERR("KV cache on the host tier could not be restored: %s\n", why.c_str());
+                for (auto & slot : slots) {
+                    if (slot.is_processing()) {
+                        send_error(slot, "the KV cache is on the host tier and could not be brought back to the device (" + why + "); free device memory and send the request again", ERROR_TYPE_UNAVAILABLE);
+                        slot.release(); // no prompt_clear: nothing of this request reached the memory
+                    }
+                }
+                return;
+            }
+        }
+
         try {
             scoped_timer t(t_pre_decode, n_pre_decode);
             pre_decode();
@@ -6017,7 +6052,12 @@ private:
                     err = "Invalid input batch.";
                 }
 
-                if (ret < -1) {
+                if (ret == LLAMA_KV_TIER_REFUSED) {
+                    // the batch was built, so the cached prompts are cleared as for any failed batch; update_slots restores the KV cache before it builds one, this is the second line
+                    err = "The KV cache is on the host tier and could not be restored.";
+                }
+
+                if (ret < -1 && ret != LLAMA_KV_TIER_REFUSED) {
                     // TODO: update slot state based on llama_memory_seq_pos_min() and llama_memory_seq_pos_max()
                     err = "Compute error.";
                 }
@@ -8013,8 +8053,12 @@ void server_routes::init_routes() {
     // stays below the ceiling, see server-moe-cache.h
     // the resize frees or takes device memory that the operator has set aside for this process, so it is not covered by --api-key alone
 
+    // KV tiers (LLAMA_KV_HOST_MIB at startup): POST {"kv_tier": "host"|"device"} moves the KV cache of the layers between the device and the bounded host tier, and GET has the "kv_tiers" key;
+    // without the variable the key of the POST is not looked at and the GET answers as before
+    const bool kv_tier_on = []() { const char * v = std::getenv("LLAMA_KV_HOST_MIB"); return v != nullptr && std::atoll(v) > 0; }();
+
     // GET answers from the snapshot that the server keeps, no task is posted: polling does not delay the generation
-    this->get_moe_cache = [this](const server_http_req &) {
+    this->get_moe_cache = [this, kv_tier_on](const server_http_req &) {
         // never wakes a sleeping server: a report or a refused request must not load the model
         auto res = create_response(true);
         if (!params.endpoint_moe_cache) {
@@ -8035,7 +8079,7 @@ void server_routes::init_routes() {
             }
         }
         // the KV tiers (new key): the copy that the context makes after each change
-        {
+        if (kv_tier_on) {
             const std::string tiers = ctx_server.kv_tiers_json();
             if (!tiers.empty() && snapshot.size() > 1 && snapshot.back() == '}') {
                 snapshot.pop_back();
@@ -8056,8 +8100,6 @@ void server_routes::init_routes() {
     const std::string moe_cache_seed_file = []() { const char * v = std::getenv("LLAMA_MOE_CACHE_SEED_FILE"); return std::string(v ? v : ""); }();
     // POST {"n_ctx": N} sets the context capacity in tokens, with the same token and the endpoint flag; the ceiling is LLAMA_CTX_RESIZE_MAX, or the size at launch if that is not set (or smaller)
     const int64_t ctx_resize_max_env = []() { const char * v = std::getenv("LLAMA_CTX_RESIZE_MAX"); return v != nullptr ? std::min<int64_t>((int64_t) std::atoll(v), (int64_t) UINT32_MAX) : (int64_t) 0; }();
-    // POST {"kv_tier": "host"|"device"} moves the KV cache of the layers between the device and the bounded host tier (LLAMA_KV_HOST_MIB, which also has to be set at startup): without it the key is not looked at
-    const bool kv_tier_on = []() { const char * v = std::getenv("LLAMA_KV_HOST_MIB"); return v != nullptr && std::atoll(v) > 0; }();
     this->post_moe_cache = [this, moe_cache_token, moe_cache_ceiling, moe_cache_seed_file, ctx_resize_max_env, kv_tier_on](const server_http_req & req) {
         // never wakes a sleeping server: the endpoint cannot be combined with idle sleep, and a refused request must not load the model
         auto res = create_response(true);

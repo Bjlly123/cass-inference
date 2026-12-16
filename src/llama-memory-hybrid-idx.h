@@ -76,7 +76,7 @@ public:
     // KV tiers (LLAMA_KV_HOST_MIB): the layers of the attention cache and of the indexer cache
     kv_tier_stats get_kv_tier_stats() const override;
     bool    can_relocate(std::string * why) const override;
-    int32_t relocate(bool to_host, const std::vector<int32_t> & layers, const std::function<void()> & before_first_move, uint32_t * n_hit, std::string * err) override;
+    int32_t relocate(bool to_host, const std::vector<int32_t> & layers, const std::function<void()> & before_first_move, uint32_t * n_hit, std::vector<int32_t> * moved, std::string * err) override;
 
     // state write/load
 

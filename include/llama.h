@@ -1181,12 +1181,19 @@ extern "C" {
     // Layer ids are model layer indices (the il of the graph); a layer that has no KV in this context is an error
     // Between two decodes only (the caller serializes it with llama_decode, llama_context_resize_ctx and llama_moe_cache_resize). The graph results and the scheduler (the compute buffers) are released
     // and are reserved again by the next decode or when the KV is back on the device. The cells, positions and sequences are untouched; the bytes, types, shapes and layer identity are kept
-    // While any layer is on the host tier a decode or encode first restores the KV to the device (demand restore); if that fails the decode is refused (-1) and the context stays recoverable
+    // While any layer is on the host tier a decode or encode first restores the KV to the device (demand restore); if that fails (or the compute buffers cannot be reserved after it)
+    // the decode/encode returns LLAMA_KV_TIER_REFUSED, nothing was processed, the memory state is unchanged and the context stays recoverable
     // llama_context_resize_ctx restores first, the state functions (llama_state_*) work on the host copy as on the device
     // Returns 1 = moved, 0 = nothing to do (already there), -1 = refused or failed with nothing changed,
     //   -2 = failed with some layers on the host tier (the context is refused until a later llama_kv_relocate(LLAMA_KV_TIER_DEVICE) or a decode restores them: the host copy is kept)
     // No exception is thrown. The reason of the last failure is in llama_kv_tier_info
     LLAMA_API int32_t llama_kv_relocate(struct llama_context * ctx, enum llama_kv_tier tier, const int32_t * layers, int32_t n_layers);
+
+    // The return value of llama_decode / llama_encode / llama_process when the KV cache was on the host tier and could not be brought back (or the compute buffers could not be reserved after that):
+    // nothing was processed and the memory state is as it was, so a caller must not clear its sequences; free device memory and call again (or llama_kv_relocate with LLAMA_KV_TIER_DEVICE)
+    #define LLAMA_KV_TIER_REFUSED (-1000)
+
+    // On-device sequence checkpoints (LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) are refused while any layer is on the host tier, and a relocation drops them (their tensors are replaced)
 
     // [EXPERIMENTAL] JSON with the KV tier state: enabled, layers, layers_host, device_bytes, host_bytes (what the KV holds on each tier), host_max_bytes, counters, the last error
     // Any thread: it is a copy made after each change; the string is valid until the next call on the same context

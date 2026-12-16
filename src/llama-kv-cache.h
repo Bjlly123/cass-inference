@@ -157,7 +157,7 @@ public:
     // KV tiers (LLAMA_KV_HOST_MIB), see llama_memory_i
     kv_tier_stats get_kv_tier_stats() const override;
     bool    can_relocate(std::string * why) const override;
-    int32_t relocate(bool to_host, const std::vector<int32_t> & layers, const std::function<void()> & before_first_move, uint32_t * n_hit, std::string * err) override;
+    int32_t relocate(bool to_host, const std::vector<int32_t> & layers, const std::function<void()> & before_first_move, uint32_t * n_hit, std::vector<int32_t> * moved, std::string * err) override;
 
     // state write/load
 
@@ -367,6 +367,9 @@ private:
     // false: nothing was changed (the new tensors could not be allocated or the copy failed), err says why; test hooks inject the failures (LLAMA_KV_RELOCATE_FAIL, see relocate)
     // inject (may be null): the stage at which a test hook makes this layer fail: "alloc", "copy" or "verify"
     bool relocate_layer(uint32_t ikv, bool to_host, const char * inject, std::string * err);
+
+    // the bytes that the K and V of layer ikv take in a buffer of type buft, as the allocator of that buffer type sizes them (padding and alignment included); SIZE_MAX if it cannot be said
+    size_t layer_bytes_on(uint32_t ikv, ggml_backend_buffer_type_t buft) const;
 
     // the current index from where we start searching for a free slot in the ring buffer of KV cells (see find_slot())
     // note: this is not part of the KV state and it's only used to speed-up the find_slot() method

@@ -59,6 +59,8 @@ struct llama_context {
     //   - changing attention type
     //   - etc.
     void sched_reserve();
+    // sched_reserve for a decode or encode that restored the KV cache from the host tier: an exception is contained (false), the reservation stays pending, the caller refuses the batch
+    bool sched_reserve_checked(bool contain);
 
     void synchronize();
 
@@ -431,6 +433,9 @@ private:
     std::string kv_tier_pub;                   // the JSON of kv_tier_info as of the last change, for the other threads
     void kv_tier_release_graphs();             // the graph results and the scheduler (with the compute buffers) go: nothing may point into a KV buffer that is replaced
     void kv_tier_publish() noexcept;
+    void kv_tier_sync() noexcept;               // kv_tier_host from the state of the memory: called on every exit of a move, exceptions included
+    std::vector<int32_t> kv_tier_last_layers;  // the model layers that the last call moved
+    void sched_reserve_impl();
     // restores the layers that are on the host tier before a decode, an encode or a resize: false if that failed (why in err, the layers that were not restored stay on the host tier)
     bool kv_tier_restore(const char * who, std::string * err);
     // the move itself: reserve = reserve the compute buffers again when no layer is left on the host tier

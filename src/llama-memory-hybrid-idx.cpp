@@ -8,6 +8,8 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cstdlib>
+#include <new>
 #include <iterator>
 #include <stdexcept>
 #include <type_traits>
@@ -321,6 +323,7 @@ llama_memory_i::kv_tier_stats llama_memory_hybrid_idx::get_kv_tier_stats() const
         st.n_layers_host += si.n_layers_host;
         st.device_bytes  += si.device_bytes;
         st.host_bytes    += si.host_bytes;
+        st.restore_bytes  = (st.restore_bytes == SIZE_MAX || si.restore_bytes == SIZE_MAX || st.restore_bytes > SIZE_MAX - si.restore_bytes) ? SIZE_MAX : st.restore_bytes + si.restore_bytes;
         // LLAMA_KV_HOST_MIB bounds the host tier of each cache (it is read by both): the host tier of the memory can hold up to the sum
         st.host_max_bytes += si.host_max_bytes;
     }
@@ -335,55 +338,93 @@ bool llama_memory_hybrid_idx::can_relocate(std::string * why) const {
     return mem_idx == nullptr || mem_idx->can_relocate(why);
 }
 
-int32_t llama_memory_hybrid_idx::relocate(bool to_host, const std::vector<int32_t> & layers, const std::function<void()> & before_first_move, uint32_t * n_hit, std::string * err) {
+int32_t llama_memory_hybrid_idx::relocate(bool to_host, const std::vector<int32_t> & layers, const std::function<void()> & before_first_move, uint32_t * n_hit, std::vector<int32_t> * moved, std::string * err) {
     if (n_hit) {
         *n_hit = 0;
     }
+    if (moved) {
+        moved->clear();
+    }
 
-    // the caller's hook runs once, before the first buffer of either cache is replaced
-    bool hook_done = false;
-    const std::function<void()> hook = [&]() {
-        if (!hook_done && before_first_move) {
-            hook_done = true;
-            before_first_move();
+    // what is on the host tier is what the caches say, whatever happened above: an unknown state counts as "some layers are on the host"
+    const auto status_fail = [this]() -> int32_t {
+        try {
+            return get_kv_tier_stats().n_layers_host > 0 ? -2 : -1;
+        } catch (...) {
+            return -2;
         }
     };
 
-    uint32_t hit_attn = 0;
-    const int32_t r_attn = llama_memory_hybrid::relocate(to_host, layers, hook, &hit_attn, err);
-    if (n_hit) {
-        *n_hit = hit_attn;
-    }
-    if (r_attn < 0 || mem_idx == nullptr) {
-        return r_attn;
-    }
+    try {
+        // the caller's hook runs once, before the first buffer of either cache is replaced
+        bool hook_done = false;
+        const std::function<void()> hook = [&]() {
+            if (!hook_done && before_first_move) {
+                hook_done = true;
+                before_first_move();
+            }
+        };
 
-    uint32_t hit_idx = 0;
-    std::string err_idx;
-    const int32_t r_idx = mem_idx->relocate(to_host, layers, hook, &hit_idx, &err_idx);
-    if (n_hit) {
-        *n_hit += hit_idx;
-    }
-    if (r_idx >= 0) {
-        return (r_attn == 1 || r_idx == 1) ? 1 : 0;
-    }
+        uint32_t hit_attn = 0;
+        std::vector<int32_t> moved_attn;
+        const int32_t r_attn = llama_memory_hybrid::relocate(to_host, layers, hook, &hit_attn, &moved_attn, err);
+        if (n_hit) {
+            *n_hit = hit_attn;
+        }
+        if (moved) {
+            *moved = moved_attn;
+        }
+        if (r_attn < 0 || mem_idx == nullptr) {
+            return r_attn;
+        }
 
-    if (err) {
-        *err = "indexer cache: " + err_idx;
-    }
-    if (r_idx == -2 || r_attn != 1 || !to_host) {
-        // the indexer cache is partly on the other tier (or the attention cache did not change): both are consistent, a later call finishes the job
-        return r_idx == -2 || get_kv_tier_stats().n_layers_host > 0 ? -2 : -1;
-    }
+        uint32_t hit_idx = 0;
+        std::vector<int32_t> moved_idx;
+        std::string err_idx;
+        const int32_t r_idx = mem_idx->relocate(to_host, layers, hook, &hit_idx, &moved_idx, &err_idx);
+        if (n_hit) {
+            *n_hit += hit_idx;
+        }
+        if (moved) {
+            moved->insert(moved->end(), moved_idx.begin(), moved_idx.end());
+        }
+        if (r_idx >= 0) {
+            return (r_attn == 1 || r_idx == 1) ? 1 : 0;
+        }
 
-    // the attention cache was moved to the host and the indexer cache could not follow and is where it was: the attention cache goes back
-    std::string err_back;
-    uint32_t hit_back = 0;
-    const int32_t r_back = llama_memory_hybrid::relocate(false, layers, std::function<void()>(), &hit_back, &err_back);
-    if (r_back < 0 && err) {
-        *err += "; the attention cache could not be put back (" + err_back + ")";
+        if (err) {
+            *err = "indexer cache: " + err_idx;
+        }
+
+        // test hook: the error handling itself fails here (what a failed allocation of a message does)
+        if (const char * thr = getenv("LLAMA_KV_RELOCATE_THROW"); thr != nullptr && atoi(thr) != 0) {
+            throw std::bad_alloc();
+        }
+
+        if (r_idx == -2 || moved_attn.empty() || !to_host) {
+            // the indexer cache is partly on the other tier (or this call changed nothing in the attention cache): both caches are consistent, a later call finishes the job
+            return status_fail();
+        }
+
+        // the attention cache was moved to the host by this call and the indexer cache could not follow and is where it was: exactly the layers this call moved go back
+        std::string err_back;
+        uint32_t hit_back = 0;
+        std::vector<int32_t> moved_back;
+        const int32_t r_back = llama_memory_hybrid::relocate(false, moved_attn, std::function<void()>(), &hit_back, &moved_back, &err_back);
+        if (r_back < 0) {
+            if (err) {
+                *err += "; the attention cache could not be put back (" + err_back + ")";
+            }
+            return -2; // `moved` still lists the attention layers that are on the host
+        }
+        if (moved) {
+            moved->clear();
+        }
+        return -1;
+    } catch (...) {
+        // the status comes from the state of the caches, not from what this function knew when it threw
+        return status_fail();
     }
-    return r_back < 0 ? -2 : -1;
 }
 
 void llama_memory_hybrid_idx::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {

@@ -202,6 +202,7 @@ struct llama_memory_i {
         uint32_t n_layers_host     = 0;
         size_t   device_bytes      = 0;     // the K and V of the layers that are on their home buffer type
         size_t   host_bytes        = 0;     // the K and V of the layers that are on the host tier
+        size_t   restore_bytes     = 0;     // what the layers on the host tier take on their home buffer type (the allocator size there: it can differ from host_bytes), SIZE_MAX if it cannot be said
         size_t   host_max_bytes    = 0;     // the bound of the host tier (LLAMA_KV_HOST_MIB)
     };
 
@@ -221,15 +222,19 @@ struct llama_memory_i {
     // before_first_move (may be empty) runs once, before the first buffer is replaced: the caller releases what points into the buffers (graphs, scheduler) there
     // a layer is replaced by a new one on the other tier (allocated, copied byte for byte, verified when LLAMA_KV_RELOCATE_VERIFY is set), and only then is the old one freed
     // n_hit is the number of requested layers that the memory holds (all of them, with an empty list)
+    // moved (may be null) receives the model layer ids that THIS call changed tier and that are on the new tier when it returns: what a caller rolls back, nothing else
     // 1: done. 0: nothing to do (the layers were there, or none is held). -1: refused or failed, the layers are where they were (a move to the host that failed half way is put back).
     // -2: a restore failed after some layers were restored: the rest is on the host tier, with its host copy, and a later call finishes the job
     // never throws
-    virtual int32_t relocate(bool to_host, const std::vector<int32_t> & layers, const std::function<void()> & before_first_move, uint32_t * n_hit, std::string * err) {
+    virtual int32_t relocate(bool to_host, const std::vector<int32_t> & layers, const std::function<void()> & before_first_move, uint32_t * n_hit, std::vector<int32_t> * moved, std::string * err) {
         GGML_UNUSED(to_host);
         GGML_UNUSED(layers);
         GGML_UNUSED(before_first_move);
         if (n_hit) {
             *n_hit = 0;
+        }
+        if (moved) {
+            moved->clear();
         }
         if (err) {
             *err = "this memory type has no KV tiers";

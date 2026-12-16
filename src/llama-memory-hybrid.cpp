@@ -214,8 +214,8 @@ bool llama_memory_hybrid::can_relocate(std::string * why) const {
     return mem_attn->can_relocate(why);
 }
 
-int32_t llama_memory_hybrid::relocate(bool to_host, const std::vector<int32_t> & layers, const std::function<void()> & before_first_move, uint32_t * n_hit, std::string * err) {
-    return mem_attn->relocate(to_host, layers, before_first_move, n_hit, err);
+int32_t llama_memory_hybrid::relocate(bool to_host, const std::vector<int32_t> & layers, const std::function<void()> & before_first_move, uint32_t * n_hit, std::vector<int32_t> * moved, std::string * err) {
+    return mem_attn->relocate(to_host, layers, before_first_move, n_hit, moved, err);
 }
 
 void llama_memory_hybrid::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {

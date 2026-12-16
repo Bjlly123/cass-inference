@@ -76,6 +76,7 @@ struct cfg_t {
     llama_flash_attn_type fa = LLAMA_FLASH_ATTN_TYPE_AUTO;
     bool              multi_layer = false; // the model has at least two layers with a KV cache: the failure steps that need a second layer are asserted
     bool              tiers = true;        // the memory type supports tiers (an iSWA cache does not: the calls are refused)
+    bool              indexer = false;     // the memory has an indexer cache next to the attention cache
 };
 
 static llama_context_ptr make_ctx(llama_model * model, const cfg_t & cfg, uint32_t n_ctx) {
@@ -225,6 +226,7 @@ static void test_model(const std::string & dir, const cfg_t & cfg) {
 
     CHECK(jbool(info_of(t.get()), "enabled"));
     const long long n_layers = jnum(info_of(t.get()), "layers");
+    if (g_verbose) { fprintf(stderr, "[%s] %s\n", cfg.name, info_of(t.get()).c_str()); }
     CHECK(n_layers >= 1);
     CHECK(!cfg.multi_layer || n_layers >= 2);
     const long long dev_bytes_all = jnum(info_of(t.get()), "device_bytes");
@@ -370,7 +372,7 @@ static void test_model(const std::string & dir, const cfg_t & cfg) {
             const bool must_refuse = strstr(hook, ":0") != nullptr || lh >= 3;
             int dr = 0;
             const auto lg = decode_step(t.get(), steps[s_done], &dr);
-            CHECK(!must_refuse || (dr != 0 && lg.empty()));
+            CHECK(!must_refuse || (dr == LLAMA_KV_TIER_REFUSED && lg.empty()));   // the distinct status: nothing was processed, the caller keeps its sequences
             if (!must_refuse && dr == 0) {
                 s_done++; // it restored the rest and ran: the step is done, compare it
                 CHECK(same_bits(lg, ref_logits[s_done - 1]));
@@ -395,6 +397,80 @@ static void test_model(const std::string & dir, const cfg_t & cfg) {
         run_step();
         CHECK(jnum(info_of(t.get()), "layers_host") == 0);
         CHECK(seq_state(t.get()) == ref_state[s_done - 1]);
+    }
+
+    // 8. the fixes of the review
+    {
+        // on-device checkpoints are refused while a layer is on the host tier, and a relocation drops them (their chunks were made of tensors that are replaced)
+        const llama_state_seq_flags dev = LLAMA_STATE_SEQ_FLAGS_ON_DEVICE;
+        const size_t ck_size = llama_state_seq_get_size_ext(t.get(), 0, dev);
+        std::vector<uint8_t> ck(ck_size ? ck_size : 1);
+        const size_t ck_w = llama_state_seq_get_data_ext(t.get(), ck.data(), ck_size, 0, dev);
+        if (ck_w > 0) {
+            CHECK(llama_state_seq_set_data_ext(t.get(), ck.data(), ck_w, 0, dev) > 0);   // nothing moved: it loads
+            CHECK(state_is_ref());
+            CHECK(llama_kv_relocate(t.get(), LLAMA_KV_TIER_HOST, nullptr, 0) == 1);
+            CHECK(llama_state_seq_get_data_ext(t.get(), ck.data(), ck_size, 0, dev) == 0);
+            CHECK(llama_state_seq_set_data_ext(t.get(), ck.data(), ck_w, 0, dev) == 0);
+            CHECK(llama_kv_relocate(t.get(), LLAMA_KV_TIER_DEVICE, nullptr, 0) == 1);
+            CHECK(llama_state_seq_set_data_ext(t.get(), ck.data(), ck_w, 0, dev) == 0);   // dropped by the relocation, not read from freed tensors
+            const size_t w2 = llama_state_seq_get_data_ext(t.get(), ck.data(), ck_size, 0, dev);
+            CHECK(w2 > 0 && llama_state_seq_set_data_ext(t.get(), ck.data(), w2, 0, dev) > 0);
+            CHECK(state_is_ref());
+        }
+
+        // a layer that was parked before is not touched by the rollback of a request that fails: only what that call moved goes back
+        if (cfg.multi_layer) {
+            const int32_t a = 0;
+            CHECK(llama_kv_relocate(t.get(), LLAMA_KV_TIER_HOST, &a, 1) == 1);
+            const long long parked = jnum(info_of(t.get()), "layers_host");
+            set_env("LLAMA_KV_RELOCATE_FAIL", "alloc:0");
+            const int r = llama_kv_relocate(t.get(), LLAMA_KV_TIER_HOST, nullptr, 0);
+            set_env("LLAMA_KV_RELOCATE_FAIL", nullptr);
+            std::string inf = info_of(t.get());
+            if (g_verbose) { fprintf(stderr, "r=%d parked=%lld %s\n", r, parked, inf.c_str()); }
+            CHECK(r == -1);
+            CHECK(jnum(inf, "layers_host") == parked && parked >= 1);
+            CHECK(inf.find("\"last_layers\":[]") != std::string::npos);
+            CHECK(state_is_ref());
+            // a successful call reports the layers that it moved
+            CHECK(llama_kv_relocate(t.get(), LLAMA_KV_TIER_HOST, nullptr, 0) == 1);
+            CHECK(info_of(t.get()).find("\"last_layers\":[]") == std::string::npos);
+            CHECK(llama_kv_relocate(t.get(), LLAMA_KV_TIER_DEVICE, nullptr, 0) == 1);
+            CHECK(jnum(info_of(t.get()), "layers_host") == 0);
+        }
+
+        // the indexer cache fails after the attention cache moved: put back (-1); and when the error handling itself throws, the guard follows the state (-2, the decode restores first)
+        if (cfg.indexer) {
+            set_env("LLAMA_KV_RELOCATE_FAIL", "alloc:0");
+            set_env("LLAMA_KV_RELOCATE_FAIL_ONLY", "indexer");
+            const int r1 = llama_kv_relocate(t.get(), LLAMA_KV_TIER_HOST, nullptr, 0);
+            if (g_verbose) { fprintf(stderr, "idx r1=%d %s\n", r1, info_of(t.get()).c_str()); }
+            CHECK(r1 == -1 && jnum(info_of(t.get()), "layers_host") == 0);
+            set_env("LLAMA_KV_RELOCATE_THROW", "1");
+            const int r2 = llama_kv_relocate(t.get(), LLAMA_KV_TIER_HOST, nullptr, 0);
+            set_env("LLAMA_KV_RELOCATE_THROW", nullptr);
+            set_env("LLAMA_KV_RELOCATE_FAIL", nullptr);
+            set_env("LLAMA_KV_RELOCATE_FAIL_ONLY", nullptr);
+            CHECK(r2 == -2 && jbool(info_of(t.get()), "on_host") && jnum(info_of(t.get()), "layers_host") > 0);
+            run_step();   // the decode restores the attention cache first: same logits as the reference
+            CHECK(jnum(info_of(t.get()), "layers_host") == 0);
+        }
+
+        // the compute buffers cannot be reserved after a demand restore: a distinct, recoverable status, nothing processed, and the next decode reserves again
+        {
+            CHECK(llama_kv_relocate(t.get(), LLAMA_KV_TIER_HOST, nullptr, 0) == 1);
+            const long long failed0 = jnum(info_of(t.get()), "failed");
+            set_env("LLAMA_KV_RELOCATE_FAIL", "reserve");
+            int dr = 0;
+            const auto lg = decode_step(t.get(), steps[s_done], &dr);
+            set_env("LLAMA_KV_RELOCATE_FAIL", nullptr);
+            CHECK(dr == LLAMA_KV_TIER_REFUSED && lg.empty());
+            CHECK(jnum(info_of(t.get()), "failed") == failed0 + 1);
+            CHECK(seq_state(t.get()) == ref_state[s_done - 1]);
+            run_step();
+            CHECK(jnum(info_of(t.get()), "layers_host") == 0);
+        }
     }
 
     // 6. the context resize restores first (the state is copied from the device buffers) and goes on from the same state
@@ -479,7 +555,7 @@ int main(int argc, char ** argv) {
         { "llama MoE",                  "llama-moe.gguf",    GGML_TYPE_F16,  GGML_TYPE_F16,  LLAMA_FLASH_ATTN_TYPE_AUTO,     true },
         { "qwen35 dense (hybrid)",      "qwen35-dense.gguf" },
         { "qwen35moe (hybrid)",         "qwen35moe-moe.gguf" },
-        { "qwen4exp (hybrid + indexer)","qwen4exp-moe.gguf" },
+        { "qwen4exp (hybrid + indexer)","qwen4exp-moe.gguf", GGML_TYPE_F16, GGML_TYPE_F16, LLAMA_FLASH_ATTN_TYPE_AUTO, false, true, true },
         { "jamba (hybrid)",             "jamba-dense.gguf" },
         { "gemma3 (iSWA)",              "gemma3-dense.gguf", GGML_TYPE_F16,  GGML_TYPE_F16,  LLAMA_FLASH_ATTN_TYPE_AUTO,     false, false },
     };
