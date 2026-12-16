@@ -11,7 +11,8 @@ With direct I/O (`LLAMA_MOE_CACHE_DIRECT_IO`, chosen automatically when the unpi
 ```
 LLAMA_MOE_HOST_TIER_MIB=12288          tier of 12 GiB of host memory (allocated once, never grows)
 LLAMA_MOE_HOST_TIER_POLICY=lru|fill    lru (default): the least recently used expert is replaced; fill: nothing is replaced, the tier keeps what it filled first
-LLAMA_MOE_HOST_TIER_VERIFY=1           compare every expert taken from the tier with the model mapping before it is uploaded (slow, for tests)
+LLAMA_MOE_HOST_TIER_VERIFY=1           compare every expert admitted to the tier and every expert taken from it with the model mapping (slow, for tests); LLAMA_MOE_PREFILL_READAHEAD_VERIFY=1 turns it on too
+                                       a mismatch counts verify_bad, drops the tier's content and stops its use (the tier is disabled for the model)
 ```
 
 It needs direct I/O to be on for the experts (the log line `reading the uploaded experts with direct I/O` appears); otherwise it logs `no host expert tier` and does nothing (then the page cache plays that role). It is counted in host memory, not device memory: size it with the free RAM in mind (the process also pins the read-ahead arenas and the slots, see `moe-cache` documentation). The memory plan reads the bytes from `llama_moe_cache::host_tier_bytes()`; the tier is not in `memory_breakdown()`.
@@ -25,6 +26,8 @@ Log at creation: `host expert tier: N MiB of host memory (P pages of 32 KiB), LR
 - Use: the copy of a large ubatch (`sched_copy_experts`) and the decode miss path ask the tier before they read. An expert that the tier holds is copied into a pinned staging slot by the read threads (a host memcpy) and uploaded from the slot, exactly as a read expert is: one copy to the slot, one upload, no read of the SSD. The read-ahead leaves these experts out of its extents (as it does for the device cache) and pins them until the tensor is copied, so that the plan and the copy agree.
 - Eviction: LRU among the entries that are not pinned. An entry that is being copied is pinned. If every entry is pinned, or the policy is `fill`, an expert that does not fit is simply not admitted. The tier never exceeds its capacity.
 - Not in the bound: the tier's own bookkeeping (about 0.15 % of its size: the page chain and one entry record per page) and the 64 MiB of slots, which exist without the tier.
+- The tier belongs to the model and is created once, under a lock: its size, policy and verification are those of the first context that asks; a second context with other values logs it and uses the tier as it is.
+- Without `LLAMA_MOE_HOST_TIER_MIB` the report has no `host_tier` object and no `*_tier` keys (only the additive `reads` object).
 - The tier belongs to the model: a resize of the expert cache keeps it and its content (the new cache re-reads the seed from it).
 - Bytes are exact: the tier stores what the reader read and returns the same bytes; `LLAMA_MOE_HOST_TIER_VERIFY=1` checks that against the mapping. A read that fails admits nothing and disables direct I/O exactly as before.
 

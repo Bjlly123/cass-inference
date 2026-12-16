@@ -220,7 +220,7 @@ inline std::string llama_moe_stats_rate(double r) {
 
 // the counters as JSON: integers, and rates as fractions with 4 decimals
 // per layer hit rates are summarized (the layers that were used, the lowest, the mean and the highest, the three worst layers)
-inline void llama_moe_stats_phase_json(std::string & json, const llama_moe_phase_stats & p) {
+inline void llama_moe_stats_phase_json(std::string & json, const llama_moe_phase_stats & p, bool with_tier = false) {
     auto u = [&](const char * k, uint64_t v) {
         json += "\"";
         json += k;
@@ -236,7 +236,9 @@ inline void llama_moe_stats_phase_json(std::string & json, const llama_moe_phase
     u("uploads_direct", p.n_direct); u("bytes_direct", p.bytes_direct);
     u("uploads_mmap", p.n_mmap);     u("bytes_mmap", p.bytes_mmap);
     u("uploads_staged", p.n_staged); u("bytes_staged", p.bytes_staged);
-    u("uploads_tier", p.n_tier);     u("bytes_tier", p.bytes_tier);
+    if (with_tier) {
+        u("uploads_tier", p.n_tier); u("bytes_tier", p.bytes_tier); // only with a host tier: without one the keys of the report are those of v0.4 (plus "reads")
+    }
     u("ssd_reads", p.n_ssd_reads);   u("ssd_read_bytes", p.bytes_ssd_read);
     u("readahead_planned_bytes", p.bytes_ra_planned);
     u("readahead_used_bytes", p.bytes_ra_used);
@@ -287,7 +289,9 @@ inline void llama_moe_stats_reads_json(std::string & json, const llama_moe_stats
         json += ",\"read_unused_readahead\":" + std::to_string(p.read_unused_readahead);
         json += ",\"read_padding_align\":" + std::to_string(p.read_padding_align);
         json += ",\"read_cancelled\":" + std::to_string(p.read_cancelled);
-        json += ",\"host_tier_hit_bytes\":" + std::to_string(p.bytes_tier);
+        if (s.host_tier.present) {
+            json += ",\"host_tier_hit_bytes\":" + std::to_string(p.bytes_tier);
+        }
         json += "}";
     };
     json += ",\"reads\":{";
@@ -296,8 +300,10 @@ inline void llama_moe_stats_reads_json(std::string & json, const llama_moe_stats
     phase("decode", s.decode);
     json += ",";
     phase("seed", s.seed);
-    json += ",\"host_tier_fill_bytes\":" + std::to_string(s.host_tier.fill_bytes);
-    json += ",\"host_tier_evict_bytes\":" + std::to_string(s.host_tier.evict_bytes);
+    if (s.host_tier.present) {
+        json += ",\"host_tier_fill_bytes\":" + std::to_string(s.host_tier.fill_bytes);
+        json += ",\"host_tier_evict_bytes\":" + std::to_string(s.host_tier.evict_bytes);
+    }
     json += "}";
 }
 
@@ -325,9 +331,9 @@ inline std::string llama_moe_stats_json(const llama_moe_stats & s) {
     json += ",\"cache_resizes\":" + std::to_string(s.n_cache_resizes);
     json += ",\"context_resizes\":" + std::to_string(s.n_ctx_resizes);
     json += ",\"prompt\":{";
-    llama_moe_stats_phase_json(json, s.prompt);
+    llama_moe_stats_phase_json(json, s.prompt, s.host_tier.present);
     json += "},\"decode\":{";
-    llama_moe_stats_phase_json(json, s.decode);
+    llama_moe_stats_phase_json(json, s.decode, s.host_tier.present);
     json += "}";
     llama_moe_stats_reads_json(json, s);
     llama_moe_stats_host_tier_json(json, s.host_tier);

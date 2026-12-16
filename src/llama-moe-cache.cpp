@@ -753,7 +753,11 @@ struct moe_cache_reader {
                 res = read_piece(p);
                 // the experts that the read holds entirely go to the tier, before the slot can be reused (the upload from it is not issued before the piece is marked read)
                 if (res && tier != nullptr && p.src != nullptr) {
-                    admit_span(tier, p.src, p.buf + p.skew, p.n);
+                    try {
+                        admit_span(tier, p.src, p.buf + p.skew, p.n);
+                    } catch (...) {
+                        // no room in memory for the bookkeeping: the experts are uploaded, not kept
+                    }
                 }
             }
             lock.lock();
@@ -768,6 +772,12 @@ struct moe_cache_reader {
         const size_t n_exp = tier->whole_experts(src, n, first);
         for (size_t k = 0; k < n_exp; ++k) {
             const uint8_t * a = first.addr + k*first.size;
+            if (tier->verify && memcmp(data + (a - src), a, first.size) != 0) {
+                // what was read is not what the mapping holds: nothing from this file is kept, and what is kept of it is dropped
+                tier->count_verify_bad();
+                tier->disable();
+                return;
+            }
             tier->admit(a, data + (a - src), first.size);
         }
     }
@@ -777,11 +787,14 @@ struct moe_cache_reader {
         size_t off = 0;
         for (uint32_t k = 0; k < p.n_parts; ++k) {
             const tier_part & t = tier_parts[p.part0 + k];
-            tier->read(t.handle, p.buf + off, 0, t.size);
+            if (!tier->read(t.handle, p.buf + off, 0, t.size)) {
+                return false; // not a pinned entry of this size: the piece is uploaded from the mapping
+            }
             off += t.size;
         }
         if (tier->verify && memcmp(p.buf, p.src, off) != 0) {
             tier->count_verify_bad();
+            tier->disable();
             LLAMA_LOG_ERROR("%s: the bytes of the host tier differ from the mapping, uploading from the mapping\n", __func__);
             return false;
         }
@@ -802,27 +815,51 @@ struct moe_cache_reader {
     // owned here, not by the read-ahead, so that tearing the read-ahead down cannot forget a rejection; used only by the thread that issues the uploads
     std::unordered_set<const file *> bad_files;
 
-    // the ranges of experts that the host tier holds (tier_h) are uploaded from it, the others as below; the entries are released when the upload is over
-    void upload(ggml_backend_t backend, const std::vector<range> & all_ranges) {
+    // a file whose bytes differ from its mapping: nothing is staged from it, and the host tier (which may hold bytes of it) is dropped and no longer used
+    void reject_file(const file * f) {
+        bad_files.insert(f);
+        if (tier != nullptr) {
+            tier->disable();
+        }
+    }
+
+    // the ranges of experts that the host tier holds (tier_h) are uploaded from it, the others as below
+    // the pins of the tier entries of the ranges belong to this call from its start to its end, whichever way it ends: they are released here and tier_h is cleared,
+    // so that the caller, which may hold the ranges afterwards, cannot release them again
+    void upload(ggml_backend_t backend, std::vector<range> & all_ranges) {
         if (tier == nullptr) {
             upload_impl(backend, all_ranges, nullptr);
             return;
         }
+        struct unpin {
+            llama_moe_host_tier * tier;
+            std::vector<range> & ranges;
+            ~unpin() {
+                for (range & r : ranges) {
+                    if (r.tier_h != llama_moe_host_tier::none) {
+                        tier->release(r.tier_h);
+                        r.tier_h = llama_moe_host_tier::none;
+                    }
+                }
+            }
+        } guard{ tier, all_ranges };
+        size_t n_hits = 0;
+        for (const range & r : all_ranges) {
+            n_hits += r.tier_h != llama_moe_host_tier::none;
+        }
+        if (n_hits == 0) {
+            upload_impl(backend, all_ranges, nullptr);
+            return;
+        }
+        // copies of the ranges (the pins stay with all_ranges)
         std::vector<range> plain;
         std::vector<range> hits;
+        plain.reserve(all_ranges.size() - n_hits);
+        hits.reserve(n_hits);
         for (const range & r : all_ranges) {
             (r.tier_h != llama_moe_host_tier::none ? hits : plain).push_back(r);
         }
-        struct unpin {
-            llama_moe_host_tier * tier;
-            std::vector<range> & hits;
-            ~unpin() {
-                for (const range & r : hits) {
-                    tier->release(r.tier_h);
-                }
-            }
-        } guard{ tier, hits };
-        upload_impl(backend, hits.empty() ? all_ranges : plain, &hits);
+        upload_impl(backend, plain, &hits);
     }
 
     // the ranges outside of the mappings with direct I/O are uploaded from their source
@@ -908,6 +945,16 @@ struct moe_cache_reader {
             tier_parts.reserve(hits->size());
             for (size_t i = 0; i < hits->size(); ) {
                 const range & r0 = (*hits)[i];
+                if (const file * f = find(r0.src, r0.size); f != nullptr && bad_files.count(f) > 0) {
+                    // a file that was found to differ from its mapping: the queued hits of it come from the mapping
+                    ggml_backend_tensor_set_async(backend, r0.dst, r0.src, r0.offs, r0.size);
+                    if (pf) {
+                        prof->bytes_mmap += r0.size;
+                        prof->n_mmap++;
+                    }
+                    i++;
+                    continue;
+                }
                 size_t total = 0;
                 size_t j = i;
                 while (j < hits->size() && total + (*hits)[j].size <= slot_size) {
@@ -1004,9 +1051,9 @@ struct moe_cache_reader {
                         prof->bytes_direct += p.n;
                         prof->n_direct++;
                         prof->n_ssd_reads++;
-                        prof->bytes_ssd_read += p.size;
+                        prof->bytes_ssd_read += p.n_need; // what the read returned, not its aligned size (they differ at the end of a file)
                         prof->read_used += p.n;
-                        prof->read_padding_align += p.size - p.n;
+                        prof->read_padding_align += p.n_need - p.n;
                     }
                 }
             } else {
@@ -1253,14 +1300,24 @@ struct moe_cache_readahead {
             j->state[i] = res ? 1 : 2;
             std::vector<admit_item> adm; // the experts that this read completed
             if (res && tier != nullptr && !j->adm.empty()) {
-                collect_admit(*j, i, adm);
+                try {
+                    collect_admit(*j, i, adm);
+                } catch (...) {
+                    adm.clear(); // no memory for the list: these experts are not kept
+                }
             }
             if (!adm.empty()) {
                 // the job is not released before this piece is counted as done: the arena stays as it is while the experts are copied out of it
                 cv_done.notify_all();
                 lock.unlock();
                 for (const admit_item & a : adm) {
-                    tier->admit(a.addr, a.data, a.size);
+                    if (tier->verify && memcmp(a.data, a.addr, a.size) != 0) {
+                        // what was read is not what the mapping holds: nothing is kept, and what is kept is dropped
+                        tier->count_verify_bad();
+                        tier->disable();
+                        break;
+                    }
+                    tier->admit(a.addr, a.data, a.size); // does not throw
                 }
                 lock.lock();
             }
@@ -1855,7 +1912,7 @@ struct moe_cache_readahead {
                     n_bad++;
                     LLAMA_LOG_ERROR("%s: the transit bytes of %s differ from the mapping at offset %zu, size %zu, uploading from the mapping and no longer staging this file\n", __func__, j.w->name, dst_off, n);
                     if (const moe_cache_reader::file * f = rd.find(r.src, r.size)) {
-                        rd.bad_files.insert(f);
+                        rd.reject_file(f);
                     }
                     ggml_backend_tensor_set_async(be, r.dst, r.src + (lo - a), dst_off, n);
                     if (prof) {
@@ -1931,7 +1988,7 @@ struct moe_cache_readahead {
                 n_bad++;
                 LLAMA_LOG_ERROR("%s: the staged bytes of %s differ from the mapping at offset %zu, size %zu, uploading from the mapping and no longer staging this file\n", __func__, j.w->name, r.offs, r.size);
                 if (const moe_cache_reader::file * f = rd.find(r.src, r.size)) {
-                    rd.bad_files.insert(f);
+                    rd.reject_file(f);
                 }
                 ggml_backend_tensor_set_async(be, r.dst, r.src, r.offs, r.size);
                 if (prof) {
@@ -2072,7 +2129,7 @@ struct moe_cache_readahead {
                     if (j.state[i] != 1) {
                         continue;
                     }
-                    const size_t sz = j.pieces[i].size;
+                    const size_t sz = j.pieces[i].n_need; // the bytes that the read returned: a read at the end of the file returns less than the aligned size
                     const size_t lo = (i - rn.piece0)*moe_cache_reader::slot_size; // of the piece in the aligned read of the run
                     const size_t a  = std::max(lo, rn.skew);
                     const size_t b  = std::min(lo + sz, rn.skew + rn.len);
@@ -2970,27 +3027,39 @@ struct llama_moe_cache::impl {
             return;
         }
         const size_t bytes = (size_t) mib*1024*1024;
-        std::shared_ptr<llama_moe_host_tier> t = model.moe_host_tier;
-        if (!t || !t->ok() || t->capacity() != bytes/llama_moe_host_tier::page_size*llama_moe_host_tier::page_size) {
-            t = std::make_shared<llama_moe_host_tier>(bytes);
-            if (!t->ok()) {
-                LLAMA_LOG_WARN("%s: no host expert tier, %lld MiB of host memory could not be allocated\n", __func__, mib);
-                tier_ok.clear();
-                return;
-            }
-            model.moe_host_tier = t;
-        }
-        for (const ggml_tensor * w : tier_ok) {
-            if (!t->add_region((const uint8_t *) w->data, (size_t) w->ne[2], w->nb[2])) {
-                LLAMA_LOG_WARN("%s: a region of experts of %s overlaps another, it does not use the host tier\n", __func__, w->name);
-            }
-        }
+        // the tier of a model is created once and published under a mutex; its size, policy and verification are fixed by the context that creates it,
+        // another context that asks for something else gets the tier as it is (and says so)
         const char * env_verify = getenv("LLAMA_MOE_HOST_TIER_VERIFY");
-        t->verify = env_verify != nullptr && atoi(env_verify) != 0;
+        const char * env_ra_verify = getenv("LLAMA_MOE_PREFILL_READAHEAD_VERIFY");
+        // the read-ahead verification rejects a file whose reads differ from the mapping: with it, what is admitted is compared with the mapping first
+        const bool verify = (env_verify != nullptr && atoi(env_verify) != 0) || (env_ra_verify != nullptr && atoi(env_ra_verify) != 0);
         // LLAMA_MOE_HOST_TIER_POLICY: lru (default) replaces the least recently used expert; fill never replaces: a prefill walks the layers in order, so a tier
         // that is smaller than what a batch reads is emptied by the LRU before the next batch comes back to a layer (it hits nothing), while fill keeps a fixed part of it
         const char * env_policy = getenv("LLAMA_MOE_HOST_TIER_POLICY");
-        t->evicting = !(env_policy != nullptr && strcmp(env_policy, "fill") == 0);
+        const bool lru = !(env_policy != nullptr && strcmp(env_policy, "fill") == 0);
+        static std::mutex tier_mutex;
+        std::shared_ptr<llama_moe_host_tier> t;
+        {
+            std::lock_guard<std::mutex> lock(tier_mutex);
+            t = model.moe_host_tier;
+            if (!t) {
+                t = std::make_shared<llama_moe_host_tier>(bytes, lru, verify);
+                if (!t->ok()) {
+                    LLAMA_LOG_WARN("%s: no host expert tier, %lld MiB of host memory could not be allocated\n", __func__, mib);
+                    tier_ok.clear();
+                    return;
+                }
+                model.moe_host_tier = t;
+            } else if (t->capacity() != bytes/llama_moe_host_tier::page_size*llama_moe_host_tier::page_size || t->evicting != lru || t->verify != verify) {
+                LLAMA_LOG_WARN("%s: this model already has a host expert tier of %.0f MiB (%s%s), it is kept as it is\n", __func__,
+                    t->capacity()/1024.0/1024.0, t->evicting ? "LRU" : "fill", t->verify ? ", verify" : "");
+            }
+            for (const ggml_tensor * w : tier_ok) {
+                if (!t->add_region((const uint8_t *) w->data, (size_t) w->ne[2], w->nb[2])) {
+                    LLAMA_LOG_WARN("%s: a region of experts of %s overlaps another, it does not use the host tier\n", __func__, w->name);
+                }
+            }
+        }
         host_tier = t;
         reader->tier = t.get();
         LLAMA_LOG_INFO("%s: host expert tier: %.0f MiB of host memory (%zu pages of %zu KiB), %s, for %zu expert tensors (%.2f GiB of experts read with direct I/O)%s\n", __func__,
@@ -3009,7 +3078,7 @@ struct llama_moe_cache::impl {
         const moe_cache_readahead::job * j = use_plan && ra && ra->cur != nullptr && ra->cur->w == w && ra->cur->tier_planned ? ra->cur : nullptr;
         if (j != nullptr) {
             const auto it = std::lower_bound(j->tier_plan.begin(), j->tier_plan.end(), e, [](const std::pair<int64_t, uint32_t> & a, int64_t x) { return a.first < x; });
-            if (it != j->tier_plan.end() && it->first == e) {
+            if (it != j->tier_plan.end() && it->first == e && !host_tier->is_disabled()) {
                 h = it->second;
                 host_tier->pin_again(h);
             }
@@ -3022,6 +3091,17 @@ struct llama_moe_cache::impl {
             host_tier->count_miss();
         }
         return h;
+    }
+
+    // queues a range that holds a pin on a tier entry (tier_take): from here the pin is owned by uploads, which the upload or drop_uploads releases;
+    // if the queue cannot grow the pin is released here
+    void queue_hit(const moe_cache_reader::range & r) {
+        try {
+            uploads.push_back(r);
+        } catch (...) {
+            host_tier->release(r.tier_h);
+            throw;
+        }
     }
 
     // the experts from e on that the tier holds and the device cache does not, queued as ranges that the reader uploads from the tier; how many
@@ -3039,7 +3119,7 @@ struct llama_moe_cache::impl {
             if (h == llama_moe_host_tier::none) {
                 break;
             }
-            uploads.push_back({ dst, (size_t) (e + n)*es, (const uint8_t *) w->data + (size_t) (e + n)*es, es, h });
+            queue_hit({ dst, (size_t) (e + n)*es, (const uint8_t *) w->data + (size_t) (e + n)*es, es, h });
         }
         return n;
     }
@@ -3574,9 +3654,15 @@ struct llama_moe_cache::impl {
             th.assign(n_expert, llama_moe_host_tier::none);
             for (int64_t e = 0; e < n_expert; ++e) {
                 if (is_used(e) && cached_run(b, backend, e, e) == 0) {
-                    th[e] = host_tier->acquire(data + e*expert_size, expert_size);
-                    if (th[e] != llama_moe_host_tier::none) {
-                        plan->emplace_back(e, th[e]);
+                    const uint32_t h = host_tier->acquire(data + e*expert_size, expert_size);
+                    if (h != llama_moe_host_tier::none) {
+                        try {
+                            plan->emplace_back(e, h);
+                        } catch (...) {
+                            host_tier->release(h); // the plan owns the pins that it lists
+                            throw;
+                        }
+                        th[e] = h;
                     }
                 }
             }
@@ -4144,7 +4230,7 @@ struct llama_moe_cache::impl {
                         const uint32_t h = tier_take(w, fl[i].expert + (int64_t) k, true, false);
                         if (h != llama_moe_host_tier::none) {
                             flush_miss();
-                            uploads.push_back({ bank, (fl[i].slot + k)*expert_size, src + k*expert_size, expert_size, h });
+                            queue_hit({ bank, (fl[i].slot + k)*expert_size, src + k*expert_size, expert_size, h });
                         } else {
                             if (miss_n == 0) {
                                 miss_k = k;

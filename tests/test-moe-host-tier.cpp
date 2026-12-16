@@ -426,8 +426,7 @@ static void test_fill_policy() {
     const size_t es = 4*tier_t::page_size;
     const auto file = make_file(40*es);
     auto at = [&](int e) { return file.data() + (size_t) e*es; };
-    tier_t lru(10*es), fill(10*es);
-    fill.evicting = false;
+    tier_t lru(10*es), fill(10*es, false);
     int hits[2] = { 0, 0 };
     for (int pass = 0; pass < 3; ++pass) {
         for (int e = 0; e < 40; ++e) { // a scan of 40 experts through a tier of 10
@@ -451,6 +450,54 @@ static void test_fill_policy() {
     }
 }
 
+// spans, handles and sizes that are not valid: refused, nothing wraps
+static void test_bounds() {
+    const size_t es = tier_t::page_size;           // one page: a read at its last byte must not follow the page chain past the end
+    const auto file = make_file(8*es);
+    tier_t t(4*es);
+    CHECK(t.admit(file.data(), file.data(), es));
+    const uint32_t h = t.acquire(file.data(), es);
+    CHECK(h != tier_t::none);
+    uint8_t out[16] = {};
+    CHECK(t.read(h, out, es - 1, 1) && out[0] == file[es - 1]);
+    CHECK(!t.read(h, out, es - 1, 2));              // two bytes from the last byte
+    CHECK(!t.read(h, out, es, 1) && !t.read(h, out, es + 5, 0));
+    CHECK(!t.read(h, out, (size_t) -1, 2));         // offset + n would wrap
+    CHECK(t.read(h, out, es, 0) );                  // an empty span at the end is fine
+    CHECK(!t.read(tier_t::none, out, 0, 1) && !t.read(1000000, out, 0, 1));
+    CHECK(!t.read(1, out, 0, 1));                   // not an entry
+    t.release(h);
+    CHECK(!t.read(h, out, 0, 1));                   // no longer pinned
+    t.release(h);                                   // a release without a pin changes nothing
+    t.release(tier_t::none);
+    // an oversized admission does not wrap the page count
+    CHECK(!t.admit(file.data() + es, file.data(), (size_t) -1));
+    CHECK(!t.admit(file.data() + es, file.data(), (size_t) -1 - 100));
+    CHECK(!t.admit(file.data() + es, file.data(), 5*es));
+    CHECK(t.pages_in_use() == 1 && t.stats().entries == 1);
+}
+
+// a tier that is disabled (a file was found to differ from its mapping) serves and admits nothing, and drops what it holds as the pins go
+static void test_disable() {
+    const size_t es = 2*tier_t::page_size;
+    const auto file = make_file(10*es);
+    tier_t t(6*es);
+    for (int e = 0; e < 4; ++e) {
+        CHECK(t.admit(file.data() + e*es, file.data() + e*es, es));
+    }
+    const uint32_t h = t.acquire(file.data(), es);
+    CHECK(h != tier_t::none);
+    t.disable();
+    CHECK(t.is_disabled());
+    CHECK(t.stats().entries == 1 && t.pages_in_use() == 2);       // the pinned one stays until released
+    CHECK(t.acquire(file.data() + es, es) == tier_t::none && t.acquire(file.data(), es) == tier_t::none);
+    CHECK(!t.admit(file.data() + 5*es, file.data() + 5*es, es));
+    uint8_t out[8];
+    CHECK(t.read(h, out, 0, 8) && memcmp(out, file.data(), 8) == 0); // the copy in progress is still valid
+    t.release(h);
+    CHECK(t.stats().entries == 0 && t.pages_in_use() == 0);
+}
+
 static void test_off() {
     tier_t t(100); // less than a page: no memory, nothing is admitted or found
     CHECK(!t.ok() && t.capacity() == 0);
@@ -467,6 +514,8 @@ int main() {
     test_read_path();
     test_threads();
     test_fill_policy();
+    test_bounds();
+    test_disable();
     test_off();
     if (n_failed == 0) {
         printf("test-moe-host-tier: ok\n");

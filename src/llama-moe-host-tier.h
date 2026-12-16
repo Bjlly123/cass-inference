@@ -28,7 +28,8 @@ public:
     static constexpr uint32_t none      = UINT32_MAX; // no entry
 
     // the tier holds at most capacity_bytes rounded down to whole pages; ok() is false if the memory could not be had (nothing is then admitted or found)
-    explicit llama_moe_host_tier(size_t capacity_bytes) {
+    // the policy and the verification are fixed at construction: read by the read threads without a lock
+    explicit llama_moe_host_tier(size_t capacity_bytes, bool evict_lru = true, bool verify_bytes = false) : verify(verify_bytes), evicting(evict_lru) {
         n_pages = capacity_bytes/page_size;
         if (n_pages == 0 || n_pages >= (size_t) none) {
             n_pages = 0;
@@ -45,6 +46,7 @@ public:
         }
         free_head = 0;
         n_free    = n_pages;
+        free_entries.reserve(n_pages); // an eviction never allocates
         entries.reset(new entry[n_pages]); // an entry has at least one page: fixed, so that the lock-free read of a pinned entry never sees a reallocation
     }
 
@@ -138,7 +140,7 @@ public:
     uint32_t acquire(const uint8_t * addr, size_t size) {
         std::lock_guard<std::mutex> lock(mutex);
         const auto it = map.find(key_of(addr));
-        if (it == map.end() || entries[it->second].state != ready || entries[it->second].size != size) {
+        if (disabled || it == map.end() || entries[it->second].state != ready || entries[it->second].size != size) {
             return none;
         }
         entry & e = entries[it->second];
@@ -151,15 +153,42 @@ public:
     // one more pin on an entry that is pinned
     void pin_again(uint32_t h) {
         std::lock_guard<std::mutex> lock(mutex);
-        entries[h].pins++;
+        if (h < n_pages) {
+            entries[h].pins++;
+        }
     }
 
     void release(uint32_t h) {
         std::lock_guard<std::mutex> lock(mutex);
+        if (h >= n_pages) {
+            return;
+        }
         entry & e = entries[h];
         if (e.pins > 0) {
             e.pins--;
         }
+        if (disabled && e.pins == 0 && e.state == ready) {
+            evict(h);
+        }
+    }
+
+    // no entry is served or admitted any more and what is held is dropped (the pinned entries when their last pin is released): a file of the model was found
+    // to differ from its mapping, or an entry from the tier did
+    void disable() {
+        std::lock_guard<std::mutex> lock(mutex);
+        disabled = true;
+        for (uint32_t v = lru_tail; v != none; ) {
+            const uint32_t prev = entries[v].prev;
+            if (entries[v].pins == 0) {
+                evict(v);
+            }
+            v = prev;
+        }
+    }
+
+    bool is_disabled() const {
+        std::lock_guard<std::mutex> lock(mutex);
+        return disabled;
     }
 
     // a peek: no pin, no change of the order
@@ -169,104 +198,51 @@ public:
         return it != map.end() && entries[it->second].state == ready && entries[it->second].size == size;
     }
 
-    // the bytes [offset, offset + n) of a pinned entry
-    void read(uint32_t h, uint8_t * dst, size_t offset, size_t n) const {
+    // the bytes [offset, offset + n) of a pinned entry; false (nothing is copied) if the handle is not a pinned entry or the span is not inside it
+    bool read(uint32_t h, uint8_t * dst, size_t offset, size_t n) const {
+        if (h >= n_pages) {
+            return false;
+        }
         const entry & e = entries[h]; // pinned: its pages and size do not change
+        if (e.state != ready || e.pins <= 0 || offset > e.size || n > e.size - offset) {
+            return false;
+        }
         uint32_t page = e.first_page;
-        for (size_t skip = offset/page_size; skip > 0; --skip) {
+        for (size_t skip = offset/page_size; skip > 0 && page != none; --skip) {
             page = page_next[page];
         }
         size_t in   = offset % page_size;
         size_t done = 0;
         while (done < n) {
+            if (page == none) {
+                return false;
+            }
             const size_t c = std::min(n - done, page_size - in);
             std::memcpy(dst + done, mem + (size_t) page*page_size + in, c);
             done += c;
             in = 0;
-            if (done < n) {
-                page = page_next[page];
-            }
+            page = page_next[page];
         }
+        return true;
     }
 
     // ---- admissions ----
 
     // puts the expert at addr with these bytes in the tier, evicting the least recently used entries that are not pinned if there is no room
-    // true if it is in the tier afterwards (also if it was already), false if there was no room
-    bool admit(const uint8_t * addr, const uint8_t * src, size_t size) {
-        if (!ok() || size == 0) {
+    // true if it is in the tier afterwards (also if it was already), false if there was no room, the tier is disabled, or an allocation failed (nothing is changed then)
+    bool admit(const uint8_t * addr, const uint8_t * src, size_t size) noexcept {
+        if (!ok() || size == 0 || size > n_pages*page_size) {
+            if (ok() && size != 0) {
+                std::lock_guard<std::mutex> lock(mutex);
+                c_rejected++;
+            }
             return false;
         }
-        const size_t need = (size + page_size - 1)/page_size;
-        uint32_t idx = none;
-        {
-            std::lock_guard<std::mutex> lock(mutex);
-            const auto it = map.find(key_of(addr));
-            if (it != map.end()) {
-                if (entries[it->second].state == ready && entries[it->second].size == size) {
-                    lru_unlink(it->second);
-                    lru_push_front(it->second);
-                    return true;
-                }
-                return false; // being filled by another thread, or the size changed (not the same expert)
-            }
-            if (need > n_pages) {
-                c_rejected++;
-                return false;
-            }
-            while (n_free < need) {
-                if (!evicting) {
-                    c_rejected++; // "fill": the tier keeps what it has
-                    return false;
-                }
-                uint32_t v = lru_tail;
-                while (v != none && entries[v].pins > 0) {
-                    v = entries[v].prev;
-                }
-                if (v == none) {
-                    c_rejected++;
-                    return false;
-                }
-                evict(v);
-            }
-            idx = take_entry();
-            entry & e = entries[idx];
-            e.key   = key_of(addr);
-            e.size  = size;
-            e.state = filling;
-            e.pins  = 0;
-            // the entry takes the first need pages of the chain of the free pages, and keeps them as a chain of its own
-            e.first_page = free_head;
-            uint32_t last = free_head;
-            for (size_t i = 1; i < need; ++i) {
-                last = page_next[last];
-            }
-            free_head = page_next[last];
-            page_next[last] = none;
-            n_free   -= need;
-            e.n_pages = need;
-            map[e.key] = idx;
-            pages_used += need;
+        try {
+            return admit_impl(addr, src, size);
+        } catch (...) {
+            return false;
         }
-        // the entry is in the map but not ready: no lookup finds it, no victim search sees it (it is not in the list)
-        {
-            // the pages of a filling entry are touched by this thread only
-            uint32_t page = entries[idx].first_page;
-            for (size_t i = 0; i < need; ++i) {
-                std::memcpy(mem + (size_t) page*page_size, src + i*page_size, std::min(page_size, size - i*page_size));
-                page = page_next[page];
-            }
-        }
-        {
-            std::lock_guard<std::mutex> lock(mutex);
-            entries[idx].state = ready;
-            lru_push_front(idx);
-            c_fills++;
-            c_fill_bytes += size;
-            bytes_held += size;
-            n_entries++;
-        }
-        return true;
     }
 
     // ---- counters ----
@@ -287,8 +263,8 @@ public:
         c_verify_bad++;
     }
 
-    bool   verify = false;
-    bool   evicting = true; // false: the tier only fills (an expert that does not fit is not admitted, nothing is replaced)
+    const bool verify;   // compare what is admitted and what is taken with the mapping (tests)
+    const bool evicting; // false: the tier only fills (an expert that does not fit is not admitted, nothing is replaced)
 
     // the report: counters since the tier was created or since mark_reset(), capacity and use as they are now
     llama_moe_host_tier_stats stats() const {
@@ -346,6 +322,100 @@ private:
         size_t          expert_size;
     };
 
+    bool admit_impl(const uint8_t * addr, const uint8_t * src, size_t size) {
+        const size_t need = size/page_size + (size % page_size != 0); // no overflow: size <= capacity
+        uint32_t idx = none;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (disabled) {
+                return false;
+            }
+            const auto it = map.find(key_of(addr));
+            if (it != map.end()) {
+                if (entries[it->second].state == ready && entries[it->second].size == size) {
+                    lru_unlink(it->second);
+                    lru_push_front(it->second);
+                    return true;
+                }
+                return false; // being filled by another thread, or the size changed (not the same expert)
+            }
+            // the allocation that can fail is done first, before a page is taken or an entry evicted
+            map.reserve(map.size() + 1);
+            while (n_free < need) {
+                if (!evicting) {
+                    c_rejected++; // "fill": the tier keeps what it has
+                    return false;
+                }
+                uint32_t v = lru_tail;
+                while (v != none && entries[v].pins > 0) {
+                    v = entries[v].prev;
+                }
+                if (v == none) {
+                    c_rejected++;
+                    return false;
+                }
+                evict(v);
+            }
+            idx = take_entry();
+            entry & e = entries[idx];
+            e.key   = key_of(addr);
+            e.size  = size;
+            e.state = filling;
+            e.pins  = 0;
+            // the entry takes the first need pages of the chain of the free pages, and keeps them as a chain of its own
+            e.first_page = free_head;
+            uint32_t last = free_head;
+            for (size_t i = 1; i < need; ++i) {
+                last = page_next[last];
+            }
+            free_head = page_next[last];
+            page_next[last] = none;
+            n_free   -= need;
+            e.n_pages = need;
+            try {
+                map[e.key] = idx;
+            } catch (...) {
+                give_pages(e);
+                e.state = unused;
+                free_entries.push_back(idx); // reserved
+                throw;
+            }
+            pages_used += need;
+        }
+        // the entry is in the map but not ready: no lookup finds it, no victim search sees it (it is not in the list)
+        {
+            // the pages of a filling entry are touched by this thread only
+            uint32_t page = entries[idx].first_page;
+            for (size_t i = 0; i < need; ++i) {
+                std::memcpy(mem + (size_t) page*page_size, src + i*page_size, std::min(page_size, size - i*page_size));
+                page = page_next[page];
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            entries[idx].state = ready;
+            lru_push_front(idx);
+            c_fills++;
+            c_fill_bytes += size;
+            bytes_held += size;
+            n_entries++;
+        }
+        return true;
+    }
+
+    // the pages of an entry go back to the head of the chain of the free pages
+    void give_pages(entry & e) {
+        uint32_t page = e.first_page;
+        for (size_t i = 0; i < e.n_pages; ++i) {
+            const uint32_t nxt = page_next[page];
+            page_next[page] = free_head;
+            free_head = page;
+            page = nxt;
+        }
+        n_free += e.n_pages;
+        e.n_pages = 0;
+    }
+
     // with the mutex
     void lru_unlink(uint32_t i) {
         entry & e = entries[i];
@@ -363,18 +433,9 @@ private:
         if (lru_tail == none) { lru_tail = i; }
     }
 
-    // the pages of the entry go back to the head of the chain of the free pages
     void evict(uint32_t v) {
         entry & e = entries[v];
         lru_unlink(v);
-        uint32_t page = e.first_page;
-        for (size_t i = 0; i < e.n_pages; ++i) {
-            const uint32_t nxt = page_next[page];
-            page_next[page] = free_head;
-            free_head = page;
-            page = nxt;
-        }
-        n_free += e.n_pages;
         pages_used -= e.n_pages;
         c_evictions++;
         c_evict_bytes += e.size;
@@ -382,8 +443,8 @@ private:
         n_entries--;
         map.erase(e.key);
         e.state = unused;
-        e.n_pages = 0;
-        free_entries.push_back(v);
+        give_pages(e);
+        free_entries.push_back(v); // reserved
     }
 
     uint32_t take_entry() {
@@ -406,6 +467,7 @@ private:
     std::unique_ptr<entry[]> entries;      // n_pages of them
     size_t                n_entry_slots = 0;
     std::vector<uint32_t> free_entries;
+    bool                  disabled = false;
     std::unordered_map<uint64_t, uint32_t> map;
     uint32_t              lru_head = none; // most recently used
     uint32_t              lru_tail = none; // least recently used
