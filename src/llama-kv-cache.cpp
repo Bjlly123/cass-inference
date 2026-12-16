@@ -1110,9 +1110,9 @@ llama_memory_i::kv_tier_stats llama_kv_cache::get_kv_tier_stats() const {
         if (tiers[i].on_host) {
             st.n_layers_host++;
             st.host_bytes += n;
-            // what the layer takes when it is back on its home buffer type: the allocator of that type can size it differently (padding, alignment)
-            const size_t r = layer_bytes_on((uint32_t) i, tiers[i].home);
-            st.restore_bytes = (r == SIZE_MAX || st.restore_bytes > SIZE_MAX - r) ? SIZE_MAX : st.restore_bytes + r;
+            // what the layer takes when it is back on its home buffer: the size that buffer had when the layer left it (padding and alignment included), saturating, no probe here
+            const size_t r = tiers[i].home_bytes;
+            st.restore_bytes = st.restore_bytes > SIZE_MAX - r ? SIZE_MAX : st.restore_bytes + r;
         } else {
             st.device_bytes += n;
         }
@@ -1282,6 +1282,12 @@ bool llama_kv_cache::relocate_layer(uint32_t ikv, bool to_host, const char * inj
     layer.k_stream = std::move(k_stream);
     layer.v_stream = std::move(v_stream);
 
+    // the actual size of the buffer the layer leaves, kept for the way back (the old buffer is freed by the assignment below)
+    if (to_host) {
+        const auto & old_buf = ctxs_bufs.bufs[ikv].second;
+        tiers[ikv].home_bytes = old_buf ? ggml_backend_buffer_get_size(old_buf.get()) : 0;
+    }
+
     ctxs_bufs.bufs[ikv] = { std::move(ctx), std::move(buf) };
 
     tiers[ikv].on_host = to_host;
@@ -1343,13 +1349,9 @@ int32_t llama_kv_cache::relocate(bool to_host, const std::vector<int32_t> & ids,
         ggml_backend_buffer_type_t buft_dst_host = ggml_backend_cpu_buffer_type();
         size_t add = 0;
         for (const uint32_t i : todo) {
-            const size_t n = layer_bytes_on(i, to_host ? buft_dst_host : tiers[i].home);
+            // the way back needs no probe: the layer left a buffer of a known size
+            const size_t n = to_host ? layer_bytes_on(i, buft_dst_host) : tiers[i].home_bytes;
             if (n == SIZE_MAX || add > SIZE_MAX - n) {
-                if (!to_host) {
-                    // the size is only used for the log line on the way back: a failed probe must not refuse the recovery
-                    add = 0;
-                    continue;
-                }
                 if (err) {
                     *err = "the size of layer " + std::to_string(layers[i].il) + " on the target buffer type cannot be determined";
                 }

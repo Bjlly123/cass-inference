@@ -359,6 +359,7 @@ private:
     struct kv_tier {
         ggml_backend_buffer_type_t home = nullptr; // the buffer type that the layer was created on
         bool                       on_host = false;
+        size_t                     home_bytes = 0; // what the layer took on its home buffer (the size of that buffer), recorded when it leaves it: what a restore needs, nothing is probed to say it
     };
     std::vector<kv_tier> tiers;
     size_t               tier_host_max = 0;

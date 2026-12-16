@@ -983,7 +983,10 @@ void llama_context::sched_reserve() {
             }
         }
         sched_reserve_impl();
-        kv_tier_reserve_pending = false;
+        if (kv_tier_reserve_pending) {
+            kv_tier_reserve_pending = false;
+            kv_tier_publish();   // the published state follows the flag
+        }
     } catch (...) {
         sched_need_reserve = true;
         throw;
@@ -5608,7 +5611,11 @@ void llama_context::kv_tier_publish() noexcept {
         j += ",\"layers\":" + std::to_string(st.n_layers);
         j += ",\"layers_host\":" + std::to_string(st.n_layers_host);
         j += ",\"on_host\":" + std::string(st.n_layers_host > 0 ? "true" : "false");
-        j += ",\"checkpoints\":" + std::to_string(mem_storage.size());   // the on-device checkpoints that are kept (a relocation drops them)
+        size_t n_ck = 0;   // the on-device checkpoints that are kept (a relocation drops them); the entry of a save that failed is empty
+        for (const auto & ck : mem_storage) {
+            n_ck += ck.second.empty() ? 0 : 1;
+        }
+        j += ",\"checkpoints\":" + std::to_string(n_ck);
         j += ",\"reserve_pending\":" + std::string(kv_tier_reserve_pending ? "true" : "false");
         j += ",\"device_bytes\":" + std::to_string(st.device_bytes);
         j += ",\"host_bytes\":" + std::to_string(st.host_bytes);

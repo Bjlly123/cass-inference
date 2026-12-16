@@ -3746,15 +3746,10 @@ private:
                 if (status_dft < 0) {
                     reason = "the draft context could not follow: " + json::parse_no_throw(llama_kv_tier_info(ctx_dft)).value("last_error", std::string("failed"));
                     // exactly the layers that this request moved on the target go back (a restore that fails leaves them on the host tier: the next request restores them, or refuses)
-                    // the list is what the library reported; a move that reports 1 and an empty or unreadable list (it is capped) is rolled back by the ids of the request, and without ids it cannot be rolled back exactly: -2
-                    std::vector<int32_t> rb = moved_tgt;
-                    bool rb_known = true;
-                    if (status == 1 && rb.empty()) {
-                        rb = task.kv_layers;
-                        rb_known = !rb.empty();
-                    }
-                    const int back = !rb_known ? -1 : rb.empty() ? 0 : llama_kv_relocate(ctx_tgt, to_host ? LLAMA_KV_TIER_DEVICE : LLAMA_KV_TIER_HOST, rb.data(), (int32_t) rb.size());
-                    reason += back >= 0 ? " (the target went back)" : " (the target could not go back)";
+                    // the list is what the library reported (capped at 4096 entries): a move that reports 1 and an empty or unreadable list cannot be rolled back exactly, no rollback is tried and the status is -2
+                    const bool list_missing = status == 1 && moved_tgt.empty();
+                    const int back = list_missing ? -1 : moved_tgt.empty() ? 0 : llama_kv_relocate(ctx_tgt, to_host ? LLAMA_KV_TIER_DEVICE : LLAMA_KV_TIER_HOST, moved_tgt.data(), (int32_t) moved_tgt.size());
+                    reason += list_missing ? " (the target could not be rolled back: the list of moved layers is unavailable)" : back >= 0 ? " (the target went back)" : " (the target could not go back)";
                     // -1 only when nothing is different from before the request: the target is back and the draft kept (or put back) its layers
                     status = back >= 0 && status_dft != -2 ? -1 : -2;
                 }

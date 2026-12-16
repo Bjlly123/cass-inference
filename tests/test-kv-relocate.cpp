@@ -515,8 +515,17 @@ static void test_model(const std::string & dir, const cfg_t & cfg) {
                 CHECK(dr == LLAMA_KV_TIER_REFUSED);
                 CHECK(seq_state(t.get()) == ref_state[s_done - 1]);
             }
+            // the layers are on the device, only the reservation is pending (the case of the server pre-check): nothing to move
+            CHECK(llama_kv_tier_reserve_pending(t.get()));
+            CHECK(jbool(info_of(t.get()), "reserve_pending"));
+            CHECK(llama_kv_relocate(t.get(), LLAMA_KV_TIER_DEVICE, nullptr, 0) == -1);   // the reservation fails again: refused, still pending
+            CHECK(llama_kv_tier_reserve_pending(t.get()));
+            CHECK(llama_kv_tier_host_bytes(t.get()) == 0);
             set_env("LLAMA_KV_RELOCATE_FAIL", nullptr);
-            run_step();   // the pressure is gone: the next decode reserves and runs, same logits as the reference
+            CHECK(llama_kv_relocate(t.get(), LLAMA_KV_TIER_DEVICE, nullptr, 0) == 0);    // nothing moves, the reservation is done
+            CHECK(!llama_kv_tier_reserve_pending(t.get()));
+            CHECK(!jbool(info_of(t.get()), "reserve_pending"));
+            run_step();   // the pressure is gone: the next decode runs, same logits as the reference
         }
     }
 
