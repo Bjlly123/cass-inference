@@ -24,6 +24,7 @@
 #include <mutex>
 #include <shared_mutex>
 #include <sstream>
+#include <string>
 #include <stdexcept>
 #include <thread>
 #include <unordered_map>
@@ -1079,6 +1080,12 @@ struct moe_cache_reader {
                     state[i] = 2;
                 }
             }
+            if (p.buf != nullptr && state[i] == 2 && p.rejected != 0 && p.src != nullptr) {
+                // the file of a rejected piece is not read with direct I/O again (see reject_file): the later pieces and uploads take it from the mapping
+                if (const file * f = find(p.src, 1)) {
+                    reject_file(f);
+                }
+            }
             if (p.buf != nullptr && state[i] == 2 && p.rejected != 0 && pf) {
                 // a read that the verification rejected was read, and is not uploaded (the range is uploaded from the mapping below, not read again)
                 const size_t span = std::max(p.span, p.skew + p.n);
@@ -2035,8 +2042,12 @@ struct moe_cache_readahead {
             }
         }
         if (rn == nullptr) {
-            // a range that spans several runs (the callback merged experts around one that the tier held, which was disabled since): bytes of it that the verification
-            // rejected come from the mapping, not from a second read; the rest is read by the caller
+            // a range that spans several runs (the callback merged experts around one that the tier held, which was disabled since): the fallback is the immediate
+            // read of the caller, as without a tier; only with a verification mode, and only for bytes that a piece already recorded as rejected, the range comes from
+            // the mapping (nothing is waited for: a piece that is not done is not looked at)
+            if (rd.tier == nullptr || !rd.tier->verify) {
+                return false;
+            }
             std::unique_lock<std::mutex> lock(mutex);
             bool rejected = false;
             for (const run & x : j.runs) {
@@ -2048,14 +2059,6 @@ struct moe_cache_readahead {
                 const size_t xa  = x.skew + (size_t) (lo - x.src);
                 const size_t xp0 = x.piece0 + xa / moe_cache_reader::slot_size;
                 const size_t xp1 = x.piece0 + (xa + (size_t) (hi - lo) - 1) / moe_cache_reader::slot_size;
-                cv_done.wait(lock, [&] {
-                    for (size_t i = xp0; i <= xp1 && i < j.state.size(); ++i) {
-                        if (j.state[i] == 0) {
-                            return false;
-                        }
-                    }
-                    return true;
-                });
                 for (size_t i = xp0; i <= xp1 && i < j.state.size(); ++i) {
                     rejected = rejected || (j.state[i] == 2 && j.pieces[i].rejected != 0);
                 }
@@ -2239,6 +2242,21 @@ struct moe_cache_readahead {
             j.ev_rec = false;
         }
         j.unfenced = false;
+        if (tier != nullptr && tier->verify) {
+            // a piece that the verification rejected: its file is no longer staged or read with direct I/O for the life of the cache (a bounded set: one entry per file), so a
+            // later callback of any size gets the bytes from the mapping and does not read them again
+            for (size_t ri = 0; ri < j.runs.size(); ++ri) {
+                const run & rn = j.runs[ri];
+                const size_t p_end = ri + 1 < j.runs.size() ? j.runs[ri + 1].piece0 : j.pieces.size();
+                for (size_t i = rn.piece0; i < p_end && i < j.state.size(); ++i) {
+                    if (j.state[i] == 2 && j.pieces[i].rejected != 0) {
+                        if (const moe_cache_reader::file * f = rd.find(rn.src, 1)) {
+                            rd.reject_file(f);
+                        }
+                    }
+                }
+            }
+        }
         if (tier != nullptr) {
             for (const auto & [e, h] : j.tier_plan) {
                 tier->release(h);
@@ -2657,8 +2675,15 @@ struct llama_moe_cache::impl {
         return llama_moe_host_tier::serves_batch(tier_max_batch, tier_tokens);
     }
     // the ubatch whose experts are copied has n tokens (0 = none): the reader cuts its pieces at expert boundaries only for a ubatch that the tier serves
+    // decided once per graph, by the first callback (the ubatch size), and kept until the graph ends (0): a model that crops the rows of its last layer must not
+    // change what the tier serves in the middle of the graph
+    bool tier_decided = false;
     void set_tier_tokens(int64_t n) {
-        tier_tokens = n;
+        if (n > 0 && tier_decided) {
+            return;
+        }
+        tier_decided = n > 0;
+        tier_tokens  = n;
         if (reader) {
             reader->tier_cut = tier_serves();
         }
@@ -3215,10 +3240,31 @@ struct llama_moe_cache::impl {
         }
         static std::mutex tier_mutex;
         std::shared_ptr<llama_moe_host_tier> t;
-        bool created = false;
+        // the messages are made under the lock and logged after it: a log callback may create another context, which takes the lock too
+        std::vector<std::pair<bool, std::string>> notes; // (is a warning, text)
+        auto note = [&](bool warn, const char * fmt, auto... args) {
+            char buf[512];
+            snprintf(buf, sizeof(buf), fmt, args...);
+            notes.emplace_back(warn, buf);
+        };
+        auto flush_notes = [&]() noexcept {
+            for (const auto & [warn, text] : notes) {
+                try {
+                    if (warn) {
+                        LLAMA_LOG_WARN("%s: %s\n", __func__, text.c_str());
+                    } else {
+                        LLAMA_LOG_INFO("%s: %s\n", __func__, text.c_str());
+                    }
+                } catch (...) {
+                }
+            }
+        };
+        bool use = false;
         {
             std::lock_guard<std::mutex> lock(tier_mutex);
             t = model.moe_host_tier;
+            bool created = false;
+            bool usable  = true;
             if (!t) {
                 // the host ceiling of the process (LLAMA_MEM_HOST_BUDGET_MIB): the tier is clamped to what the other host consumers leave, before it allocates
                 // reserved in the ledger of the process under its mutex before the slab is allocated (a placeholder owner, given back once the tier has registered itself or failed)
@@ -3234,38 +3280,44 @@ struct llama_moe_cache::impl {
                 }
                 t = std::make_shared<llama_moe_host_tier>(grant, lru, verify); // does not throw: a failure leaves it not ok
                 if (!t->ok()) {
-                    LLAMA_LOG_WARN("%s: no host expert tier, %lld MiB of host memory could not be allocated\n", __func__, mib);
-                    tier_ok.clear();
-                    return;
+                    note(true, "no host expert tier, %lld MiB of host memory could not be allocated", (long long) mib);
+                    usable = false;
                 }
                 created = true;
             } else if (!t->usable_for(verify)) {
                 // this context wants every admission and hit compared with the mapping, and the tier of the model was built without that: it is not used by this context
-                LLAMA_LOG_WARN("%s: the host expert tier of this model was created without verification, this context asks for it and does not use the tier\n", __func__);
-                tier_ok.clear();
-                return;
+                note(true, "the host expert tier of this model was created without verification, this context asks for it and does not use the tier");
+                usable = false;
             } else if (t->capacity() != bytes/llama_moe_host_tier::page_size*llama_moe_host_tier::page_size || t->evicting != lru || t->verify != verify) {
-                LLAMA_LOG_WARN("%s: this model already has a host expert tier of %.0f MiB (%s%s), it is kept as it is\n", __func__,
+                note(true, "this model already has a host expert tier of %.0f MiB (%s%s), it is kept as it is",
                     t->capacity()/1024.0/1024.0, t->evicting ? "LRU" : "fill", t->verify ? ", verify" : "");
             }
-            for (const ggml_tensor * w : tier_ok) {
-                if (!t->add_region((const uint8_t *) w->data, (size_t) w->ne[2], w->nb[2])) {
-                    LLAMA_LOG_WARN("%s: a region of experts of %s overlaps another, it does not use the host tier\n", __func__, w->name);
+            if (usable) {
+                for (const ggml_tensor * w : tier_ok) {
+                    if (!t->add_region((const uint8_t *) w->data, (size_t) w->ne[2], w->nb[2])) {
+                        note(true, "a region of experts of %s overlaps another, it does not use the host tier", w->name);
+                    }
                 }
-            }
-            // everything that can fail (the regions, the messages: a log allocates) is done before the tier is published; what follows cannot throw
-            LLAMA_LOG_INFO("%s: host expert tier: %.0f MiB of host memory (%zu pages of %zu KiB), %s, for %zu expert tensors (%.2f GiB of experts read with direct I/O)%s\n", __func__,
-                t->capacity()/1024.0/1024.0, t->capacity()/llama_moe_host_tier::page_size, llama_moe_host_tier::page_size/1024, t->evicting ? "LRU" : "fill (no eviction)", n_tensors,
-                tier_experts_bytes/1024.0/1024.0/1024.0, t->verify ? ", verify" : "");
-            if (tier_max_batch > 0) {
-                LLAMA_LOG_INFO("%s: the host tier serves ubatches of up to %lld tokens, larger ones read as without it (LLAMA_MOE_HOST_TIER_MAX_BATCH)\n", __func__, (long long) tier_max_batch);
-            }
-            if (created) {
-                model.moe_host_tier = t; // published last: a shared_ptr assignment does not throw
+                note(false, "host expert tier: %.0f MiB of host memory (%zu pages of %zu KiB), %s, for %zu expert tensors (%.2f GiB of experts read with direct I/O)%s",
+                    t->capacity()/1024.0/1024.0, t->capacity()/llama_moe_host_tier::page_size, llama_moe_host_tier::page_size/1024, t->evicting ? "LRU" : "fill (no eviction)", n_tensors,
+                    tier_experts_bytes/1024.0/1024.0/1024.0, t->verify ? ", verify" : "");
+                if (tier_max_batch > 0) {
+                    note(false, "the host tier serves ubatches of up to %lld tokens, larger ones read as without it (LLAMA_MOE_HOST_TIER_MAX_BATCH)", (long long) tier_max_batch);
+                }
+                // everything that can fail is done: from here nothing throws (assignments of shared and plain pointers)
+                if (created) {
+                    model.moe_host_tier = t;
+                }
+                host_tier = t;
+                reader->tier = t.get();
+                use = true;
             }
         }
-        host_tier = t;
-        reader->tier = t.get();
+        if (!use) {
+            tier_ok.clear();
+            host_tier.reset();
+        }
+        flush_notes();
     }
 
     // the entry that the copy of expert e of w takes from the tier, pinned for one range (the reader releases it), or none
