@@ -578,6 +578,7 @@ struct moe_cache_reader {
     std::condition_variable cv_done;
     std::vector<piece>   pieces;
     std::vector<uint8_t> state; // of each piece: 0 = pending, 1 = read, 2 = failed
+    std::vector<size_t>  got_bytes; // of each piece: the bytes that the reads returned
     size_t n_ready = 0;
     size_t n_taken = 0;
     bool   stop    = false;
@@ -691,7 +692,9 @@ struct moe_cache_reader {
     }
 
     // a short read continues at an aligned offset
-    static bool read_piece(const piece & p) {
+    // got: the bytes that the reads returned from the start of the piece (more than n_need if the file grew, never more than the size asked for)
+    static bool read_piece(const piece & p, size_t & got) {
+        got = 0;
 #if defined(__linux__) || defined(_WIN32) || defined(__APPLE__)
         size_t done = 0;
         while (done < p.n_need) {
@@ -721,6 +724,7 @@ struct moe_cache_reader {
             }
 #endif
             if (done + (size_t) n >= p.n_need) {
+                got = std::min(p.size, done + (size_t) n);
                 break;
             }
             const size_t next = (done + (size_t) n) & ~(p.align - 1);
@@ -747,14 +751,15 @@ struct moe_cache_reader {
             const piece p = pieces[i];
             lock.unlock();
             bool res = true;
+            size_t got = 0;
             if (p.n_parts > 0) {
                 res = copy_parts(p);
             } else {
-                res = read_piece(p);
+                res = read_piece(p, got);
                 // the experts that the read holds entirely go to the tier, before the slot can be reused (the upload from it is not issued before the piece is marked read)
                 if (res && tier != nullptr && p.src != nullptr) {
                     try {
-                        admit_span(tier, p.src, p.buf + p.skew, p.n);
+                        res = admit_span(tier, p.src, p.buf + p.skew, p.n); // false: the bytes are not the mapping's, the piece failed and is uploaded from the mapping
                     } catch (...) {
                         // no room in memory for the bookkeeping: the experts are uploaded, not kept
                     }
@@ -762,12 +767,14 @@ struct moe_cache_reader {
             }
             lock.lock();
             state[i] = res ? 1 : 2;
+            got_bytes[i] = got;
             cv_done.notify_all();
         }
     }
 
     // the experts that lie entirely in the n bytes at src (a range of a mapping) whose bytes are at data, into the tier
-    static void admit_span(llama_moe_host_tier * tier, const uint8_t * src, const uint8_t * data, size_t n) {
+    // false if a verification found that the bytes differ from the mapping (the tier is then disabled)
+    static bool admit_span(llama_moe_host_tier * tier, const uint8_t * src, const uint8_t * data, size_t n) {
         llama_moe_host_tier::expert_ref first;
         const size_t n_exp = tier->whole_experts(src, n, first);
         for (size_t k = 0; k < n_exp; ++k) {
@@ -776,10 +783,11 @@ struct moe_cache_reader {
                 // what was read is not what the mapping holds: nothing from this file is kept, and what is kept of it is dropped
                 tier->count_verify_bad();
                 tier->disable();
-                return;
+                return false;
             }
             tier->admit(a, data + (a - src), first.size);
         }
+        return true;
     }
 
     // a piece of tier experts: their bytes into the slot, one after the other (the entries are pinned by the caller)
@@ -843,9 +851,12 @@ struct moe_cache_reader {
                 }
             }
         } guard{ tier, all_ranges };
+        // a tier that was disabled (a file or an entry was found to differ from its mapping, possibly by another context) is not used by the uploads that were queued
+        // before: their ranges are read like any other
+        const bool off = tier->is_disabled();
         size_t n_hits = 0;
         for (const range & r : all_ranges) {
-            n_hits += r.tier_h != llama_moe_host_tier::none;
+            n_hits += !off && r.tier_h != llama_moe_host_tier::none;
         }
         if (n_hits == 0) {
             upload_impl(backend, all_ranges, nullptr);
@@ -857,7 +868,12 @@ struct moe_cache_reader {
         plain.reserve(all_ranges.size() - n_hits);
         hits.reserve(n_hits);
         for (const range & r : all_ranges) {
-            (r.tier_h != llama_moe_host_tier::none ? hits : plain).push_back(r);
+            if (!off && r.tier_h != llama_moe_host_tier::none) {
+                hits.push_back(r);
+            } else {
+                plain.push_back(r);
+                plain.back().tier_h = llama_moe_host_tier::none; // the pin stays with all_ranges
+            }
         }
         upload_impl(backend, plain, &hits);
     }
@@ -983,6 +999,7 @@ struct moe_cache_reader {
         {
             std::lock_guard<std::mutex> lock(mutex);
             state.assign(pieces.size(), 0);
+            got_bytes.assign(pieces.size(), 0);
             n_ready = 0;
             n_taken = 0;
         }
@@ -1051,9 +1068,10 @@ struct moe_cache_reader {
                         prof->bytes_direct += p.n;
                         prof->n_direct++;
                         prof->n_ssd_reads++;
-                        prof->bytes_ssd_read += p.n_need; // what the read returned, not its aligned size (they differ at the end of a file)
+                        const size_t got = std::max(got_bytes[i], p.skew + p.n); // what the reads returned, not the aligned size asked for (they differ at the end of a file)
+                        prof->bytes_ssd_read += got;
                         prof->read_used += p.n;
-                        prof->read_padding_align += p.n_need - p.n;
+                        prof->read_padding_align += got - p.n;
                     }
                 }
             } else {
@@ -1108,6 +1126,7 @@ struct moe_cache_readahead {
         std::vector<run>    runs;
         std::vector<moe_cache_reader::piece> pieces;
         std::vector<uint8_t> state;          // of each piece: 0 = pending, 1 = read, 2 = failed or cancelled
+        std::vector<size_t>  got;            // of each piece: the bytes that the reads returned
         size_t n_taken = 0;
         size_t n_done  = 0;
         size_t planned = 0;                  // bytes of the extents
@@ -1295,9 +1314,11 @@ struct moe_cache_readahead {
             }
             const moe_cache_reader::piece p = j->pieces[i];
             lock.unlock();
-            const bool res = moe_cache_reader::read_piece(p);
+            size_t got = 0;
+            const bool res = moe_cache_reader::read_piece(p, got);
             lock.lock();
             j->state[i] = res ? 1 : 2;
+            j->got[i]   = got;
             std::vector<admit_item> adm; // the experts that this read completed
             if (res && tier != nullptr && !j->adm.empty()) {
                 try {
@@ -1310,16 +1331,24 @@ struct moe_cache_readahead {
                 // the job is not released before this piece is counted as done: the arena stays as it is while the experts are copied out of it
                 cv_done.notify_all();
                 lock.unlock();
+                const admit_item * bad = nullptr;
                 for (const admit_item & a : adm) {
                     if (tier->verify && memcmp(a.data, a.addr, a.size) != 0) {
                         // what was read is not what the mapping holds: nothing is kept, and what is kept is dropped
                         tier->count_verify_bad();
                         tier->disable();
+                        bad = &a;
                         break;
                     }
                     tier->admit(a.addr, a.data, a.size); // does not throw
                 }
                 lock.lock();
+                if (bad != nullptr) {
+                    // known-bad bytes are not served from the arena: the pieces of the expert are failed, its uploads read it again
+                    for (size_t q = bad->piece_lo; q <= bad->piece_hi && q < j->state.size(); ++q) {
+                        j->state[q] = 2;
+                    }
+                }
             }
             j->n_done++;
             cv_done.notify_all();
@@ -1330,6 +1359,8 @@ struct moe_cache_readahead {
         const uint8_t * addr; // of the expert in the mapping
         const uint8_t * data; // its bytes in the arena
         size_t          size;
+        size_t          piece_lo; // the pieces of the job that hold it
+        size_t          piece_hi;
     };
 
     // with the mutex: the whole experts of the runs that piece i belongs to, whose pieces are all read and that were not admitted yet; marks them
@@ -1365,7 +1396,7 @@ struct moe_cache_readahead {
             }
             if (all) {
                 j.adm[rn.exp_base + e] = 1;
-                out.push_back({ rn.src + e*rn.exp_size, j.arena + rn.off + rn.skew + e*rn.exp_size, rn.exp_size });
+                out.push_back({ rn.src + e*rn.exp_size, j.arena + rn.off + rn.skew + e*rn.exp_size, rn.exp_size, rn.piece0 + p0, rn.piece0 + p1 });
             }
         }
     }
@@ -1461,10 +1492,12 @@ struct moe_cache_readahead {
                 }
             }
             std::vector<uint8_t> state(j.pieces.size(), 0);
+            std::vector<size_t>  got(j.pieces.size(), 0);
             {
                 std::lock_guard<std::mutex> lock(mutex);
                 queue.push_back(&j); // may throw: nothing is published yet
                 j.state  = std::move(state);
+                j.got    = std::move(got);
                 j.queued = true;
                 j.pos    = pos;
                 j.w      = w;
@@ -1475,6 +1508,8 @@ struct moe_cache_readahead {
             j.runs.clear();
             j.pieces.clear();
             j.state.clear();
+        j.got.clear();
+            j.got.clear();
             j.adm.clear();
             j.segs.clear();
             j.run_seg0.clear();
@@ -2129,7 +2164,7 @@ struct moe_cache_readahead {
                     if (j.state[i] != 1) {
                         continue;
                     }
-                    const size_t sz = j.pieces[i].n_need; // the bytes that the read returned: a read at the end of the file returns less than the aligned size
+                    const size_t sz = std::min(j.pieces[i].size, std::max(j.got[i], j.pieces[i].n_need)); // the bytes that the reads returned: less than the aligned size at the end of a file
                     const size_t lo = (i - rn.piece0)*moe_cache_reader::slot_size; // of the piece in the aligned read of the run
                     const size_t a  = std::max(lo, rn.skew);
                     const size_t b  = std::min(lo + sz, rn.skew + rn.len);
@@ -2160,6 +2195,7 @@ struct moe_cache_readahead {
         j.adm.clear();
         j.pieces.clear();
         j.state.clear();
+        j.got.clear();
         j.segs.clear();
         j.run_seg0.clear();
         j.seg_next = 0;
@@ -3050,6 +3086,11 @@ struct llama_moe_cache::impl {
                     return;
                 }
                 model.moe_host_tier = t;
+            } else if (!t->usable_for(verify)) {
+                // this context wants every admission and hit compared with the mapping, and the tier of the model was built without that: it is not used by this context
+                LLAMA_LOG_WARN("%s: the host expert tier of this model was created without verification, this context asks for it and does not use the tier\n", __func__);
+                tier_ok.clear();
+                return;
             } else if (t->capacity() != bytes/llama_moe_host_tier::page_size*llama_moe_host_tier::page_size || t->evicting != lru || t->verify != verify) {
                 LLAMA_LOG_WARN("%s: this model already has a host expert tier of %.0f MiB (%s%s), it is kept as it is\n", __func__,
                     t->capacity()/1024.0/1024.0, t->evicting ? "LRU" : "fill", t->verify ? ", verify" : "");
@@ -3093,15 +3134,21 @@ struct llama_moe_cache::impl {
         return h;
     }
 
-    // queues a range that holds a pin on a tier entry (tier_take): from here the pin is owned by uploads, which the upload or drop_uploads releases;
-    // if the queue cannot grow the pin is released here
-    void queue_hit(const moe_cache_reader::range & r) {
-        try {
-            uploads.push_back(r);
-        } catch (...) {
-            host_tier->release(r.tier_h);
-            throw;
+    // the pin that tier_take returns, until it is given to uploads (which the upload or drop_uploads then releases): whatever throws in between releases it
+    struct pin_guard {
+        llama_moe_host_tier * tier;
+        uint32_t              h;
+        ~pin_guard() {
+            if (tier != nullptr && h != llama_moe_host_tier::none) {
+                tier->release(h);
+            }
         }
+        void give() { h = llama_moe_host_tier::none; }
+    };
+
+    // queues a range that holds a pin (see pin_guard): the caller gives the pin up when this returns
+    void queue_hit(const moe_cache_reader::range & r) {
+        uploads.push_back(r);
     }
 
     // the experts from e on that the tier holds and the device cache does not, queued as ranges that the reader uploads from the tier; how many
@@ -3119,7 +3166,9 @@ struct llama_moe_cache::impl {
             if (h == llama_moe_host_tier::none) {
                 break;
             }
+            pin_guard pin{ host_tier.get(), h };
             queue_hit({ dst, (size_t) (e + n)*es, (const uint8_t *) w->data + (size_t) (e + n)*es, es, h });
+            pin.give();
         }
         return n;
     }
@@ -4229,8 +4278,10 @@ struct llama_moe_cache::impl {
                     for (size_t k = 0; k < n; ++k) {
                         const uint32_t h = tier_take(w, fl[i].expert + (int64_t) k, true, false);
                         if (h != llama_moe_host_tier::none) {
+                            pin_guard pin{ host_tier.get(), h }; // the miss run before it is queued first, which can throw
                             flush_miss();
                             queue_hit({ bank, (fl[i].slot + k)*expert_size, src + k*expert_size, expert_size, h });
+                            pin.give();
                         } else {
                             if (miss_n == 0) {
                                 miss_k = k;

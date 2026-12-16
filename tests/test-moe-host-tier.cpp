@@ -498,6 +498,46 @@ static void test_disable() {
     CHECK(t.stats().entries == 0 && t.pages_in_use() == 0);
 }
 
+// a disable() while an entry is being filled: the entry is not published into the disabled tier and its pages come back
+static void test_disable_while_filling() {
+    const size_t es = 2*tier_t::page_size;
+    const auto file = make_file(10*es);
+    tier_t t(6*es);
+    CHECK(t.admit(file.data(), file.data(), es));
+    t.test_before_publish = [&] { t.disable(); };
+    CHECK(!t.admit(file.data() + es, file.data() + es, es));
+    t.test_before_publish = nullptr;
+    CHECK(t.stats().entries == 0 && t.pages_in_use() == 0);                       // nothing is held by a disabled tier
+    CHECK(t.acquire(file.data() + es, es) == tier_t::none);
+}
+
+// an admission that cannot get room (the rest is pinned) evicts nothing
+static void test_no_partial_eviction() {
+    const size_t es = 2*tier_t::page_size;
+    const auto file = make_file(20*es);
+    auto at = [&](int e) { return file.data() + (size_t) e*es; };
+    tier_t t(4*es);                                 // 4 entries of one size
+    for (int e = 0; e < 4; ++e) {
+        CHECK(t.admit(at(e), at(e), es));
+    }
+    const uint32_t h1 = t.acquire(at(1), es);       // three are pinned, entry 0 is the only one that can go
+    const uint32_t h2 = t.acquire(at(2), es);
+    const uint32_t h3 = t.acquire(at(3), es);
+    CHECK(h1 != tier_t::none && h2 != tier_t::none && h3 != tier_t::none);
+    CHECK(!t.admit(at(10), at(10), 2*es));          // needs two entries of room: one can be freed, not two
+    CHECK(t.contains(at(0), es));                   // so the one that could go was not touched
+    CHECK(t.stats().evictions == 0 && t.stats().entries == 4);
+    t.release(h1); t.release(h2); t.release(h3);
+    CHECK(t.admit(at(10), at(10), 2*es));           // with the pins gone it fits
+}
+
+// a context that asks for verification must not use a tier that was built without it
+static void test_usable_for() {
+    tier_t plain(4*tier_t::page_size), checked(4*tier_t::page_size, true, true);
+    CHECK(plain.usable_for(false) && !plain.usable_for(true));
+    CHECK(checked.usable_for(false) && checked.usable_for(true));
+}
+
 static void test_off() {
     tier_t t(100); // less than a page: no memory, nothing is admitted or found
     CHECK(!t.ok() && t.capacity() == 0);
@@ -516,6 +556,9 @@ int main() {
     test_fill_policy();
     test_bounds();
     test_disable();
+    test_disable_while_filling();
+    test_no_partial_eviction();
+    test_usable_for();
     test_off();
     if (n_failed == 0) {
         printf("test-moe-host-tier: ok\n");
