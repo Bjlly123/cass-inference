@@ -118,7 +118,7 @@ public:
         // lightning indexer keys are rotated with the indexer RoPE parameters
                        bool   is_indexer = false);
 
-    ~llama_kv_cache() = default;
+    ~llama_kv_cache();
 
     //
     // llama_memory_i

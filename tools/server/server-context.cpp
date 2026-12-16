@@ -3849,6 +3849,7 @@ private:
     int64_t              mem_plan_unaccounted_fixed = -1;   // LLAMA_MEM_UNACCOUNTED_MIB, -1: read from the devices
     bool                 mem_plan_unaccounted_seen = false;
     uint64_t             mem_plan_unaccounted_init = 0;
+    bool                 mem_plan_graph_release_observed = false;
     uint64_t             mem_plan_dev_total = 0;
     uint64_t             mem_plan_dev_free  = 0;
     llama_mem_plan_state mem_plan;
@@ -4033,7 +4034,11 @@ private:
         s.uma             = caps.unified();
         mem_phase_backend = caps.backend;
         mem_phase_kind    = caps.unified() ? "unified" : caps.planned() ? "discrete" : "none";
-        s.host_budget = (uint64_t) std::max<int64_t>(0, mem_env("LLAMA_MEM_HOST_BUDGET_MIB", 0)) * MIB;
+        s.host_budget = (uint64_t) std::max<int64_t>(0, mem_env("LLAMA_MEM_HOST_BUDGET_MIB", 0)) * MIB;   // the library enforces it where it allocates (llama-mem-host.h)
+        {
+            const char * rel = getenv("LLAMA_MEM_GRAPH_RELEASE");
+            mem_plan_graph_release_observed = rel != nullptr && strcmp(rel, "observed") == 0;
+        }
         mem_plan_observe();
         if (s.cache_pref == 0) {
             s.cache_pref = s.cache_cur;
@@ -4186,15 +4191,19 @@ private:
             }
             // the consumers of host memory: the host expert tier (belongs to the model: counted once per model), the layers of the KV cache on the host tier, and the device bytes that a restore of them needs
             // (the KV bytes above are the device ones; the slope and the anchors use the whole KV, the layers on the host included)
-            uint64_t host_tier = 0, kvh_t = 0, kvh_d = 0, restore = 0;
+            uint64_t host_tier = 0, host_tier_touched = 0, kvh_t = 0, kvh_d = 0, restore = 0;
             auto tier_of = [&](llama_context * c) {
                 const json mi = json::parse_no_throw(llama_moe_cache_info(c));
+                if (mi.is_object()) {
+                    host_tier_touched += mi.value("host_tier_touched_bytes", (uint64_t) 0);
+                }
                 return mi.is_object() ? mi.value("host_tier_bytes", (uint64_t) 0) : (uint64_t) 0;
             };
             auto kv_of = [&](llama_context * c, uint64_t & host) {
                 host = llama_kv_tier_host_bytes(c);
                 const json ti = json::parse_no_throw(llama_kv_tier_info(c));
-                restore += ti.is_object() ? ti.value("restore_bytes", (uint64_t) host) : host;
+                const uint64_t r = ti.is_object() ? ti.value("restore_bytes", (uint64_t) host) : host;
+                restore = restore > UINT64_MAX - r ? UINT64_MAX : restore + r;   // a size that the KV cache could not say (SIZE_MAX) must not wrap
             };
             host_tier += tier_of(ctx_tgt);
             kv_of(ctx_tgt, kvh_t);
@@ -4242,13 +4251,12 @@ private:
             s.cache_cur   = llama_mem_plan_cache_slots(s, cache_tot);
             s.kv_tgt_cur = kv_t;
             s.kv_dft_cur = kv_d;
-            llama_mem_plan_host_tier_set(s, host_tier);
+            // the whole tier counts against the budget; only the pages that were written are in what the device reports in use
+            llama_mem_plan_host_set(s, LLAMA_MEM_HOST_EXPERT_TIER, host_tier, host_tier_touched);
             llama_mem_plan_kv_tiers_set(s, kvh_t, kvh_d, restore);
             s.ctx_cur    = n;
             s.ctx_dft_cur = n_d;
-            if (compute > 0) {
-                s.compute_ref = compute;
-            }
+            llama_mem_plan_compute_seen(s, compute);   // not lowered while any KV is on the host: the restore reserves the whole again
             s.ctx_ceiling = (uint32_t) std::min<int64_t>(ctx_resize_ceiling(), (int64_t) UINT32_MAX);
             s.cells_in_use = mem_plan_cells_in_use(&s.cells_max_seq);
             // the free memory of the devices of the model
@@ -4300,6 +4308,9 @@ private:
                 }
                 // observed: the untracked memory grew by this much since the plan started; the reserve for the graphs that stay on is released as they appear there
                 s.graph_seen = llama_mem_plan_sat_sub(s.unaccounted, mem_plan_unaccounted_init);
+                // the growth of the untracked memory is not proof of captured graphs (another process on the device is in it too): it releases the reserve only if the backend reports the
+                // captured graphs (no backend does yet) or the operator says that the growth is theirs (LLAMA_MEM_GRAPH_RELEASE=observed)
+                s.graph_captured = mem_plan_graph_release_observed ? s.graph_seen : 0;
             }
             s.free_known = known && mem_plan_use_free;
             s.dev_free   = free_sum;
@@ -4386,6 +4397,7 @@ private:
                 { "staging_mib",      mib(s.host_res[LLAMA_MEM_HOST_STAGING]) },
                 { "in_device_budget_mib", mib(llama_mem_plan_host_in_device_budget(s)) },
                 { "kv_restore_reserved_mib", mib(s.kv_restore) },           // device bytes held by the limit while the KV is on the host
+                { "compute_resume_reserved_mib", mib(llama_mem_plan_resume_reserve(s)) },   // the compute buffers that the next decode reserves again, held while the KV is on the host
             } },
             { "phase", {
                 { "backend",          mem_phase_backend },
@@ -4395,6 +4407,7 @@ private:
                 { "graph_reserved_mib",  mib(s.graph_reserve) },            // held by the limit while the graphs are on
                 { "graph_held_mib",      mib(llama_mem_plan_graph_held(s)) },
                 { "graph_observed_mib",  mib(s.graph_seen) },               // the untracked device memory has grown by this much since the plan started
+                { "graph_captured_mib",  mib(s.graph_captured) },           // the part of it that releases the reserve
                 { "graph_credit_mib",    mib(s.graph_credit) },             // added to the preferred size of the expert cache
             } },
             { "last_transaction", mem_plan_last_txn },

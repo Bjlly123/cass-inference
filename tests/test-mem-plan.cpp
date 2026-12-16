@@ -3,6 +3,13 @@
 
 #include "llama-mem-plan.h"
 #include "llama-mem-caps.h"
+#include "llama-mem-host.h"
+#include "llama-moe-host-tier.h"
+
+#ifdef _WIN32
+#include <stdlib.h>
+#endif
+#include <cstdlib>
 
 #include <cstdint>
 #include <cstdio>
@@ -1411,8 +1418,15 @@ int main() {
         CHECK(llama_mem_plan_graph_held(s) == 1900 * MIB);
         CHECK(llama_mem_plan_limit(s) == (16384 - 256 - 1900) * MIB);
         CHECK(llama_mem_plan_max_cache_steady(s, s.ctx_cur) + 1900 * MIB == room0 || llama_mem_plan_max_cache_steady(s, s.ctx_cur) + 1900 * MIB == room0 - 0);
+        // the growth of the untracked memory is not proof of captured graphs (another process on the device is in it): without a report of the backend nothing is released
+        s.graph_seen = 1000 * MIB;
+        CHECK(llama_mem_plan_graph_held(s) == 1900 * MIB && llama_mem_plan_limit(s) == (16384 - 256 - 1900) * MIB);
+        s.graph_captured = 5000 * MIB;   // reported by the backend (or declared by the operator): the growth is theirs
         s.graph_seen = 700 * MIB;
         CHECK(llama_mem_plan_graph_held(s) == 1200 * MIB);
+        s.graph_captured = 300 * MIB;    // only 300 MiB of the 700 are captured graphs
+        CHECK(llama_mem_plan_graph_held(s) == 1600 * MIB);
+        s.graph_captured = 5000 * MIB;
         s.graph_seen = 5000 * MIB;
         CHECK(llama_mem_plan_graph_held(s) == 0 && llama_mem_plan_limit(s) == (16384 - 256) * MIB);
         // the reserve also lowers the limit that comes from the free memory of the devices
@@ -1593,6 +1607,106 @@ int main() {
         CHECK(llama_mem_plan_limit(uh) + 2048 * MIB == llama_mem_plan_limit(dev));
         // the host room that is left for another consumer on a unified pool is the same device headroom, less what the host KV already holds
         CHECK(llama_mem_plan_host_room(uh, LLAMA_MEM_HOST_STAGING) == llama_mem_plan_sat_sub(llama_mem_plan_limit(uh), llama_mem_plan_steady(uh)));
+    }
+
+    // review findings (stream B fix round)
+    {
+        // a relocated KV cache drops the scheduler: the compute buffers read 0, and the growth of the cache must not spend the scratch that the restore reserves again
+        auto dev = base();
+        dev.cache_cur = 2000 * MIB; dev.cache_pref = 2000 * MIB; dev.cache_ceiling = 9000 * MIB;
+        dev.compute_ref = dev.compute;
+        auto host = dev;
+        host.kv_tgt_cur = 0;
+        host.compute = 0;   // the scheduler is gone
+        llama_mem_plan_kv_tiers_set(host, 1024 * MIB, 0, 1024 * MIB);
+        CHECK(llama_mem_plan_resume_reserve(host) == 800 * MIB && llama_mem_plan_resume_reserve(dev) == 0);
+        CHECK(llama_mem_plan_limit(host) + 1024 * MIB + 800 * MIB == llama_mem_plan_limit(dev));   // the freed KV and the freed scratch are both held
+        // so the headroom is what it is with everything on the device
+        CHECK(llama_mem_plan_limit(host) - llama_mem_plan_steady(host) == llama_mem_plan_limit(dev) - llama_mem_plan_steady(dev));
+        CHECK(llama_mem_plan_cache_request(host, 9000 * MIB, host.cache_cur).granted == llama_mem_plan_cache_request(dev, 9000 * MIB, dev.cache_cur).granted);
+        CHECK(llama_mem_plan_max_cache_steady(host, host.ctx_cur) == llama_mem_plan_max_cache_steady(dev, dev.ctx_cur));
+        // only the target is relocated and the draft keeps its scheduler (sharing off): the next reading is the draft's figure, the reference is not lowered by it
+        {
+            auto p = host;
+            llama_mem_plan_compute_seen(p, 200 * MIB);
+            CHECK(p.compute_ref == 800 * MIB);
+            p.compute = 200 * MIB;
+            CHECK(llama_mem_plan_resume_reserve(p) == 600 * MIB);
+            llama_mem_plan_compute_seen(p, 1000 * MIB);    // it can grow while the KV is on the host
+            CHECK(p.compute_ref == 1000 * MIB);
+            // with the KV on the device the reading is the reference, as before
+            auto q = dev;
+            llama_mem_plan_compute_seen(q, 300 * MIB);
+            CHECK(q.compute_ref == 300 * MIB);
+            llama_mem_plan_compute_seen(q, 0);
+            CHECK(q.compute_ref == 300 * MIB);
+        }
+        // a restore size that the KV cache could not say (SIZE_MAX) leaves nothing: it does not wrap around into a small reserve
+        {
+            auto w = host;
+            llama_mem_plan_kv_tiers_set(w, 1024 * MIB, 64 * MIB, UINT64_MAX);
+            CHECK(llama_mem_plan_limit(w) == 0);
+        }
+        // the KV is back on the device and the scheduler with it: nothing is reserved
+        auto back = host;
+        llama_mem_plan_kv_tiers_set(back, 0, 0, 0);
+        CHECK(llama_mem_plan_resume_reserve(back) == 0);
+    }
+    {
+        // one physical pool: an expert tier of 2000 MiB that was hardly written is in the budget in full, and only its written pages are in what the device reports in use
+        auto u = base();
+        u.uma = true;
+        llama_mem_plan_host_set(u, LLAMA_MEM_HOST_EXPERT_TIER, 2000 * MIB, 100 * MIB);
+        CHECK(llama_mem_plan_host_total(u) == 2000 * MIB && llama_mem_plan_host_in_device_budget(u) == 2000 * MIB);
+        CHECK(llama_mem_plan_host_in_reading(u) == 100 * MIB);
+        CHECK(llama_mem_plan_limit(u) + 2000 * MIB == llama_mem_plan_limit(base()));
+        // 1000 MiB of the device memory is not tracked by the library (another process): the reading shows it next to the 100 written MiB of the tier
+        const uint64_t tracked_no_host = llama_mem_plan_tracked(base());
+        const uint64_t dev_used = tracked_no_host + 100 * MIB + 1000 * MIB;
+        CHECK(llama_mem_plan_unaccounted(dev_used, llama_mem_plan_tracked(u)) == 1000 * MIB);   // taking the whole tier out of the reading would hide 1900 MiB of it
+        // a consumer that does not say what is written is taken as written in full (the KV copy on the host is)
+        llama_mem_plan_host_set(u, LLAMA_MEM_HOST_KV, 500 * MIB);
+        CHECK(llama_mem_plan_host_in_reading(u) == 600 * MIB);
+        // a discrete GPU reads none of it
+        auto d = u;
+        d.uma = false;
+        CHECK(llama_mem_plan_host_in_reading(d) == 0 && llama_mem_plan_tracked(d) == tracked_no_host);
+    }
+    {
+        // the host ceiling is enforced where the host memory is allocated: the ledger of the consumers
+#ifdef _WIN32
+        _putenv_s("LLAMA_MEM_HOST_BUDGET_MIB", "512");
+#else
+        setenv("LLAMA_MEM_HOST_BUDGET_MIB", "512", 1);
+#endif
+        CHECK(llama_mem_host::budget_bytes() == 512 * MIB);
+        int a = 0, b = 0;
+        CHECK(llama_mem_host::room_for(&a) == 512 * MIB);
+        llama_mem_host::set(&a, LLAMA_MEM_HOST_OWNER_EXPERT_TIER, 300 * MIB);
+        CHECK(llama_mem_host::room_for(&b) == 212 * MIB);       // the KV cache sees what the tier holds
+        CHECK(llama_mem_host::room_for(&a) == 512 * MIB);       // the tier does not count itself
+        llama_mem_host::set(&b, LLAMA_MEM_HOST_OWNER_KV, 200 * MIB);
+        CHECK(llama_mem_host::room_for(&a) == 312 * MIB && llama_mem_host::room_for(nullptr) == 12 * MIB);
+        // a 1 GiB tier asked for under a 512 MiB budget is granted what the budget leaves (the tier allocates that, not 1 GiB)
+        CHECK(llama_mem_host::grant(nullptr, 1024 * MIB) == 12 * MIB && llama_mem_host::grant(&b, 100 * MIB) == 100 * MIB);
+        llama_mem_host::set(&b, LLAMA_MEM_HOST_OWNER_KV, 0);
+        llama_mem_host::set(&a, LLAMA_MEM_HOST_OWNER_EXPERT_TIER, 0);
+        CHECK(llama_mem_host::grant(nullptr, 1024 * MIB) == 512 * MIB);
+        CHECK(llama_mem_host::total_except(nullptr) == 0);
+        // the tier registers what it allocates and gives it back when it is freed
+        {
+            llama_moe_host_tier t(1024 * 1024);
+            CHECK(t.ok() && llama_mem_host::total_except(nullptr) == t.capacity());
+            CHECK(llama_mem_host::room_for(nullptr) == 512 * MIB - t.capacity());
+        }
+        CHECK(llama_mem_host::total_except(nullptr) == 0);
+        // no budget: no ceiling
+#ifdef _WIN32
+        _putenv_s("LLAMA_MEM_HOST_BUDGET_MIB", "");
+#else
+        unsetenv("LLAMA_MEM_HOST_BUDGET_MIB");
+#endif
+        CHECK(llama_mem_host::budget_bytes() == 0 && llama_mem_host::room_for(&a) == UINT64_MAX);
     }
 
     // texts

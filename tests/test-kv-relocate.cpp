@@ -575,6 +575,34 @@ static void test_model(const std::string & dir, const cfg_t & cfg) {
         }
     }
 
+    // 7b. the host memory budget of the process (LLAMA_MEM_HOST_BUDGET_MIB) is enforced where the KV goes to the host: a budget below the KV refuses the relocation and nothing changes
+    // (LLAMA_KV_HOST_MIB alone would allow it), and the same relocation succeeds without the budget
+    if (cfg.multi_layer) {
+        llama_context_ptr tb;
+        for (uint32_t n_ctx : { 1024u, 2048u, 4096u, 8192u, 16384u, 32768u }) {
+            tb = make_ctx(model.get(), cfg, n_ctx);
+            if (tb && jnum(info_of(tb.get()), "device_bytes") > 1100*1024) {
+                break;
+            }
+        }
+        if (tb && jnum(info_of(tb.get()), "device_bytes") > 1100*1024) {
+            step_t s0 = steps[0];
+            CHECK(!decode_step(tb.get(), s0).empty());
+            const std::vector<uint8_t> before = seq_state(tb.get());
+            set_env("LLAMA_MEM_HOST_BUDGET_MIB", "1");
+            const int r = llama_kv_relocate(tb.get(), LLAMA_KV_TIER_HOST, nullptr, 0);
+            set_env("LLAMA_MEM_HOST_BUDGET_MIB", nullptr);
+            CHECK(r == -1);
+            CHECK(jnum(info_of(tb.get()), "layers_host") == 0 && seq_state(tb.get()) == before);
+            CHECK(info_of(tb.get()).find("LLAMA_MEM_HOST_BUDGET_MIB") != std::string::npos);   // the refusal says why
+            CHECK(llama_kv_relocate(tb.get(), LLAMA_KV_TIER_HOST, nullptr, 0) == 1);
+            CHECK(llama_kv_relocate(tb.get(), LLAMA_KV_TIER_DEVICE, nullptr, 0) == 1);
+            CHECK(seq_state(tb.get()) == before);
+        } else {
+            printf("%-28s (note) no context size gave a KV above 1 MiB: the host budget was not tested\n", cfg.name);
+        }
+    }
+
     printf("%-28s %s   %d checks%s\n", cfg.name, n_failed == failed_before ? "OK  " : "FAIL", n_checks - checks_before, n_layers >= 1 ? "" : "");
 }
 

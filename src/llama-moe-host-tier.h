@@ -12,6 +12,7 @@
 // - everything here is thread safe: the read threads of the direct I/O reader admit, the thread that decodes acquires and releases
 
 #include "llama-moe-stats.h"
+#include "llama-mem-host.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -50,6 +51,11 @@ public:
         n_free    = n_pages;
         free_entries.reserve(n_pages); // an eviction never allocates
         entries.reset(new entry[n_pages]); // an entry has at least one page: fixed, so that the lock-free read of a pinned entry never sees a reallocation
+        llama_mem_host::set(this, LLAMA_MEM_HOST_OWNER_EXPERT_TIER, (uint64_t) n_pages*page_size);   // the host ceiling of the process counts it (last: a throw above leaves no ledger entry)
+    }
+
+    ~llama_moe_host_tier() {
+        llama_mem_host::set(this, LLAMA_MEM_HOST_OWNER_EXPERT_TIER, 0); // the slab itself is freed by mem_owner
     }
 
     llama_moe_host_tier(const llama_moe_host_tier &) = delete;

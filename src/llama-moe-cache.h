@@ -165,6 +165,8 @@ public:
 
     // host memory of the host expert tier (LLAMA_MOE_HOST_TIER_MIB), allocated once and never grown; 0 without a tier. It is not in memory_breakdown: the memory plan's host domain takes it from here
     size_t host_tier_bytes() const;
+    // the part of it that has been written (pages in use, the tier fills by use): on a unified pool the devices report only these pages in use; the rest of the allocation is not in any reading yet
+    size_t host_tier_touched_bytes() const;
 
     // resize support: call snapshot() on the old cache between decodes (it brings the state of the device to the host), then seed() the new cache, before its first decode
     // seed() uploads the most valuable resident experts of the snapshot that fit, from the host copy of the model, and gives them the statistics of the snapshot

@@ -153,6 +153,8 @@ struct llama_mem_plan_state {
     uint64_t graph_est     = 0;
     uint64_t graph_reserve = 0;
     uint64_t graph_seen    = 0;
+    uint64_t graph_captured = 0; // the part of graph_seen that the backend reports as allocated for captured graphs: only that releases the reserve (0: nothing is reported, the reserve is kept; another process that takes device memory is in graph_seen too)
+    uint64_t host_seen[LLAMA_MEM_HOST_N] = { 0, 0, 0 };   // the part of host_res that the device memory reading already shows (touched pages): only that is taken out of the reading; an untouched part of a reservation is in no reading yet
     uint64_t graph_credit  = 0;
     // KV tiers (stream C): part of the KV cache can be on the host (llama_kv_relocate); the plan's kv_*_cur are the device bytes
     //   kv_tgt_host / kv_dft_host: the KV bytes of the target / draft context on the host tier (they are in host_res[LLAMA_MEM_HOST_KV] too)
@@ -292,16 +294,29 @@ inline uint64_t llama_mem_plan_host_in_device_budget(const llama_mem_plan_state 
 }
 
 // a consumer reports what it keeps in host memory now (the observed size, not a request)
-inline void llama_mem_plan_host_set(llama_mem_plan_state & s, int consumer, uint64_t bytes) {
+// seen: the part of it that the devices already report in use on a unified pool (pages that were touched); by default all of it
+inline void llama_mem_plan_host_set(llama_mem_plan_state & s, int consumer, uint64_t bytes, uint64_t seen = UINT64_MAX) {
     if (consumer >= 0 && consumer < LLAMA_MEM_HOST_N) {
-        s.host_res[consumer] = bytes;
+        s.host_res[consumer]  = bytes;
+        s.host_seen[consumer] = std::min(bytes, seen);
     }
+}
+
+// the host bytes that a reading of the unified pool shows: the reservations count in full against the budget (llama_mem_plan_host_in_device_budget), but only what was touched is in the reading
+inline uint64_t llama_mem_plan_host_in_reading(const llama_mem_plan_state & s) {
+    uint64_t t = 0;
+    if (s.uma) {
+        for (int i = 0; i < LLAMA_MEM_HOST_N; i++) {
+            t += std::min(s.host_seen[i], s.host_res[i]);
+        }
+    }
+    return t;
 }
 
 // the buffers that the library tracks, as the devices see them: with one physical pool the host reservations are part of what the devices report in use, so they are tracked too
 // (otherwise they would be in `unaccounted` and counted a second time through the host reservations)
 inline uint64_t llama_mem_plan_tracked(const llama_mem_plan_state & s) {
-    return s.fixed + llama_mem_plan_transit(s, s.cache_cur) + s.compute + s.cache_cur + s.kv_tgt_cur + s.kv_dft_cur + llama_mem_plan_host_in_device_budget(s);
+    return s.fixed + llama_mem_plan_transit(s, s.cache_cur) + s.compute + s.cache_cur + s.kv_tgt_cur + s.kv_dft_cur + llama_mem_plan_host_in_reading(s);
 }
 
 // the highest device memory while the capacity changes from ctx_cur to n with the cache at the given size (the cache is set before: a cache resize runs first)
@@ -326,7 +341,21 @@ inline uint64_t llama_mem_plan_cache_peak(const llama_mem_plan_state & s, uint64
 
 // the graph reserve that is still held: the estimate of the memory that the backend keeps for captured graphs, less what has appeared in the untracked memory since (it is counted there from then on)
 inline uint64_t llama_mem_plan_graph_held(const llama_mem_plan_state & s) {
-    return llama_mem_plan_sat_sub(s.graph_reserve, s.graph_seen);
+    return llama_mem_plan_sat_sub(s.graph_reserve, std::min(s.graph_seen, s.graph_captured));
+}
+
+// the compute buffers that the next decode needs while the KV cache is on the host tier: a relocation drops the scheduler (the compute buffers read 0), the restore reserves them again,
+// so the limit holds them (the restore reserve holds the KV bytes, this holds the scratch) until the KV cache is back on the device
+// the compute buffers that were last seen: a reading of the buffers now, while any KV is on the host, does not lower it (a relocation of the target alone leaves the draft's scheduler,
+// whose smaller figure would otherwise become the reference and release the reserve of the target's scratch)
+inline void llama_mem_plan_compute_seen(llama_mem_plan_state & s, uint64_t compute) {
+    if (compute > 0 && (s.kv_tgt_host + s.kv_dft_host == 0 || compute > s.compute_ref)) {
+        s.compute_ref = compute;
+    }
+}
+
+inline uint64_t llama_mem_plan_resume_reserve(const llama_mem_plan_state & s) {
+    return s.kv_tgt_host + s.kv_dft_host > 0 ? llama_mem_plan_sat_sub(s.compute_ref, s.compute) : 0;
 }
 
 // the consumers report what they keep on the host: the expert host tier (stream A, llama_moe_cache::host_tier_bytes), and the KV on the host tier with the device bytes that its restore needs (stream C)
@@ -343,13 +372,14 @@ inline void llama_mem_plan_kv_tiers_set(llama_mem_plan_state & s, uint64_t host_
 
 // the highest peak that the plan allows: the budget less the margin, and when the free memory of the device is known, what is in use now plus what is free less the margin
 // with one physical pool the host reservations come off the budget (the free memory of the devices already shows the host memory that is allocated); the graph reserve comes off both,
-// and so does the restore reserve of the KV that is on the host
+// and so do the restore reserve of the KV that is on the host and the compute buffers that the next decode reserves again
 inline uint64_t llama_mem_plan_limit(const llama_mem_plan_state & s) {
     uint64_t limit = llama_mem_plan_sat_sub(llama_mem_plan_sat_sub(s.budget, s.margin), llama_mem_plan_host_in_device_budget(s));
     if (s.free_known) {
         limit = std::min(limit, llama_mem_plan_sat_sub(llama_mem_plan_steady(s) + s.dev_free, s.margin));
     }
-    return llama_mem_plan_sat_sub(limit, llama_mem_plan_graph_held(s) + s.kv_restore);
+    // one after the other: a restore size that the KV cache could not say (UINT64_MAX) leaves nothing, it does not wrap
+    return llama_mem_plan_sat_sub(llama_mem_plan_sat_sub(llama_mem_plan_sat_sub(limit, llama_mem_plan_graph_held(s)), s.kv_restore), llama_mem_plan_resume_reserve(s));
 }
 
 // the largest cache for which a capacity change to n is within the limit, false if even an empty cache does not fit

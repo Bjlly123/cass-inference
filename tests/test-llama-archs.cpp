@@ -9,6 +9,7 @@
 #include "../src/llama-ext.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cinttypes>
 #include <cmath>
 #include <cstddef>
@@ -22,6 +23,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -2626,7 +2628,7 @@ static int test_shared_compute(const std::string & arch_filter, const size_t see
         return n;
     };
 
-    size_t n_tests = 0, n_failed = 0, n_shared = 0;
+    size_t n_tests = 0, n_failed = 0, n_shared = 0, n_relocated = 0;
     common_log_flush(common_log_main());
     LOG(template_row.c_str(), "Model arch.", "Config", "Max NMSE", "Status");
 
@@ -2669,6 +2671,7 @@ static int test_shared_compute(const std::string & arch_filter, const size_t see
         };
 
         set_env_var("LLAMA_SHARE_COMPUTE_BUFFERS", "1");
+        set_env_var("LLAMA_KV_HOST_MIB", "256");   // KV tiers on: the relocation of the target releases its scheduler
         ud.verbosity = LOG_LEVEL_OUTPUT;
         llama_context_ptr ref_t(make_ctx(256, nullptr));   // two contexts with buffers of their own
         llama_context_ptr ref_d(make_ctx(256, nullptr));
@@ -2678,6 +2681,7 @@ static int test_shared_compute(const std::string & arch_filter, const size_t see
         if (!ref_t || !ref_d || !tgt || !dft || llama_get_memory(ref_t.get()) == nullptr) {
             LOG(template_row.c_str(), llama_arch_name(arch), moe ? "MoE" : "Dense", "", "\033[1;33mSKIP\033[0m (context)");
             set_env_var("LLAMA_SHARE_COMPUTE_BUFFERS", nullptr);
+            set_env_var("LLAMA_KV_HOST_MIB", nullptr);
             continue;
         }
 
@@ -2760,6 +2764,96 @@ static int test_shared_compute(const std::string & arch_filter, const size_t see
                     fail("the draft did not attach again after the target shrank");
                 }
             }
+            // the contexts of a family work one at a time: the target and the draft decode from two threads at once (the shared compute buffers hold one graph at a time)
+            if (getenv("SHARED_COMPUTE_SKIP_THREADS") == nullptr) {
+                const int n_it = 4;
+                std::vector<std::vector<float>> ra(n_it), rb(n_it), rc(n_it), rd(n_it);
+                for (int i = 0; i < n_it; i++) {
+                    const uint32_t i0 = (uint32_t) (pos + 4*i);
+                    ra[i] = decode_logits_seq(m, ref_t.get(), tokens, i0, 4, (llama_pos) i0, 0);
+                    rc[i] = decode_logits_seq(m, ref_d.get(), tokens, i0, 4, (llama_pos) i0, 0);
+                }
+                std::atomic<bool> go(false);
+                std::thread th_t([&]() {
+                    while (!go.load()) {}
+                    for (int i = 0; i < n_it; i++) {
+                        const uint32_t i0 = (uint32_t) (pos + 4*i);
+                        rb[i] = decode_logits_seq(m, tgt.get(), tokens, i0, 4, (llama_pos) i0, 0);
+                    }
+                });
+                std::thread th_d([&]() {
+                    while (!go.load()) {}
+                    for (int i = 0; i < n_it; i++) {
+                        const uint32_t i0 = (uint32_t) (pos + 4*i);
+                        rd[i] = decode_logits_seq(m, dft.get(), tokens, i0, 4, (llama_pos) i0, 0);
+                    }
+                });
+                go.store(true);
+                th_t.join();
+                th_d.join();
+                for (int i = 0; i < n_it; i++) {
+                    const double e = std::max(nmse(ra[i], rb[i]), nmse(rc[i], rd[i]));
+                    worst = std::max(worst, std::isnan(e) ? 1.0 : e);
+                    if (!(e <= 1e-6)) {
+                        fail("concurrent decode of the target and the draft");
+                        break;
+                    }
+                }
+                pos += 4*n_it;
+            }
+            // the KV cache of the target goes to the host tier: its scheduler is released, so the draft lets go of the compute buffers of the old one
+            // (a draft that kept the old pool would hold it next to the new one the target reserves when it restores the KV cache)
+            if (shared) {
+                const int32_t rh = llama_kv_relocate(tgt.get(), LLAMA_KV_TIER_HOST, nullptr, 0);
+                if (rh == 1) {
+                    n_relocated++;
+                    const int a3 = g_share_attached;
+                    step("after the KV cache of the target was relocated", 8);   // the target restores it and reserves again, the draft attaches to the new buffers
+                    if (compute_of(dft.get()) != 0) {
+                        fail("the draft has compute buffers of its own after the relocation of the target");
+                    }
+                    if (g_share_attached <= a3) {
+                        fail("the draft did not attach again after the relocation of the target");
+                    }
+                }
+            }
+            // the target is resized while the draft decodes: the family is quiet during the resize, the draft keeps decoding what it decoded without it
+            if (r1 > 0 && getenv("SHARED_COMPUTE_SKIP_THREADS") == nullptr) {
+                const int n_it = 6;
+                std::vector<std::vector<float>> rd(n_it), rc(n_it);
+                std::atomic<bool> go(false);
+                std::atomic<bool> done(false);
+                std::thread th_d([&]() {
+                    while (!go.load()) {}
+                    for (int i = 0; i < n_it; i++) {
+                        const uint32_t i0 = (uint32_t) (pos + 4*i);
+                        rd[i] = decode_logits_seq(m, dft.get(), tokens, i0, 4, (llama_pos) i0, 0);
+                    }
+                    done.store(true);
+                });
+                go.store(true);
+                int32_t last = 0;
+                for (int k = 0; !done.load() && k < 64; k++) {
+                    last = llama_context_resize_ctx(tgt.get(), k % 2 == 0 ? 512 : 256);
+                }
+                th_d.join();
+                GGML_UNUSED(last);
+                for (int i = 0; i < n_it; i++) {
+                    const uint32_t i0 = (uint32_t) (pos + 4*i);
+                    rc[i] = decode_logits_seq(m, ref_d.get(), tokens, i0, 4, (llama_pos) i0, 0);
+                    const double e = nmse(rc[i], rd[i]);
+                    worst = std::max(worst, std::isnan(e) ? 1.0 : e);
+                    if (!(e <= 1e-6)) {
+                        fail("the draft decoded while the target was resized");
+                        break;
+                    }
+                }
+                pos += 4*n_it;
+            }
+            // the target is left resized (its draft is detached from its buffers and has not decoded since): this is the state in which it is freed next
+            if (r1 > 0) {
+                llama_context_resize_ctx(tgt.get(), 384);
+            }
             // the target is freed before its draft (upstream asserts that the draft goes first): the draft keeps working with a scheduler of its own
             tgt.reset();
             ref_t.reset();
@@ -2776,6 +2870,7 @@ static int test_shared_compute(const std::string & arch_filter, const size_t see
             fail(std::string("exception: ") + err.what());
         }
         set_env_var("LLAMA_SHARE_COMPUTE_BUFFERS", nullptr);
+        set_env_var("LLAMA_KV_HOST_MIB", nullptr);
         if (!ok) {
             n_failed++;
         }
@@ -2787,6 +2882,11 @@ static int test_shared_compute(const std::string & arch_filter, const size_t see
     LOG("architectures whose draft shared the compute buffers of its target: %zu of %zu\n", n_shared, n_tests);
     if (arch_filter.empty() && n_tests > 0 && n_shared == 0) {
         LOG("no architecture shared the compute buffers: the run proves nothing\n");
+        n_failed++;
+    }
+    LOG("architectures whose target relocated its KV cache while the draft shared its compute buffers: %zu\n", n_relocated);
+    if (arch_filter.empty() && n_tests > 0 && n_relocated == 0) {
+        LOG("no architecture relocated its KV cache: the relocation case proves nothing\n");
         n_failed++;
     }
     if (n_tests == 0) {

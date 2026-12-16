@@ -1,4 +1,5 @@
 #include "llama-kv-cache.h"
+#include "llama-mem-host.h"
 
 #include "llama-impl.h"
 #include "llama-io.h"
@@ -1087,6 +1088,10 @@ int32_t llama_kv_cache::resize_inplace(uint32_t kv_size_new, int32_t * fail_budg
 // runs the attention of that layer on the CPU (as with --no-kv-offload), which the context avoids by restoring the layers before a decode
 //
 
+llama_kv_cache::~llama_kv_cache() {
+    llama_mem_host::set(this, LLAMA_MEM_HOST_OWNER_KV, 0);
+}
+
 llama_memory_i::kv_tier_stats llama_kv_cache::get_kv_tier_stats() const {
     kv_tier_stats st;
 
@@ -1112,6 +1117,8 @@ llama_memory_i::kv_tier_stats llama_kv_cache::get_kv_tier_stats() const {
             st.device_bytes += n;
         }
     }
+    // the host ceiling of the process (LLAMA_MEM_HOST_BUDGET_MIB) counts what this cache holds on the host (every relocation reads the stats afterwards)
+    llama_mem_host::set(this, LLAMA_MEM_HOST_OWNER_KV, st.host_bytes);
 
     return st;
 }
@@ -1289,6 +1296,11 @@ bool llama_kv_cache::relocate_layer(uint32_t ikv, bool to_host, const char * inj
 }
 
 int32_t llama_kv_cache::relocate(bool to_host, const std::vector<int32_t> & ids, const std::function<void()> & before_first_move, uint32_t * n_hit, std::vector<int32_t> * moved_out, std::string * err) {
+    // what this cache holds on the host is in the ledger of the process when the call returns, on every exit: the next cache of a hybrid memory checks the budget against it
+    struct ledger_guard {
+        const llama_kv_cache * c;
+        ~ledger_guard() { try { c->get_kv_tier_stats(); } catch (...) {} }
+    } ledger_guard_{ this };
     if (n_hit) {
         *n_hit = 0;
     }
@@ -1358,6 +1370,15 @@ int32_t llama_kv_cache::relocate(bool to_host, const std::vector<int32_t> & ids,
                     }
                     in_use += n;
                 }
+            }
+            // the host ceiling of the process (LLAMA_MEM_HOST_BUDGET_MIB): what the expert tier and the other caches hold counts against it
+            const uint64_t host_room = llama_mem_host::room_for(this);
+            if (in_use != SIZE_MAX && add <= SIZE_MAX - in_use && host_room != UINT64_MAX && (uint64_t) in_use + add > host_room) {
+                if (err) {
+                    *err = "the host memory budget would be exceeded (LLAMA_MEM_HOST_BUDGET_MIB): " + std::to_string(((uint64_t) in_use + add + 1048575)/1048576) + " MiB of KV cache on the host tier needed, " +
+                            std::to_string(host_room/1048576) + " MiB left for it after the other host consumers";
+                }
+                return -1;
             }
             if (in_use == SIZE_MAX || add > SIZE_MAX - in_use || in_use + add > tier_host_max) {
                 if (err) {

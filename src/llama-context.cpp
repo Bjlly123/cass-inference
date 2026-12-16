@@ -257,6 +257,13 @@ llama_context::llama_context(
 
     // kept for every architecture, cparams.ctx_other only for the ones that read the parent's state
     ctx_parent = params.ctx_other;
+    fam_mutex = ctx_parent != nullptr && ctx_parent->fam_mutex ? ctx_parent->fam_mutex : std::make_shared<std::recursive_mutex>();
+    share_enabled = sched_share_enabled();
+    // from here to the end of the constructor the family is quiet: a context that is being made registers with its parent and can attach to (and grow) its compute buffers
+    std::unique_lock<std::recursive_mutex> ctor_lock;
+    if (share_enabled) {
+        ctor_lock = std::unique_lock<std::recursive_mutex>(*fam_mutex);
+    }
 
     // TODO: more generic
     if (model.arch == LLM_ARCH_GEMMA4_ASSISTANT) {
@@ -658,10 +665,16 @@ llama_context::llama_context(
     if (sched_child) {
         ctx_parent->ctx_children.push_back(this);
     }
+    if (ctx_parent != nullptr) {
+        ctx_parent->ctx_dependents.push_back(this);
+    }
     ctor_done = true;
 }
 
 llama_context::~llama_context() {
+    // the family is quiet while this context goes
+    auto fam_lock = family_lock();
+
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
 
@@ -670,7 +683,16 @@ llama_context::~llama_context() {
 
     // the children allocate their graphs in the compute buffers of this context: they let go of them first (upstream asserts that they were freed before; a live resize can free either side first)
     sched_detach_children(true);
+    // the dependents that are not attached (a resize detached them) forget this context too, and this context forgets its parent
+    for (llama_context * d : ctx_dependents) {
+        d->ctx_parent = nullptr;
+    }
+    ctx_dependents.clear();
     sched_leave_parent();
+    if (ctx_parent != nullptr) {
+        auto & deps = ctx_parent->ctx_dependents;
+        deps.erase(std::remove(deps.begin(), deps.end(), this), deps.end());
+    }
 
     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
     if (!model.no_alloc() && !opt_ctx && sched) {
@@ -857,6 +879,25 @@ void llama_context::sched_new(const sched_params & params) {
     sched_params_cur = params;
 }
 
+// opt-in (upstream shares by default): LLAMA_SHARE_COMPUTE_BUFFERS=1, or LLAMA_MEM_PHASE_REUSE=1 with a memory budget (the plan then counts the one shared buffer)
+bool llama_context::sched_share_enabled() {
+    const char * env = getenv("LLAMA_SHARE_COMPUTE_BUFFERS");
+    if (env && *env) {
+        return atoi(env) != 0;
+    }
+    const char * ph = getenv("LLAMA_MEM_PHASE_REUSE");
+    const char * bg = getenv("LLAMA_MEM_BUDGET_MIB");
+    return ph && *ph && atoi(ph) > 0 && bg && *bg && atoll(bg) > 0;
+}
+
+std::unique_lock<std::recursive_mutex> llama_context::family_lock() {
+    // always when sharing is on: a context with no draft yet is the parent of one that is made while it decodes
+    if (share_enabled && fam_mutex) {
+        return std::unique_lock<std::recursive_mutex>(*fam_mutex);
+    }
+    return std::unique_lock<std::recursive_mutex>();
+}
+
 // a context with a parent (the target of a draft context: MTP, DFlash, Eagle3, a draft model) never computes at the same
 // time as it, so it can allocate its graphs in the compute buffers of the parent
 llama_context * llama_context::sched_shared_parent() const {
@@ -865,20 +906,8 @@ llama_context * llama_context::sched_shared_parent() const {
         return nullptr;
     }
 
-    // opt-in (upstream shares by default): LLAMA_SHARE_COMPUTE_BUFFERS=1, or LLAMA_MEM_PHASE_REUSE=1 with a memory budget (the plan then counts the one shared buffer)
-    {
-        const char * env = getenv("LLAMA_SHARE_COMPUTE_BUFFERS");
-        bool on = false;
-        if (env && *env) {
-            on = atoi(env) != 0;
-        } else {
-            const char * ph = getenv("LLAMA_MEM_PHASE_REUSE");
-            const char * bg = getenv("LLAMA_MEM_BUDGET_MIB");
-            on = ph && *ph && atoi(ph) > 0 && bg && *bg && atoll(bg) > 0;
-        }
-        if (!on) {
-            return nullptr;
-        }
+    if (!share_enabled) {
+        return nullptr;
     }
 
     // pipeline parallelism keeps several copies of the split inputs in flight
@@ -2127,6 +2156,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 }
 
 int llama_context::encode(const llama_batch_ext & batch_inp) {
+    auto fam_lock = family_lock();   // one context of a family that shares compute buffers works at a time
+    if (fam_lock.owns_lock()) {
+        sched_sync_family();   // the work that another context of the family left in the shared buffers is done before this one writes there
+    }
     if (moe_cache_unusable) {
         LLAMA_LOG_ERROR("%s: a MoE cache resize failed and the context has no scheduler, resize the cache again first\n", __func__);
         return -1;
@@ -2415,6 +2448,10 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
 }
 
 int llama_context::decode(const llama_batch_ext & batch_inp) {
+    auto fam_lock = family_lock();   // one context of a family that shares compute buffers works at a time
+    if (fam_lock.owns_lock()) {
+        sched_sync_family();   // the work that another context of the family left in the shared buffers is done before this one writes there
+    }
     if (moe_cache_unusable) {
         LLAMA_LOG_ERROR("%s: a MoE cache resize failed and the context has no scheduler, resize the cache again first\n", __func__);
         return -1;
@@ -3228,6 +3265,7 @@ void llama_context::output_reorder() {
 // not thread-safe with decode: the caller runs it between two decodes
 // no exception leaves this function: if the state after an exception is unknown the context is marked unusable
 int32_t llama_context::moe_cache_resize(size_t size) {
+    auto fam_lock = family_lock();
     // the context is only marked unusable if the teardown started and the run did not complete: an exception before that leaves it untouched
     bool teardown_started = false;
     bool run_done = false;
@@ -3498,7 +3536,7 @@ const char * llama_context::moe_cache_info() {
         json += ",\"cache_mib\":" + std::to_string(cache/1048576);
         json += ",\"transit_bytes\":" + std::to_string(transit);                     // in cache_bytes: the transit buffer of the upload stream, 0 if the stream is off, failed or not allocated
         json += ",\"transit_expected_bytes\":" + std::to_string(moe_transit_expected); // what a cache that is built again has when the stream is set up, 0 if it never was
-        json += ",\"host_tier_bytes\":" + std::to_string(moe_cache ? moe_cache->host_tier_bytes() : 0); // the host memory of the expert host tier (LLAMA_MOE_HOST_TIER_MIB), 0 without one: the memory plan's host domain reads it
+        json += ",\"host_tier_bytes\":" + std::to_string(moe_cache ? moe_cache->host_tier_bytes() : 0) + ",\"host_tier_touched_bytes\":" + std::to_string(moe_cache ? moe_cache->host_tier_touched_bytes() : 0); // the host memory of the expert host tier (LLAMA_MOE_HOST_TIER_MIB), 0 without one: the memory plan's host domain reads it
         json += ",\"resizes\":" + std::to_string(moe_resizes);
         json += ",\"failed\":" + std::to_string(moe_resize_fails);
         json += ",\"last_us\":" + std::to_string(moe_resize_last_us);
@@ -5004,6 +5042,7 @@ static bool llama_ctx_resize_cells_shared(const llama_memory_i * mem, uint32_t n
 // is not refused by the check but fails while the state is read into the new module, which is refused as well (-1, nothing changed)
 // a context whose memory is read by another context (the draft of an assistant model) cannot be seen from here: the caller must not resize the target then (the server checks llama_get_ctx_other of its draft)
 int32_t llama_context::memory_resize(uint32_t n_ctx_req, bool dry_run) {
+    auto fam_lock = family_lock();
     const uint32_t n_ctx_old     = cparams.n_ctx;
     const uint32_t n_ctx_seq_old = cparams.n_ctx_seq;
 
@@ -5553,6 +5592,7 @@ void llama_context::kv_tier_release_graphs() {
     }
     gf_res_reserve->reset();
     gf_res_prev_active = nullptr;
+    sched_detach_children(false);   // a draft that shares these compute buffers lets go of them: it would keep the old pool next to the new one the target reserves after the restore
     sched.reset();
     sched_need_reserve = true;
 }
@@ -5746,6 +5786,7 @@ bool llama_context::kv_tier_restore(const char * who, std::string * err) {
 }
 
 int32_t llama_context::kv_relocate(llama_kv_tier tier, const int32_t * layers, int32_t n_layers) {
+    auto fam_lock = family_lock();
     std::string err;
     int32_t r = -1;
 
@@ -5862,6 +5903,7 @@ static void llama_set_param(struct ggml_tensor * tensor, llama_opt_param_filter 
 }
 
 void llama_context::opt_init(struct llama_model * model, struct llama_opt_params lopt_params) {
+    auto fam_lock = family_lock();   // it reserves the compute buffers
     GGML_ASSERT(!opt_ctx);
     model->hparams.n_ctx_train = lopt_params.n_ctx_train > 0 ? lopt_params.n_ctx_train : n_ctx();
     const uint32_t n_batch     = std::min(this->n_batch(),  model->hparams.n_ctx_train);
