@@ -761,7 +761,7 @@ int main() {
 
     // review round: a GO never plans a peak above the limit, to the byte
     {
-        for (uint64_t extra : { 0ull, 1ull, 1000ull, MIB - 1, MIB, MIB + 1 }) {
+        for (uint64_t extra : std::initializer_list<uint64_t>{ 0, 1, 1000, MIB - 1, MIB, MIB + 1 }) {
             auto s = base();
             s.cache_cur = 4256 * MIB + extra;
             auto r = llama_mem_plan_ctx_grow(s, 4097);
