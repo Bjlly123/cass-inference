@@ -3307,10 +3307,9 @@ void llama_context::moe_stats_reset() {
 void llama_context::moe_stats_release() noexcept {
     try {
         if (moe_cache) {
-            // the read-ahead jobs of the last graph are released (and counted) by the next graph or by the profile log:
-            // release them now, the device is synchronized, so that a resize does not drop their counts
-            moe_cache->readahead_finish();
-            moe_cache->stats_end_graph();
+            // releases the read-ahead jobs of the last graph (the device is synchronized) and folds the open counters, the unused
+            // transit read-ahead counted as wasted, so that a resize drops no counts
+            moe_cache->stats_retire();
             moe_stats_base.add(moe_cache->stats());
         }
     } catch (...) {
@@ -3622,17 +3621,23 @@ ggml_status llama_context::graph_compute(
             moe_cache->readahead_finish();
             const double ms  = 1e-3;
             const double mib = 1.0/(1024.0*1024.0);
+            char tr[160] = "";
+            if (moe_prof->transit) {
+                snprintf(tr, sizeof(tr), " | transit: served %.1f MiB, uploaded %.1f MiB, wasted %.1f MiB, wait %.1f ms",
+                        moe_prof->bytes_transit*mib, moe_prof->bytes_tr_up*mib, moe_prof->bytes_tr_wasted*mib, moe_prof->us_tr_wait*ms);
+            }
             LLAMA_LOG_INFO("moe prefill profile: tokens = %d, layers = %d, copies = %d, experts used = %.1f%%, issue wall = %.1f ms | "
                     "between copies (compute + scheduler wait) = %.1f ms, ids = %.1f ms, copy = %.1f ms, flush = %.1f ms "
                     "(ssd wait = %.1f ms, slot wait = %.1f ms, read-ahead wait = %.1f ms), read-ahead plan = %.1f ms | "
                     "MiB: cache d2d = %.1f, direct I/O = %.1f, mmap = %.1f, read-ahead = %.1f | "
-                    "read-ahead jobs = %d, late = %d, read %.1f MiB, uploaded %.1f MiB\n",
+                    "read-ahead jobs = %d, late = %d, read %.1f MiB, uploaded %.1f MiB%s\n",
                     (int) moe_prof->n_tokens, (int) moe_prof->n_layers, (int) moe_prof->n_callbacks,
                     moe_prof->n_total > 0 ? 100.0*moe_prof->n_used/moe_prof->n_total : 0.0, t_wall*ms,
                     moe_prof->us_gap*ms, moe_prof->us_ids*ms, moe_prof->us_copy*ms, moe_prof->us_flush*ms,
                     moe_prof->us_read_wait*ms, moe_prof->us_slot_wait*ms, moe_prof->us_stage_wait*ms, moe_prof->us_ra_plan*ms,
                     moe_prof->bytes_d2d*mib, moe_prof->bytes_direct*mib, moe_prof->bytes_mmap*mib, moe_prof->bytes_staged*mib,
-                    (int) moe_prof->n_ra_jobs, (int) moe_prof->n_ra_late, moe_prof->bytes_ra_planned*mib, moe_prof->bytes_ra_used*mib);
+                    (int) moe_prof->n_ra_jobs, (int) moe_prof->n_ra_late, moe_prof->bytes_ra_planned*mib, moe_prof->bytes_ra_used*mib,
+                    tr);
         }
         moe_cache->stats_end_graph();
     }

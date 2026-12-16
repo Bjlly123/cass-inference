@@ -120,6 +120,8 @@ public:
     void stats_prompt_tensor(const ggml_tensor * w, const std::vector<bool> & used);
     // after a graph is issued: adds the counters of the large ubatch to the totals
     void stats_end_graph();
+    // before the cache is released: the read-ahead jobs that are left are released (waits for their uploads) and their counters, with the waste of the transit, are added to the totals
+    void stats_retire();
 
     // a copy of the cumulative counters of this cache, see llama_moe_stats; the main thread, between graphs
     llama_moe_stats stats() const;
@@ -133,6 +135,8 @@ public:
     // readahead_begin: the copy of the host experts w to dst starts, used = the experts the ubatch selects in this layer; the uploads queued until
     // readahead_end may be served from staging memory
     // readahead_end: after flush_uploads, plans and starts the reads of the next tensors
+    // with LLAMA_MOE_UPLOAD_STREAM=1 (default off, effective only with the read-ahead) the read experts of the next tensors are also uploaded to a transit buffer
+    // on the device by a second stream while the device computes the current tensor, and the uploads of the next tensor copy them on the device
     // both do nothing if the read-ahead is off or the ubatch is small (fewer than 64 tokens, or fewer than 2 selections per expert; the next layer is read
 // before its selection is known only from 256 tokens and 8 selections per expert); an error inside them switches the read-ahead off
     void readahead_begin(const ggml_tensor * w, const std::vector<bool> & used, int64_t n_tokens, ggml_backend_t backend);

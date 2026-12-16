@@ -41,8 +41,14 @@ struct llama_moe_prefill_profile {
     int64_t n_staged     = 0; // uploads from the read-ahead staging buffer
     int64_t n_ssd_reads  = 0; // reads of the SSD with direct I/O, in the foreground and by the read-ahead
     size_t  bytes_ssd_read = 0; // bytes of these reads, as aligned for the device
+    // LLAMA_MOE_UPLOAD_STREAM, with the read-ahead: the transit buffer on the device
+    size_t  bytes_transit   = 0; // copied from the transit buffer on the device instead of uploaded over the bus after the previous tensor was computed
+    size_t  bytes_tr_up     = 0; // uploaded to the transit buffer by the upload stream (during the compute of the earlier tensors)
+    size_t  bytes_tr_wasted = 0; // of these, never copied out (speculative reads of the next layer that the batch did not select, or a tensor that did not use them)
+    int64_t us_tr_wait      = 0; // the copy callback waiting for the uploader to finish issuing a segment
+    bool    transit         = false; // the upload stream is on (kept by reset)
 
-    void reset() { *this = llama_moe_prefill_profile(); }
+    void reset() { const bool t = transit; *this = llama_moe_prefill_profile(); transit = t; }
 };
 
 // cumulative counters of the expert cache and of the expert transfers, always on, see llama_moe_cache::stats and docs/cie/telemetry.md
@@ -67,12 +73,15 @@ struct llama_moe_phase_stats {
     uint64_t bytes_ra_planned = 0; // read ahead into staging memory
     uint64_t bytes_ra_used    = 0; // of which uploaded: the rest is wasted prefetch
     uint64_t n_ra_jobs = 0, n_ra_late = 0;
+    // the upload stream (LLAMA_MOE_UPLOAD_STREAM): bytes copied out of the transit buffer on the device, uploaded to it, and of those never copied out
+    uint64_t bytes_transit = 0, bytes_tr_up = 0, bytes_tr_wasted = 0;
 
     // microseconds, only what the copy callbacks measure, not the whole time of the phase
     int64_t us_gap = 0;        // between callbacks: what the device computes plus what the scheduler waits for
     int64_t us_read_wait = 0;  // waiting for a read of the SSD
     int64_t us_slot_wait = 0;  // waiting for an earlier upload to free a staging slot
     int64_t us_stage_wait = 0; // waiting for a read-ahead read
+    int64_t us_tr_wait = 0;    // waiting for the uploader to issue a segment of the transit buffer
 
     // per layer of the model, the units of hits and misses; empty until the layer is used
     // the decode phase counts the layers that the host plans (not those that look up the cache within the graph, which only report the totals)
@@ -89,6 +98,8 @@ struct llama_moe_phase_stats {
         bytes_ra_used += p.bytes_ra_used;
         n_ra_jobs += p.n_ra_jobs;
         n_ra_late += p.n_ra_late;
+        bytes_transit += p.bytes_transit; bytes_tr_up += p.bytes_tr_up; bytes_tr_wasted += p.bytes_tr_wasted;
+        us_tr_wait += p.us_tr_wait;
         us_gap += p.us_gap;
         us_read_wait += p.us_read_wait;
         us_slot_wait += p.us_slot_wait;
@@ -136,6 +147,7 @@ struct llama_moe_phase_stats {
         n_mmap += o.n_mmap; bytes_mmap += o.bytes_mmap; n_staged += o.n_staged; bytes_staged += o.bytes_staged;
         n_ssd_reads += o.n_ssd_reads; bytes_ssd_read += o.bytes_ssd_read;
         bytes_ra_planned += o.bytes_ra_planned; bytes_ra_used += o.bytes_ra_used; n_ra_jobs += o.n_ra_jobs; n_ra_late += o.n_ra_late;
+        bytes_transit += o.bytes_transit; bytes_tr_up += o.bytes_tr_up; bytes_tr_wasted += o.bytes_tr_wasted; us_tr_wait += o.us_tr_wait;
         us_gap += o.us_gap; us_read_wait += o.us_read_wait; us_slot_wait += o.us_slot_wait; us_stage_wait += o.us_stage_wait;
         const size_t n = std::min(o.layer_hits.size(), o.layer_misses.size());
         if (!fit_layers(n)) {
@@ -191,6 +203,10 @@ inline void llama_moe_stats_phase_json(std::string & json, const llama_moe_phase
     u("readahead_used_bytes", p.bytes_ra_used);
     u("readahead_jobs", p.n_ra_jobs);
     u("readahead_late", p.n_ra_late);
+    u("transit_bytes", p.bytes_transit);
+    u("transit_uploaded_bytes", p.bytes_tr_up);
+    u("transit_wasted_bytes", p.bytes_tr_wasted);
+    u("us_transit_wait", (uint64_t) p.us_tr_wait);
     u("us_gap", (uint64_t) p.us_gap);
     u("us_ssd_wait", (uint64_t) p.us_read_wait);
     u("us_slot_wait", (uint64_t) p.us_slot_wait);

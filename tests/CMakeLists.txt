@@ -376,6 +376,9 @@ llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
 # the internal ops of the MoE expert cache, on the devices that have them
 llama_build_and_test(test-moe-cache-ops.cpp LINK ggml)
 
+# a microbenchmark (needs a device, prints timings, is not a test): does an upload on a second backend instance overlap a compute on the first
+llama_build(test-upload-overlap.cpp LINK ggml)
+
 # the decision and the release-then-build driver of the run-time resize of the MoE cache, which have no device dependency
 llama_build_and_test(test-moe-resize.cpp ${PROJECT_SOURCE_DIR}/src/llama-moe-resize.cpp LABEL behavior LINK ggml)
 target_include_directories(test-moe-resize PRIVATE ${PROJECT_SOURCE_DIR}/src)

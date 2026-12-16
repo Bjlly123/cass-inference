@@ -718,7 +718,8 @@ struct moe_cache_reader {
     llama_moe_prefill_profile * prof = nullptr;
 
     // set by the read-ahead: uploads the range from staging memory that holds its bytes and returns true, or returns false
-    std::function<bool(ggml_backend_t, const range &)> staged;
+    // it may serve a part of the range and add the rest, as ranges, to the last argument (then it returns true)
+    std::function<bool(ggml_backend_t, const range &, std::vector<range> &)> staged;
     // called when upload() returns or throws after it may have served ranges: records when the uploads from the staging memory are done
     std::function<void(ggml_backend_t)> staged_fence;
 
@@ -746,7 +747,7 @@ struct moe_cache_reader {
         } fence{ *this, backend, (bool) staged && ok };
         if (staged && ok) {
             for (const range & r : all_ranges) {
-                if (!staged(backend, r)) {
+                if (!staged(backend, r, rest)) {
                     rest.push_back(r);
                 }
             }
@@ -888,6 +889,17 @@ struct moe_cache_readahead {
         size_t          piece0; // first piece of the extent
     };
 
+    // LLAMA_MOE_UPLOAD_STREAM: a piece of a run of experts that is uploaded to the transit buffer in one copy
+    struct seg {
+        size_t  run;                // of the job
+        size_t  off;                // in the run
+        size_t  n;                  // bytes
+        size_t  piece0;             // the pieces of the job that hold its bytes
+        size_t  piece1;
+        int32_t slot  = -1;         // of the transit buffer, once taken
+        uint8_t state = 0;          // 0 = not uploaded, 1 = in a slot, 2 = done with: served or given up
+    };
+
     struct job {
         int64_t             pos   = -1;      // of the tensor in the order of the large-batch copies, -1 if the job is free
         const ggml_tensor * w     = nullptr;
@@ -904,6 +916,32 @@ struct moe_cache_readahead {
         bool   ev_rec  = false;              // ev was recorded after the uploads
         bool   unfenced = false;             // uploads from the arena were issued after the last record of ev
         ggml_backend_event_t ev = nullptr;   // done when the uploads from the arena are done
+        std::vector<seg>    segs;            // with the transit: the segments of the runs in order, of run r from run_seg0[r]
+        std::vector<size_t> run_seg0;
+        size_t seg_next  = 0;                // the next segment the uploader takes
+        int    n_busy    = 0;                // segments the uploader is issuing
+        bool   tr_closed = false;            // nothing more is uploaded to the transit for it: its tensor is being or was copied
+    };
+
+    // the transit buffer on the device: slots of tr_seg_size bytes that the uploader fills from the arenas on its own stream and that the copy of a tensor
+    // empties into the device copy with a device-to-device copy on the stream of the compute
+    // a slot is free -> uploading (the uploader is issuing the copy) -> ready (the copy and its event ev_up are issued) -> served (the copy out of it is issued and
+    // ev_cons is recorded after it on the stream of the compute) -> uploading again, after the uploader's stream has waited for ev_cons
+    // ready -> free when the job is released without having served it (the bytes were never visible)
+    static constexpr size_t tr_seg_size = 4ull*1024*1024;
+    struct tr_slot {
+        uint8_t state = 0;                   // 0 = free, 1 = uploading, 2 = ready, 3 = served
+        job *   owner = nullptr;
+        size_t  seg   = 0;                   // of the owner
+        size_t  n     = 0;                   // bytes uploaded
+        size_t  served = 0;                  // bytes copied out
+        bool    up_rec    = false;           // ev_up was recorded after the upload
+        bool    cons_rec  = false;           // ev_cons was recorded after the copy out
+        bool    wait_cons = false;           // the upload must follow the copy out that ev_cons marks
+        bool    waited    = false;           // the stream of the compute waits for ev_up
+        bool    used_cb   = false;           // listed in tr_used
+        ggml_backend_event_t ev_up   = nullptr;
+        ggml_backend_event_t ev_cons = nullptr;
     };
 
     moe_cache_reader & rd;
@@ -928,6 +966,25 @@ struct moe_cache_readahead {
     std::condition_variable cv_done;
     std::deque<job *> queue;
     bool stop = false;
+
+    // LLAMA_MOE_UPLOAD_STREAM
+    bool tr_on   = false;
+    bool tr_stop = false;
+    bool tr_failed = false;                   // the uploader stopped after a failure that it could not fence: no slot is taken any more
+    int  up_ready = 0;                        // the uploader thread: 0 = starting, 1 = it can use the device, -1 = it cannot
+    ggml_backend_ptr        up_be;            // a second backend instance on the device: a second stream, used by the uploader thread only
+    ggml_backend_buffer_ptr tr_buf;
+    ggml_tensor             tr_t = {};        // the whole transit buffer as a tensor, the base of the views
+    ggml_tensor             tv_src = {};      // views for the copies out of the transit, used by the thread of the copy callback only
+    ggml_tensor             tv_dst = {};
+    std::vector<tr_slot>    tr_slots;
+    size_t                  tr_next = 0;
+    std::vector<size_t>     tr_used;          // slots the current copy served from
+    std::thread             up_thread;
+    // counters, with the mutex; moved to the profile when a job is released
+    size_t c_tr_up = 0;                       // bytes uploaded to the transit
+    size_t c_tr_served = 0;                   // bytes copied out of it
+    size_t c_tr_wasted = 0;                   // uploaded and never copied out
 
     moe_cache_readahead(moe_cache_reader & rd, ggml_backend_t backend, size_t arena_bytes, int32_t n_jobs) : rd(rd), backend(backend) {
         try {
@@ -979,12 +1036,14 @@ struct moe_cache_readahead {
             stop = true;
         }
         cv_work.notify_all();
+        cv_done.notify_all();
         for (auto & t : workers) {
             if (t.joinable()) {
                 t.join();
             }
         }
         workers.clear();
+        shutdown_transit();
         // the backend may already be freed, the events belong to the device
         for (job & j : jobs) {
             if (j.ev) {
@@ -1077,6 +1136,27 @@ struct moe_cache_readahead {
                 j.runs.clear();
                 return false;
             }
+            j.segs.clear();
+            j.run_seg0.clear();
+            j.seg_next  = 0;
+            j.n_busy    = 0;
+            j.tr_closed = false;
+            if (tr_on) {
+                for (size_t ri = 0; ri < j.runs.size(); ++ri) {
+                    const run & rn = j.runs[ri];
+                    j.run_seg0.push_back(j.segs.size());
+                    for (size_t off = 0; off < rn.len; off += tr_seg_size) {
+                        const size_t n = std::min(tr_seg_size, rn.len - off);
+                        seg s;
+                        s.run    = ri;
+                        s.off    = off;
+                        s.n      = n;
+                        s.piece0 = rn.piece0 + (rn.skew + off)/moe_cache_reader::slot_size;
+                        s.piece1 = rn.piece0 + (rn.skew + off + n - 1)/moe_cache_reader::slot_size;
+                        j.segs.push_back(s);
+                    }
+                }
+            }
             std::vector<uint8_t> state(j.pieces.size(), 0);
             {
                 std::lock_guard<std::mutex> lock(mutex);
@@ -1087,20 +1167,451 @@ struct moe_cache_readahead {
                 j.w      = w;
             }
         } catch (...) {
+            // the uploader reads these under the mutex
+            std::lock_guard<std::mutex> lock(mutex);
             j.runs.clear();
             j.pieces.clear();
             j.state.clear();
+            j.segs.clear();
+            j.run_seg0.clear();
             j.queued = false;
             j.pos    = -1;
             j.w      = nullptr;
             return false;
         }
         cv_work.notify_all();
+        cv_done.notify_all(); // the uploader
+        return true;
+    }
+
+    // ---- LLAMA_MOE_UPLOAD_STREAM ------------------------------------------------------------------------------------------------------------------
+
+    // the transit buffer of bytes on the device and the uploader thread; false if it cannot be had (the read-ahead then works as without it)
+    bool init_transit(size_t bytes) {
+        try {
+            ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+            const size_t n = bytes/tr_seg_size;
+            if (!ok || n < 2) {
+                return false;
+            }
+            up_be.reset(ggml_backend_dev_init(dev, nullptr));
+            ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(dev);
+            tr_buf.reset(up_be && buft ? ggml_backend_buft_alloc_buffer(buft, n*tr_seg_size) : nullptr);
+            void * base = tr_buf ? ggml_backend_buffer_get_base(tr_buf.get()) : nullptr;
+            if (base == nullptr) {
+                shutdown_transit();
+                return false;
+            }
+            tr_t = {};
+            tr_t.type   = GGML_TYPE_I8;
+            tr_t.buffer = tr_buf.get();
+            tr_t.data   = base;
+            tr_t.ne[0]  = (int64_t) (n*tr_seg_size);
+            tr_t.ne[1]  = tr_t.ne[2] = tr_t.ne[3] = 1;
+            tr_t.nb[0]  = 1;
+            tr_t.nb[1]  = tr_t.nb[2] = tr_t.nb[3] = n*tr_seg_size;
+            tr_slots.resize(n);
+            tr_used.reserve(n); // a slot is listed once per copy: listing a slot cannot throw
+            for (tr_slot & sl : tr_slots) {
+                sl.ev_up   = ggml_backend_event_new(dev);
+                sl.ev_cons = ggml_backend_event_new(dev);
+                if (sl.ev_up == nullptr || sl.ev_cons == nullptr) {
+                    shutdown_transit();
+                    return false;
+                }
+            }
+            tr_stop  = false;
+            up_ready = 0;
+            up_thread = std::thread([this] { uploader(); });
+            {
+                // the thread says whether it has the device; if it has not, nothing uses the stream
+                std::unique_lock<std::mutex> lock(mutex);
+                cv_done.wait(lock, [&] { return up_ready != 0; });
+                if (up_ready < 0) {
+                    lock.unlock();
+                    shutdown_transit();
+                    return false;
+                }
+            }
+            tr_on = true;
+            return true;
+        } catch (...) {
+            try {
+                shutdown_transit();
+            } catch (...) {
+            }
+            return false;
+        }
+    }
+
+    size_t tr_bytes() const {
+        return tr_buf ? ggml_backend_buffer_get_size(tr_buf.get()) : 0;
+    }
+
+    // stops the uploader, waits for the device work that uses the transit buffer and the arenas, frees the transit buffer and its events and the second backend
+    void shutdown_transit() noexcept {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            tr_stop = true;
+        }
+        cv_done.notify_all();
+        if (up_thread.joinable()) {
+            up_thread.join();
+        }
+        tr_on = false;
+        // the stream of the uploads and the stream of the compute (through the events of the copies out) are done with the buffer
+        if (up_be) {
+            ggml_backend_synchronize(up_be.get());
+        }
+        for (tr_slot & sl : tr_slots) {
+            if (sl.ev_up) {
+                if (sl.up_rec) {
+                    ggml_backend_event_synchronize(sl.ev_up);
+                }
+                ggml_backend_event_free(sl.ev_up);
+            }
+            if (sl.ev_cons) {
+                if (sl.cons_rec) {
+                    ggml_backend_event_synchronize(sl.ev_cons);
+                }
+                ggml_backend_event_free(sl.ev_cons);
+            }
+        }
+        tr_slots.clear();
+        tr_used.clear();
+        tr_buf.reset();
+        up_be.reset();
+    }
+
+    // the next segment to upload to the transit: of the open job with the lowest position (the order of the copies), the first one whose reads are done, when a slot is
+    // free; takes the slot (the mutex is held)
+    // a segment whose read is still pending is skipped, so that a slow read does not hold up the later ones; then one slot stays free for it
+    bool pick(job *& jp, size_t & si, size_t & idx) {
+        if (tr_failed) {
+            return false;
+        }
+        for (;;) {
+            job * best = nullptr;
+            for (job & j : jobs) {
+                if (j.pos >= 0 && !j.tr_closed && j.seg_next < j.segs.size() && (best == nullptr || j.pos < best->pos)) {
+                    best = &j;
+                }
+            }
+            if (best == nullptr) {
+                return false;
+            }
+            job & j = *best;
+            while (j.seg_next < j.segs.size() && j.segs[j.seg_next].state != 0) {
+                j.seg_next++;
+            }
+            bool skipped = false;
+            for (size_t i = j.seg_next; i < j.segs.size(); ++i) {
+                seg & s = j.segs[i];
+                if (s.state != 0) {
+                    continue;
+                }
+                bool pending = false;
+                bool failed  = false;
+                for (size_t k = s.piece0; k <= s.piece1; ++k) {
+                    pending = pending || j.state[k] == 0;
+                    failed  = failed  || j.state[k] == 2;
+                }
+                if (failed) {
+                    // a failed or cancelled read: the segment is not uploaded, its copy reads the arena path or the file
+                    s.state = 2;
+                    continue;
+                }
+                if (pending) {
+                    skipped = true;
+                    continue;
+                }
+                size_t n_free = 0;
+                for (const tr_slot & sl : tr_slots) {
+                    n_free += sl.state == 0 || sl.state == 3;
+                }
+                if (n_free == 0 || (skipped && n_free < 2)) {
+                    return false;
+                }
+                for (size_t k = 0; k < tr_slots.size(); ++k) {
+                    const size_t x = (tr_next + k) % tr_slots.size();
+                    tr_slot & sl = tr_slots[x];
+                    if (sl.state != 0 && sl.state != 3) {
+                        continue;
+                    }
+                    sl.state     = 1;
+                    sl.owner     = &j;
+                    sl.seg       = i;
+                    sl.n         = s.n;
+                    sl.served    = 0;
+                    sl.wait_cons = sl.cons_rec;
+                    sl.cons_rec  = false;
+                    sl.up_rec    = false;
+                    sl.waited    = false;
+                    sl.used_cb   = false;
+                    s.slot  = (int32_t) x;
+                    s.state = 1;
+                    j.n_busy++;
+                    tr_next = (x + 1) % tr_slots.size();
+                    jp  = &j;
+                    si  = i;
+                    idx = x;
+                    return true;
+                }
+            }
+            if (skipped) {
+                return false; // reads are pending: wait for them
+            }
+            j.seg_next = j.segs.size(); // nothing left in this job: the next one
+        }
+    }
+
+    // the uploader thread: copies the segments whose reads are done from the arenas to the transit buffer, on its own stream, in the order they will be needed
+    // it never waits for the stream of the compute on the host: a slot that was copied out is waited for on the device (ev_cons)
+    void uploader() {
+        // the calls of a device API act on the current device of the calling thread, which is the first device for a new thread: allocating a buffer on the device makes
+        // it the current device of this thread (the backends set it in their buffer functions), as the thread that decodes has it
+        // without it the thread must not use the stream: init_transit waits for the answer
+        bool have_device = false;
+        try {
+            ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+            ggml_backend_buffer_ptr probe(ggml_backend_buft_alloc_buffer(ggml_backend_dev_buffer_type(dev), 4096));
+            have_device = (bool) probe;
+        } catch (...) {
+        }
+        if (!have_device) {
+            LLAMA_LOG_WARN("%s: the upload stream thread could not allocate on the device, no upload stream\n", __func__);
+        }
+        std::unique_lock<std::mutex> lock(mutex);
+        up_ready = have_device ? 1 : -1;
+        cv_done.notify_all();
+        if (!have_device) {
+            return;
+        }
+        for (;;) {
+            job * j = nullptr;
+            size_t si = 0;
+            size_t idx = 0;
+            cv_done.wait(lock, [&] { return stop || tr_stop || pick(j, si, idx); });
+            if (stop || tr_stop) {
+                return;
+            }
+            tr_slot & sl = tr_slots[idx];
+            const seg & s = j->segs[si];
+            const run & rn = j->runs[s.run];
+            const uint8_t * src = j->arena + rn.off + rn.skew + s.off;
+            const size_t n = sl.n;
+            const bool wait_cons = sl.wait_cons;
+            lock.unlock();
+            bool res = true;
+            bool fenced = true; // the device work that was queued for this segment is known to be done, or none was queued
+            try {
+                if (wait_cons) {
+                    ggml_backend_event_wait(up_be.get(), sl.ev_cons);
+                }
+                ggml_backend_tensor_set_async(up_be.get(), &tr_t, src, idx*tr_seg_size, n);
+                ggml_backend_event_record(sl.ev_up, up_be.get());
+            } catch (...) {
+                res = false;
+                // a device operation may have been queued before the failure: the slot is not written again, and the arena not reused, before they are done
+                // the copy out that the slot was waiting for (its fence was cleared when the slot was taken) is waited for on the host, then the stream of the uploads
+                try {
+                    if (wait_cons) {
+                        ggml_backend_event_synchronize(sl.ev_cons);
+                    }
+                    ggml_backend_synchronize(up_be.get());
+                } catch (...) {
+                    fenced = false;
+                }
+            }
+            lock.lock();
+            if (res) {
+                sl.up_rec = true;
+                sl.state  = 2;
+                c_tr_up  += n;
+            } else if (fenced) {
+                sl.state = 0;
+                sl.owner = nullptr;
+                j->segs[si].state = 2;
+            } else {
+                // not even that could be done: the slot is kept out of use for good and the upload stream stops
+                sl.state = 4;
+                j->segs[si].state = 2;
+                tr_failed = true;
+                LLAMA_LOG_ERROR("%s: the upload stream failed and could not be fenced, it stops\n", __func__);
+            }
+            j->n_busy--;
+            cv_done.notify_all();
+            if (tr_failed) {
+                return;
+            }
+        }
+    }
+
+    // after the copy of a job: the slots that it did not serve are free (their bytes were never visible), and the arena is not reused before the uploads from it are done
+    void release_transit(job & j) {
+        bool failed = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            failed = tr_failed;
+        }
+        if (failed && up_be) {
+            // the uploader stopped after a failure: whatever it queued is done before the arena is used again
+            try {
+                ggml_backend_synchronize(up_be.get());
+            } catch (...) {
+            }
+        }
+        for (size_t i = 0; i < j.segs.size(); ++i) {
+            const int32_t x = j.segs[i].slot;
+            if (x < 0) {
+                continue;
+            }
+            tr_slot & sl = tr_slots[x];
+            // the last record of the event of the slot, whoever owns the slot now, follows this job's upload on the stream of the uploads (an event that was
+            // never recorded is done)
+            ggml_backend_event_synchronize(sl.ev_up);
+            std::lock_guard<std::mutex> lock(mutex);
+            if (sl.owner == &j && sl.seg == i) {
+                if (sl.state == 2) {
+                    c_tr_wasted += sl.n - sl.served;
+                    sl.state = 0;
+                }
+                sl.owner = nullptr;
+            }
+        }
+    }
+
+    void flush_counters() {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (prof) {
+            prof->bytes_tr_up     += c_tr_up;
+            prof->bytes_transit   += c_tr_served;
+            prof->bytes_tr_wasted += c_tr_wasted;
+        }
+        c_tr_up = c_tr_served = c_tr_wasted = 0;
+    }
+
+    // the view of n bytes of the tensor t at offs, as a tensor of bytes that the device-to-device copy accepts
+    static void byte_view(ggml_tensor & v, ggml_tensor * t, size_t offs, size_t n) {
+        v = {};
+        ggml_tensor * base = t->view_src != nullptr ? t->view_src : t;
+        v.type     = GGML_TYPE_I8;
+        v.buffer   = t->buffer;
+        v.data     = (uint8_t *) t->data + offs;
+        v.view_src = base;
+        v.view_offs = (t->view_src != nullptr ? t->view_offs : 0) + offs;
+        v.ne[0]    = (int64_t) n;
+        v.ne[1]    = v.ne[2] = v.ne[3] = 1;
+        v.nb[0]    = 1;
+        v.nb[1]    = v.nb[2] = v.nb[3] = n;
+    }
+
+    // uploads r: the segments of it that are in the transit are copied from there on the device (after the event of their upload), the other parts of r come
+    // from the arena, or are added to rest if the arena cannot serve them
+    bool serve(ggml_backend_t be, const moe_cache_reader::range & r, std::vector<moe_cache_reader::range> & rest) {
+        if (!tr_on || cur == nullptr || be != backend || r.size == 0 || cur->segs.empty() || !rd.bad_files.empty()) {
+            return serve_arena(be, r);
+        }
+        job & j = *cur;
+        size_t ri = 0;
+        while (ri < j.runs.size() && !(r.src >= j.runs[ri].src && r.src + r.size <= j.runs[ri].src + j.runs[ri].len)) {
+            ri++;
+        }
+        if (ri == j.runs.size()) {
+            return serve_arena(be, r);
+        }
+        const run & rn  = j.runs[ri];
+        const size_t a  = (size_t) (r.src - rn.src);
+        const size_t end = a + r.size;
+        const size_t seg_end = ri + 1 < j.run_seg0.size() ? j.run_seg0[ri + 1] : j.segs.size();
+
+        size_t arena_lo = (size_t) -1; // the part of r that waits for the arena
+        size_t arena_hi = 0;
+        auto flush_arena = [&]() {
+            if (arena_lo != (size_t) -1) {
+                const moe_cache_reader::range sub{ r.dst, r.offs + (arena_lo - a), r.src + (arena_lo - a), arena_hi - arena_lo };
+                if (!serve_arena(be, sub)) {
+                    rest.push_back(sub);
+                }
+                arena_lo = (size_t) -1;
+            }
+        };
+        for (size_t si = j.run_seg0[ri] + a/tr_seg_size; si < seg_end && j.segs[si].off < end; ++si) {
+            seg & s = j.segs[si];
+            const size_t lo = std::max(a, s.off);
+            const size_t hi = std::min(end, s.off + s.n);
+            int32_t x = -1;
+            {
+                const int64_t t0 = prof ? ggml_time_us() : 0;
+                std::unique_lock<std::mutex> lock(mutex);
+                if (s.state == 1 && s.slot >= 0) {
+                    tr_slot & sl = tr_slots[s.slot];
+                    cv_done.wait(lock, [&] { return sl.state != 1; }); // the uploader is issuing it: a moment
+                    if (sl.state == 2 && sl.owner == &j && sl.seg == si) {
+                        x = s.slot;
+                    }
+                }
+                if (prof) {
+                    prof->us_tr_wait += ggml_time_us() - t0;
+                }
+            }
+            if (x < 0) {
+                if (arena_lo == (size_t) -1) {
+                    arena_lo = lo;
+                }
+                arena_hi = hi;
+                continue;
+            }
+            flush_arena();
+            tr_slot & sl = tr_slots[x];
+            if (!sl.waited) {
+                ggml_backend_event_wait(be, sl.ev_up);
+                sl.waited = true;
+            }
+            const size_t n = hi - lo;
+            const size_t dst_off = r.offs + (lo - a);
+            // the slot is listed (tr_used has room for every slot) before its copy out is queued: whatever happens after, done() records ev_cons for it, and the
+            // uploader does not write it before the stream of the uploads has waited for that record
+            if (!sl.used_cb) {
+                tr_used.push_back((size_t) x);
+                sl.used_cb = true;
+            }
+            byte_view(tv_src, &tr_t, (size_t) x*tr_seg_size + (lo - s.off), n);
+            byte_view(tv_dst, r.dst, dst_off, n);
+            ggml_backend_tensor_copy_async(be, be, &tv_src, &tv_dst);
+            sl.served += n;
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                c_tr_served += n;
+            }
+            j.used  += n;
+            j.issued = true;
+            if (verify) {
+                // the bytes that the device now holds against the mapping: the whole chain, reading back (slow)
+                ggml_backend_synchronize(be);
+                std::vector<uint8_t> back(n);
+                ggml_backend_tensor_get(r.dst, back.data(), dst_off, n);
+                n_checked++;
+                if (memcmp(back.data(), r.src + (lo - a), n) != 0) {
+                    n_bad++;
+                    LLAMA_LOG_ERROR("%s: the transit bytes of %s differ from the mapping at offset %zu, size %zu, uploading from the mapping and no longer staging this file\n", __func__, j.w->name, dst_off, n);
+                    if (const moe_cache_reader::file * f = rd.find(r.src, r.size)) {
+                        rd.bad_files.insert(f);
+                    }
+                    ggml_backend_tensor_set_async(be, r.dst, r.src + (lo - a), dst_off, n);
+                    if (prof) {
+                        prof->bytes_mmap += n; // the repair is an upload from the mapping
+                        prof->n_mmap++;
+                    }
+                }
+            }
+        }
+        flush_arena();
         return true;
     }
 
     // uploads r from the arena of the current job if the bytes of r are in one of its extents, false if not (or if their read failed)
-    bool serve(ggml_backend_t be, const moe_cache_reader::range & r) {
+    bool serve_arena(ggml_backend_t be, const moe_cache_reader::range & r) {
         if (be != backend || r.size == 0) {
             return false;
         }
@@ -1195,13 +1706,52 @@ struct moe_cache_readahead {
     // after the copy of a tensor
     void done(ggml_backend_t be) {
         fence(be);
+        job * j = cur;
         cur = nullptr;
+        if (!tr_used.empty()) {
+            // the copies out of the transit are issued: the slots may be uploaded again once the stream of the uploads has waited for these events
+            for (size_t idx : tr_used) {
+                ggml_backend_event_record(tr_slots[idx].ev_cons, be);
+            }
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                for (size_t idx : tr_used) {
+                    tr_slot & sl = tr_slots[idx];
+                    sl.cons_rec = true;
+                    sl.used_cb  = false;
+                    sl.state    = 3;
+                    c_tr_wasted += sl.n - sl.served;
+                    sl.owner->segs[sl.seg].state = 2;
+                }
+            }
+            tr_used.clear();
+        }
+        if (j != nullptr && tr_on) {
+            // the segments of this tensor that were not copied out are of no use any more (its job is closed): their slots are free for the next tensor
+            // the arena is still not reused before the uploads from it are done, see release_transit
+            std::lock_guard<std::mutex> lock(mutex);
+            for (size_t i = 0; i < j->segs.size(); ++i) {
+                const int32_t x = j->segs[i].slot;
+                if (x >= 0 && tr_slots[x].owner == j && tr_slots[x].seg == i && tr_slots[x].state == 2) {
+                    tr_slot & sl = tr_slots[x];
+                    c_tr_wasted += sl.n - sl.served;
+                    sl.state = 0;
+                    sl.owner = nullptr;
+                    j->segs[i].state = 2;
+                }
+            }
+        }
+        if (tr_on) {
+            cv_done.notify_all();
+            flush_counters();
+        }
     }
 
     // takes the reads that no thread has started off the queue, without waiting
     void cancel_queued() {
-        std::lock_guard<std::mutex> lock(mutex);
+        std::unique_lock<std::mutex> lock(mutex);
         for (job & j : jobs) {
+            j.tr_closed = true; // the graph is over: nothing more goes to the transit for its jobs
             if (j.pos >= 0 && j.queued) {
                 queue.erase(std::find(queue.begin(), queue.end(), &j));
                 for (size_t i = j.n_taken; i < j.pieces.size(); ++i) {
@@ -1213,6 +1763,8 @@ struct moe_cache_readahead {
             }
         }
         cv_done.notify_all();
+        lock.unlock();
+        flush_counters(); // the transit counters of the graph that ends, into its profile
     }
 
     // waits for the reads and the uploads of j, cancels the reads that did not start
@@ -1231,8 +1783,10 @@ struct moe_cache_readahead {
                 j.n_taken = j.pieces.size();
                 j.queued  = false;
             }
-            cv_done.wait(lock, [&] { return j.n_done == j.pieces.size(); });
+            j.tr_closed = true;
+            cv_done.wait(lock, [&] { return j.n_done == j.pieces.size() && j.n_busy == 0; });
         }
+        release_transit(j);
         if (j.ev_rec) {
             ggml_backend_event_synchronize(j.ev);
             j.ev_rec = false;
@@ -1249,14 +1803,19 @@ struct moe_cache_readahead {
             prof->bytes_ra_used    += j.used;
             prof->n_ra_jobs++;
         }
+        flush_counters();
         if (cur == &j) {
             cur = nullptr;
         }
+        std::lock_guard<std::mutex> lock(mutex); // the uploader looks at pos, segs and state
         j.pos = -1;
         j.w   = nullptr;
         j.runs.clear();
         j.pieces.clear();
         j.state.clear();
+        j.segs.clear();
+        j.run_seg0.clear();
+        j.seg_next = 0;
     }
 
     void release_all() {
@@ -2490,6 +3049,9 @@ struct llama_moe_cache::impl {
         const char * env_ra = getenv("LLAMA_MOE_PREFILL_READAHEAD");
         ra_level = env_ra != nullptr && *env_ra != '\0' ? std::clamp(atoi(env_ra), 0, 2) : 0;
         if (ra_level == 0 || !reader) {
+            if (const char * env_up = getenv("LLAMA_MOE_UPLOAD_STREAM"); env_up != nullptr && atoi(env_up) != 0) {
+                LLAMA_LOG_WARN("%s: no upload stream, it needs the read-ahead (LLAMA_MOE_PREFILL_READAHEAD) and direct I/O for the experts\n", __func__);
+            }
             return;
         }
         if (reader->stages.size() != 1) {
@@ -2540,8 +3102,8 @@ struct llama_moe_cache::impl {
         ra->prof = &prof;
         const char * env_verify = getenv("LLAMA_MOE_PREFILL_READAHEAD_VERIFY");
         ra->verify = env_verify != nullptr && atoi(env_verify) != 0;
-        reader->staged = [this](ggml_backend_t be, const moe_cache_reader::range & r) {
-            return ra != nullptr && ra->serve(be, r);
+        reader->staged = [this](ggml_backend_t be, const moe_cache_reader::range & r, std::vector<moe_cache_reader::range> & rest) {
+            return ra != nullptr && ra->serve(be, r, rest);
         };
         reader->staged_fence = [this](ggml_backend_t be) {
             if (ra != nullptr) {
@@ -2549,6 +3111,24 @@ struct llama_moe_cache::impl {
             }
         };
         LLAMA_LOG_INFO("%s: read-ahead of the large-batch uploads, level %d: %d jobs of %.1f MiB of pinned memory\n", __func__, ra_level, n_jobs, ra->arena_size/1024.0/1024.0);
+
+        // LLAMA_MOE_UPLOAD_STREAM=1: the read experts go to the device on a second stream while the compute runs, through a transit buffer on the device
+        if (const char * env_up = getenv("LLAMA_MOE_UPLOAD_STREAM"); env_up != nullptr && atoi(env_up) != 0) {
+            const char * env_tr = getenv("LLAMA_MOE_UPLOAD_TRANSIT_MIB");
+            const size_t big = (size_t) 512*1024*1024;
+            size_t tr_bytes = std::min(big, 2*(arena - 8*1024*1024));
+            if (env_tr != nullptr && *env_tr != '\0') {
+                tr_bytes = (size_t) std::max(0, atoi(env_tr))*1024*1024;
+            }
+            if (ra->init_transit(tr_bytes)) {
+                prof.transit = true;
+            }
+            if (!ra->tr_on) {
+                LLAMA_LOG_WARN("%s: no upload stream, the transit buffer of %zu MiB or its stream could not be set up\n", __func__, tr_bytes/1024/1024);
+            } else {
+                LLAMA_LOG_INFO("%s: upload stream: transit buffer of %zu slots of %zu MiB = %zu MiB of device memory\n", __func__, ra->tr_slots.size(), moe_cache_readahead::tr_seg_size/1024/1024, ra->tr_bytes()/1024/1024);
+            }
+        }
     }
 
     // the experts of the host tensor w that a large ubatch uploads: (address in the mapping, bytes) of each run of experts that are used and not copied from
@@ -2697,6 +3277,11 @@ struct llama_moe_cache::impl {
             j = nullptr;
         }
         ra->cur   = j;
+        if (j != nullptr) {
+            // its tensor is copied now: nothing more is uploaded to the transit for it
+            std::lock_guard<std::mutex> lock(ra->mutex);
+            j->tr_closed = true;
+        }
         ra_cur    = pos;
         ra_il     = il;
         ra_tokens = n_tokens;
@@ -3793,6 +4378,11 @@ void llama_moe_cache::stats_end_graph() {
     pimpl->stats_end_graph();
 }
 
+void llama_moe_cache::stats_retire() {
+    pimpl->ra_finish();
+    pimpl->stats_end_graph();
+}
+
 llama_moe_stats llama_moe_cache::stats() const {
     return pimpl->get_stats();
 }
@@ -3862,6 +4452,9 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown()
     }
     if (pimpl->ra && pimpl->ra->buf) {
         res[ggml_backend_buffer_get_type(pimpl->ra->buf.get())] += ggml_backend_buffer_get_size(pimpl->ra->buf.get());
+    }
+    if (pimpl->ra && pimpl->ra->tr_buf) {
+        res[ggml_backend_buffer_get_type(pimpl->ra->tr_buf.get())] += ggml_backend_buffer_get_size(pimpl->ra->tr_buf.get());
     }
     return res;
 }

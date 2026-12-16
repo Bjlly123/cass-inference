@@ -3,6 +3,8 @@
 !snapshots/
 !fusion/
 !llama-context/
+!moe-transit-harness/
+moe-transit-harness/out/
 *.o
 ggml-common.h
 **/*.swp
