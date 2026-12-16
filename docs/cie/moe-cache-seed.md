@@ -20,6 +20,10 @@ The file holds no expert bytes and no statistics (a few tens of KiB: the ids in 
 
 The log line `MoE cache seeded from <file>: N experts, X MiB, T ms` reports what was loaded. The load happens before the first request, so it lengthens the start by T.
 
+## Measured (v0.5.0-alpha.1)
+
+The seed file of `v0.2.0-alpha.1` is a recovered capability: this release documents it as one and measures it again. With a seeded cache, a cold 2048-token prefill was **37.5 % faster** than with an empty cache (593.4 against 431.4 tokens/s with an 8820 MiB cache on the RX 6800 XT, n=2, same executable, the seed file made from a different text than the prompt; the server was ready about 2 s later because the start-up read 8.9 GB instead of 1.0 GB). The decode speed of the first request after a seeded start is lower than after an unseeded warm fill (see `LLAMA_MOE_CACHE_PREFILL_FILL=2` in [prefill-cache-fill.md](prefill-cache-fill.md), which did not close that gap). The file stays opt-in.
+
 ## What a file is made for
 
 The file records the number of layers, the layers whose experts the cache holds and the type and shape of those experts, not the size of the cache. A file made with a 7168 MiB cache seeds a 6144 MiB cache (the best-ranked experts that fit are kept), and a bigger cache keeps all of them. A different quantization, expert count or layer count makes the identity differ and the file is refused. A different fine-tune of the same shape is not detected.
@@ -47,7 +51,7 @@ Point `LLAMA_MOE_CACHE_SEED_FILE` at a directory that only the server's account 
 ## Limits
 
 - A read that never returns (a failing disk or share) blocks a save, a load and the cleanup after a failed one without limit, as it blocks any other read of an expert; there is no timeout.
-- Not measured yet: the effect on the first request and the longer start are to be measured on the target machine.
+- Measured for `v0.5.0-alpha.1` (see below): the effect on a cold 2048-token prefill. The longer start (the load time T in the log line) is not part of that figure.
 - Only experts that were resident when the file was saved are seeded, ranked by their decayed use count at save time; the counts themselves are not kept, so a load starts every expert with the same count and the cache re-learns the real ones.
 - The saved state is what the cache holds when the request arrives, not a long-run average: save after a representative warm-up.
 - A seed file that was saved by one run is read by the next. Nothing updates it automatically; saving is an explicit request.

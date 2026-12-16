@@ -1,6 +1,6 @@
 # Warm fill of the MoE expert cache after a long prompt
 
-Status: **experimental**, off unless `LLAMA_MOE_CACHE_PREFILL_FILL=1`. Added in `v0.3.0-alpha.1`. Builds on the expert cache ([../moe-cache.md](../moe-cache.md)); it is the same idea as the seed file ([moe-cache-seed.md](moe-cache-seed.md)) and the resize warm start ([moe-cache-resize.md](moe-cache-resize.md)), driven by the prompt that was just processed.
+Status: **experimental**, off unless `LLAMA_MOE_CACHE_PREFILL_FILL` is `1` (or `2`, added in `v0.5.0-alpha.1`). Added in `v0.3.0-alpha.1`. Builds on the expert cache ([../moe-cache.md](../moe-cache.md)); it is the same idea as the seed file ([moe-cache-seed.md](moe-cache-seed.md)) and the resize warm start ([moe-cache-resize.md](moe-cache-resize.md)), driven by the prompt that was just processed.
 
 ## What it does
 
@@ -29,7 +29,7 @@ All are read when the context is created.
 
 | Variable | Default | Effect |
 |---|---|---|
-| `LLAMA_MOE_CACHE_PREFILL_FILL` | off | On only for the value `1`. Any other value (`0`, `2`, a negative number, text) is off. |
+| `LLAMA_MOE_CACHE_PREFILL_FILL` | off | `1`: write empty slots only. `2`: also replace seeded experts that nothing used since the seed file (see below). Any other value (`0`, a negative number, text) is off. |
 | `LLAMA_MOE_CACHE_PREFILL_SHARE` | 100 | Percent of its share of the slots that a layer may hold after the fill (0..100). Lower values leave room for the experts that generation selects. |
 | `LLAMA_MOE_CACHE_PREFILL_LAST` | 128 | The experts of this many tokens at the end of the batch rank first. |
 | `LLAMA_MOE_CACHE_PREFILL_FILL_VERIFY` | off | `1` compares, before the next graph runs and for the last fill at exit, the bytes of every filled slot on the device with the host expert and checks that the slot map is consistent. Slow (synchronous reads of every slot): for correctness runs only. |
@@ -42,6 +42,14 @@ Log lines (INFO):
 - At a clean exit (the context is destroyed), a total, which includes the fill of the last graph: `prefill fill: N experts in L layer fills (D plans dropped, U slots written but unpublished), X MiB copied on the device`, and with verify `, K published slots checked, no mismatch` (followed by `(the slots written but unpublished are not checked)` when U is above 0), or `, CHECK FAILED`, or `, CHECK INCOMPLETE: ...` if a published slot was not checked. A server that is killed prints no exit summary.
 
 `U`, slots written but unpublished: a plan that is given up after at least one of its tensors was copied has written experts into empty slots that were never put in the slot map. Nothing refers to those slots, so they cannot be read and cost only the copy; they are counted, and they are not checked by the verify mode, which is why the summary says "published slots".
+
+## Replace mode (`LLAMA_MOE_CACHE_PREFILL_FILL=2`, opt-in, target not met)
+
+A cache that was filled from a seed file ([moe-cache-seed.md](moe-cache-seed.md)) has no empty slots, so the fill of `=1` can take nothing and the first generated tokens miss the experts that the prompt made hot. With `=2`, the experts that the plan wants and that get no empty slot replace **seeded** experts of the same layer that the plan does not want and that nothing has used since the seed, the least valuable first. A seeded expert that a large batch copied from the device cache since the seed counts as used (those copies do not move the use counters, so the cache records them separately in this mode). The replaced experts leave the lookup when the plan is made, before any copy, so a plan that is given up leaves empty slots only.
+
+- Without a seed file, and after a cache resize, `=2` behaves exactly as `=1`. The bookkeeping that tells seeded experts apart is allocated only for `=2`, and before the seed is applied (an allocation failure means the seed is not applied).
+- Measured on the reference setup with a seed file (RX 6800 XT, `v0.4.0-alpha.1`, n=3): the first request decoded at 23.5 tokens/s with the seed against 26.9 without, which is what `=2` was made to close. With `=2` on `v0.5.0-alpha.1` (n=2, same executable) the first request decoded at 24.0 tokens/s against 23.34 with `=1` (+2.8 %, below the 5 % margin) and 26.7 for the unseeded request; the target (within 3 % of the unseeded speed) was not met, and 1408 seeded experts were replaced with 0 byte mismatches. See [v0.5-qualification.md](v0.5-qualification.md).
+- It is correct (bytes, slot map) but not recommended: leave it off unless you measure a gain on your own model and cache size.
 
 ## Memory cost
 

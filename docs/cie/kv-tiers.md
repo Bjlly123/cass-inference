@@ -1,12 +1,14 @@
 # KV tiers: relocating the KV cache between the device and the host
 
-Status: **experimental**, off unless `LLAMA_KV_HOST_MIB` is set. Added after `v0.4.0-alpha.1`.
+Status: **experimental**, off unless `LLAMA_KV_HOST_MIB` is set. Added in `v0.5.0-alpha.1`.
 
 ## What it is
 
 The K and V tensors of a layer of the KV cache can be moved, as whole per-layer tensors, from the buffer type the layer was created on (the GPU) to a bounded allocation in host memory, and moved back later. While a layer is on the host its device buffer is **freed**, so the memory is available for other uses (a larger expert cache, another process, a larger context capacity). Moving is byte-exact: the type, shape, layer number, cells, positions and sequence ids are kept, and the next decode after a restore gives the same logits as a context that never moved.
 
 It is a **capacity mechanism for idle periods and memory pressure**, not a way to run a context that does not fit.
+
+Measured in one test configuration (RX 6800 XT, HIP, Qwen4-35B-A3B UD-Q4_K_XL; `-c 32768`, `-ub 2048`, 2 to 3 cycles per run): moving the KV cache to the host freed 800 MiB of KV cache and about 1224 MiB of compute buffers on the device (2024 MiB in all; the scheduler is released with the move, see Behaviour), and the continuation after the restore was identical to that of a server that never moved. A restore that cannot get device memory was not provoked on the GPU (Windows let the allocation succeed); that refusal is covered by the CPU tests with injected failures only. See [v0.5-qualification.md](v0.5-qualification.md) for the restore time and the memory-plan numbers.
 
 ## What it is not
 
@@ -51,12 +53,12 @@ The answer has `status` (as above), `reason`, `before`, `after` (the `kv_tiers` 
 - **Guard.** Whether decode must restore is derived from the state of the memory on every exit of a move, exceptions included. A rollback puts back exactly the layers that the failed call moved (`kv_tiers.last_layers` lists the layers the last call moved), never layers that were parked before.
 - **Sizes.** The host bound is checked against what the host allocator takes for the layers; `restore_bytes` is what the layers take on their home buffer type (the allocator there can pad differently), both with checked arithmetic.
 - **Server.** A request that arrives while the KV is on the host tier restores it before any batch is built; if that fails the waiting requests get an error and their slots, cached prompts and cells are left as they are. `GET /moe-cache` has `kv_tiers` only on a server started with `LLAMA_KV_HOST_MIB`.
-- **Memory plan.** The plan's own logic is unchanged. Bytes freed on the device are free device memory to it. While `on_host` is true, `kv_tiers.restore_bytes` is what the device must keep free for the restore: until the plan reserves it, an idle tick that grows the expert cache into the freed bytes can make the demand restore fail (recoverable as above). `llama_kv_tier_host_bytes()` is the number for the planner's host domain.
+- **Memory plan.** With `LLAMA_MEM_BUDGET_MIB` set, the unified memory plan ([phase-memory.md](phase-memory.md)) knows about the relocation: `llama_kv_tier_host_bytes()` is the host reservation `kv_mib`, and while `on_host` is true the plan reserves on the device the bytes of the restore (`kv_tiers.restore_bytes`, `kv_restore_reserved_mib`) and the compute buffers that the next decode reserves again (`compute_resume_reserved_mib`), so a cache request, the idle regrow of the cache or a capacity growth cannot take the room that the restore needs. Without the plan (no `LLAMA_MEM_BUDGET_MIB`), nothing reserves it: an expert cache grown into the freed bytes can make the restore fail (recoverable as above). With `LLAMA_MEM_HOST_BUDGET_MIB` set, a relocation that would take the host copy and the other host consumers over the ceiling is refused.
 
 ## Limits
 
 - Memory types: plain KV cache, hybrid (attention cache; the recurrent state is small and stays on the device), hybrid with an indexer cache. iSWA, DSA, MSA, DSV4 and hybrid-iswa memories, several streams, shared cells and a cache viewed by another context (`ctx_other`) are refused with a reason.
 - The host tier uses ordinary (pageable) host memory: the transfer speed is that of a pageable copy; pinned memory would be faster (not done).
 - One restore is a whole-cache copy plus a scheduler reserve: seconds on a large cache, not a per-request cost. Meant for idle periods.
-- Tested on the CPU backend only by the unit test (`tests/test-kv-relocate.cpp`): there "device" and "host" are both host memory, so it proves bytes and logic, not that device memory is released. The release has to be measured on the device (free memory before and after).
+- The unit test (`tests/test-kv-relocate.cpp`) runs on the CPU backend: there "device" and "host" are both host memory, so it proves bytes and logic, not that device memory is released. The release was measured on the device (free memory before and after) on one machine only; a second unified-memory system was not available.
 - `llama_moe_cache_resize` while the KV is on the host reserves the scheduler with that KV on the CPU buffer type (as `--no-kv-offload` does); that path is not tested.

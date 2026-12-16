@@ -51,6 +51,10 @@ With the 9800 MiB cache and the context grown from 8192 to 16384 tokens, the mea
 
 Memory figures are sampled peaks of the server process, not enforced limits.
 
+## Automated by the memory plan (v0.5.0-alpha.1)
+
+With `LLAMA_MEM_BUDGET_MIB` and `LLAMA_MEM_PHASE_REUSE=1`, the unified memory plan makes the graphs-off choice of this page at load on an HIP discrete GPU and credits the graph memory to the expert cache ([phase-memory.md](phase-memory.md)). That is configuration G applied by the plan, not a further saving: expect the same memory and the same speed as setting `GGML_CUDA_DISABLE_GRAPHS=1` yourself and giving the cache the memory.
+
 ## Limits
 
 - Measured on one GPU model, one OS and one model. With graphs off, every kernel launch is issued individually. On other backends, GPUs or batch shapes this can be slower; compare on your machine.
