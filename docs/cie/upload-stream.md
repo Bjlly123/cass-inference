@@ -76,11 +76,13 @@ On the reference setup (RX 6800 XT, HIP 6.4, Windows, Qwen4-35B-A3B UD-Q4_K_XL w
 | prefill, 7000-token prompt | 499 t/s | 503 t/s |
 | decode after a 300-token prompt | 36.6 t/s | 35.5 t/s (the cache is 416 MiB smaller) |
 
-Prefill profile of the 2048-token prompt: the time between the copy callbacks (device compute plus what the scheduler waits for) fell from 3211 ms to 2383 ms, so the host-to-device copy is hidden behind the compute as designed (the callback's wait for the uploader was 0.4 ms); but the wait for the read-ahead reads rose from 985 ms to 1660 ms: with the copies hidden, the SSD (about 16.5 GB read for one 2048-token prefill) is the bound. The gain is therefore small on this setup, and the feature stays experimental and off by default. It needs direct I/O and the read-ahead; without them there is no transit.
+Prefill profile of the 2048-token prompt: the time between the copy callbacks (device compute plus what the scheduler waits for) fell from 3211 ms to 2383 ms, so the host-to-device copy is hidden behind the compute as designed (the callback's wait for the uploader was 0.4 ms); but the wait for the read-ahead reads rose from 985 ms to 1660 ms: with the copies hidden, the SSD (about 16.5 GB read for one 2048-token prefill on a fresh server, whose expert cache is still empty) is the bound. The gain is therefore small on this setup, and the feature stays experimental and off by default. It needs direct I/O and the read-ahead; without them there is no transit.
+
+With a warm expert cache (later requests on the same server: the cache serves about 8.5 GB of a 2048-token batch and the SSD reads 9.0-9.7 GB), at equal total memory, three runs per arm in counterbalanced order, output identical: prefill of a 2048-token prompt 667.5 -> 677.8 t/s (+1.5 %), 7000-token prompt 577.4 -> 581.3 (+0.7 %), decode 4.5-5.3 % slower. The compute and the exposed upload are then the larger part of a batch again, but the stream still gains less than 2 %.
 
 ## Limitations
 
 - Only the direct I/O path with the read-ahead is covered, on one device.
 - The transit buffer holds what the reads have finished and the uploader has copied: if the SSD is slower than the compute, the uploads of a tensor are as late as its reads, and the callback finds the segment missing and takes the old path.
 - Level 2 uploads speculative segments of the next layer (about 10 % are never used, they count as wasted and cost bus bandwidth, which the compute does not need).
-- Not yet qualified end to end on hardware: the microbenchmark above and CPU tests with a fake device are what exists; the speed effect on a prompt is to be measured.
+- Measured on one machine only (the tables above). The cancellation of a long prompt is slower with the stream on (the next request answered after 2.2-3.5 s instead of 0.2-2.3 s).

@@ -4,7 +4,7 @@
 
 CIE is a small, openly licensed distribution of [llama.cpp](https://github.com/ggml-org/llama.cpp). It applies a few reviewable patches to a pinned upstream commit and is aimed at running large mixture-of-experts (MoE) models on consumer AMD GPUs. It is **not** a new engine written from scratch: almost everything in this repository is upstream llama.cpp and ggml, by the ggml authors and llama.cpp contributors.
 
-> **Status: `v0.3.0-alpha.1` (experimental prerelease).** The features below are opt-in and off by default. Only one platform has been hardware-tested (see [Tested hardware](#tested-hardware)). Do not expose the management endpoint to untrusted networks or users. Live resizing is recommended on a standalone `llama-server` instance, not on a router-managed child (see [Known limitations](#known-limitations)).
+> **Status: `v0.4.0-alpha.1` (experimental prerelease).** The features below are opt-in and off by default. Only one platform has been hardware-tested (see [Tested hardware](#tested-hardware)). Do not expose the management endpoint to untrusted networks or users. Live resizing is recommended on a standalone `llama-server` instance, not on a router-managed child (see [Known limitations](#known-limitations)).
 
 CIE is not affiliated with or endorsed by ggml-org, the llama.cpp project or AMD.
 
@@ -26,9 +26,15 @@ Experimental features added in `v0.3.0-alpha.1` (all opt-in and off by default; 
 
 - [docs/cie/prefill-readahead.md](docs/cie/prefill-readahead.md): read-ahead of the experts of large batches, and the prefill profile.
 - [docs/cie/prefill-cache-fill.md](docs/cie/prefill-cache-fill.md): fill the expert cache after a long prompt.
-- [docs/cie/telemetry.md](docs/cie/telemetry.md): cumulative expert-cache and transfer counters (`GET /moe-cache` `stats`).
 - [docs/cie/context-resize.md](docs/cie/context-resize.md): resize the context capacity of a live server.
 - [docs/cie/performance-configuration.md](docs/cie/performance-configuration.md): measured runtime settings for speed on one AMD GPU (graphs off, a larger expert cache).
+
+Experimental features added in `v0.4.0-alpha.1` (all opt-in and off by default; measured on one machine only):
+
+- [docs/cie/unified-memory.md](docs/cie/unified-memory.md): one memory budget for the expert cache and the context capacity (`LLAMA_MEM_BUDGET_MIB`). A context growth that does not fit shrinks the expert cache first, a cache request is clamped to what fits, and when the server is idle unused context capacity goes back to the cache, all in the running process with the conversation kept.
+- [docs/cie/context-resize.md](docs/cie/context-resize.md#growth-in-place-llama_kv_grow_inplace-experimental-off-by-default): context growth in place, one layer at a time (`LLAMA_KV_GROW_INPLACE=1`), so a growth needs far less temporary memory. It is context growth, not KV streaming or paging.
+- [docs/cie/telemetry.md](docs/cie/telemetry.md): cumulative expert-cache and transfer counters (`GET /moe-cache` `stats`).
+- [docs/cie/upload-stream.md](docs/cie/upload-stream.md): a second GPU stream that uploads the experts of a large batch while the GPU computes (`LLAMA_MOE_UPLOAD_STREAM=1`). It hides the upload, but on the tested machine the SSD then limits the first prefill of a fresh server and the measured gain is small (+2.8 % at 2048 tokens; +0.7 to +1.8 % with a warm cache) and decode is slower at equal memory, so it is not recommended.
 
 ### Why an elastic expert cache?
 
@@ -283,6 +289,10 @@ Notes:
 - **No API key through the launcher.** `cie.ps1` refuses `--api-key`, `--api-key-file`, `LLAMA_API_KEY` and `LLAMA_ARG_API_KEY_FILE`, because its own requests to the server carry no key. Start `llama-server` yourself if you need one.
 - **GPU selection is not a security boundary.** The launcher's one-GPU isolation (visibility masks plus `llama-server --standalone`) is meant to stop the server from using a GPU that was not chosen, by mistake or through llama.cpp configuration; it was tested on Windows + HIP only. It is not operating-system isolation and CIE claims no isolation from other local users: any program of the same user, or another local account, can still use every GPU directly.
 - **HIP SDK and driver versions:** only the versions in [docs/cie/ENVIRONMENT.md](docs/cie/ENVIRONMENT.md) were tested. HIP SDK 7.x does not support RDNA2.
+- **Unified memory plan (`LLAMA_MEM_BUDGET_MIB`)** was run with one slot on one GPU. It reads the device's used memory, which includes other programs on the same GPU (the safe direction). It is a budget for this server, not a limit on the GPU. The idle path does not shrink the context while the prompt cache in host RAM holds a prompt longer than the smaller size; with the default `--cache-ram` it may never shrink. It does not support the upload stream (the server refuses to start when both `LLAMA_MEM_BUDGET_MIB` and `LLAMA_MOE_UPLOAD_STREAM` are set) or more than one GPU; it is a plan, not a strict ceiling: with the cache sized at the limit, raise `LLAMA_MEM_MARGIN_MIB` to at least 512.
+- **Context growth in place** is not KV streaming, paging or host-resident KV: the whole KV cache stays in device memory. It covers growth of an unquantized KV cache with one KV stream; a shrink, several streams, a quantized KV cache, sliding-window caches and the mirrored caches of a draft context use the rebuild of `v0.3.0-alpha.1`.
+- **Upload stream:** cancelling a long prompt took 2.2-3.5 s until the next request was served, against 0.2-2.3 s without it; it needs direct I/O; its device buffer comes out of the expert cache at equal memory.
+- **Host memory grows with the prompt cache.** By default the server keeps prompts in host RAM up to `--cache-ram` (8 GiB); in a 25-request run its private memory grew by about 175 MiB per request in both `v0.3.0-alpha.1` and `v0.4.0-alpha.1`, and stayed flat with `--cache-ram 0`.
 - Not included: predictive prefetch, expert-residency policies and other research features. They were not qualified, so they are not in this release.
 
 ## Security
