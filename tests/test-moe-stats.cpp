@@ -32,6 +32,7 @@ int main() {
     p.bytes_staged = 70; p.n_staged = 1;
     p.bytes_ra_planned = 1000; p.bytes_ra_used = 600; p.n_ra_jobs = 4; p.n_ra_late = 1;
     p.read_used = 250; p.read_padding_align = 30; p.read_unused_readahead = 120; p.read_cancelled = 9;
+    p.read_retry_discarded = 5; p.bytes_ssd_returned = 405; // 250 + 30 + 120 + 5
     p.us_gap = 11; p.us_read_wait = 22; p.us_slot_wait = 33; p.us_stage_wait = 44;
     llama_moe_phase_stats ph;
     ph.add_profile(p);
@@ -40,6 +41,7 @@ int main() {
     CHECK(ph.bytes_direct == 600 && ph.n_direct == 6 && ph.n_ssd_reads == 6 && ph.bytes_ssd_read == 800);
     CHECK(ph.bytes_mmap == 100 && ph.n_mmap == 2 && ph.bytes_staged == 140 && ph.n_staged == 2);
     CHECK(ph.bytes_ra_planned == 2000 && ph.bytes_ra_used == 1200 && ph.n_ra_jobs == 8 && ph.n_ra_late == 2);
+    CHECK(ph.read_retry_discarded == 10 && ph.bytes_ssd_returned == 810);
     CHECK(ph.read_used == 500 && ph.read_padding_align == 60 && ph.read_unused_readahead == 240 && ph.read_cancelled == 18);
     CHECK(ph.us_gap == 22 && ph.us_read_wait == 44 && ph.us_slot_wait == 66 && ph.us_stage_wait == 88);
 
@@ -80,8 +82,9 @@ int main() {
     CHECK(has(json, "\"us_ssd_wait\":44") && has(json, "\"us_slot_wait\":66") && has(json, "\"us_readahead_wait\":88"));
     CHECK(has(json, "\"layer_hit_rate_worst\":[{\"layer\":0,\"rate\":0.0000}"));
     CHECK(has(json, "\"layer_hit_rate_max\":0.7500")); // layer 3: 6 hits, 2 misses
+    CHECK(has(json, "\"ssd_reads\":6,\"ssd_read_bytes\":800,")); // the phase's own counter keeps its meaning: the aligned bytes
     // the dispositions of the reads: a prompt phase from the profile above, a seed phase that b adds
-    CHECK(has(json, "\"reads\":{\"prompt\":{\"ssd_read_bytes\":800,\"read_used\":500,\"read_unused_readahead\":240,\"read_padding_align\":60,\"read_cancelled\":18}"));
+    CHECK(has(json, "\"reads\":{\"prompt\":{\"ssd_read_bytes\":810,\"read_used\":500,\"read_unused_readahead\":240,\"read_padding_align\":60,\"read_retry_discarded\":10,\"read_cancelled\":18}"));
     CHECK(!has(json, "host_tier") && !has(json, "uploads_tier") && !has(json, "bytes_tier")); // no tier: none of its keys, the pre-existing ones are unchanged
     {
         llama_moe_stats t = sum;

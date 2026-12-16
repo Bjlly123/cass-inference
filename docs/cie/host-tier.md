@@ -30,6 +30,9 @@ Log at creation: `host expert tier: N MiB of host memory (P pages of 32 KiB), LR
 - Without `LLAMA_MOE_HOST_TIER_MIB` the report has no `host_tier` object and no `*_tier` keys (only the additive `reads` object).
 - The tier belongs to the model: a resize of the expert cache keeps it and its content (the new cache re-reads the seed from it).
 - Bytes are exact: the tier stores what the reader read and returns the same bytes; `LLAMA_MOE_HOST_TIER_VERIFY=1` checks that against the mapping. A read that fails admits nothing and disables direct I/O exactly as before.
+- A tier that cannot be built (an allocation fails while it is set up) is not an error: the context logs `no host expert tier` and runs as v0.4; the shared tier is published to the model only after its setup succeeded.
+- A range that the verification rejects is uploaded from the mapping, it is not read a second time, and it does not turn direct I/O off for the files of the context (the tier is disabled, as before). A tier piece is submitted with the tier locked against `disable()`: it is either submitted before the tier is disabled or uploaded from the mapping.
+- `ssd_read_bytes` of a phase keeps its meaning (the aligned size of the pieces that were read). In `reads`, `ssd_read_bytes` is the bytes that the read calls returned = `read_used` + `read_unused_readahead` + `read_padding_align` + `read_retry_discarded` (a retry at an aligned offset returns some bytes twice; that overlap is neither padding nor use).
 
 ## Counters to compare between arms
 

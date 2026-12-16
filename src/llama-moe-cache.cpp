@@ -22,6 +22,7 @@
 #include <fstream>
 #include <functional>
 #include <mutex>
+#include <shared_mutex>
 #include <sstream>
 #include <stdexcept>
 #include <thread>
@@ -541,6 +542,7 @@ struct moe_cache_reader {
         size_t          skew;   // of src in buf
         size_t          n;      // bytes uploaded
         size_t          got = 0;      // set by the thread that read it: the bytes that the reads returned, in all the calls it took (a retry reads some bytes again)
+        size_t          span = 0;     // set by it: the bytes from the start of the piece that the calls covered (got minus what the retries returned twice)
         uint8_t         rejected = 0; // set by it: the read succeeded and the verification rejected the bytes (they are not uploaded)
         size_t          part0 = 0;  // a piece of host tier experts: its parts in tier_parts (the slot gets their bytes, no read), n_parts = 0 for a read
         uint32_t        n_parts = 0;
@@ -694,8 +696,9 @@ struct moe_cache_reader {
 
     // a short read continues at an aligned offset
     // got: the bytes that the calls returned in all (a read that continues at an aligned offset returns some bytes twice; more than n_need if the file grew)
-    static bool read_piece(const piece & p, size_t & got) {
-        got = 0;
+    static bool read_piece(const piece & p, size_t & got, size_t & span) {
+        got  = 0;
+        span = 0;
 #if defined(__linux__) || defined(_WIN32) || defined(__APPLE__)
         size_t done = 0;
         size_t ret  = 0;
@@ -727,7 +730,8 @@ struct moe_cache_reader {
 #endif
             ret += (size_t) n;
             if (done + (size_t) n >= p.n_need) {
-                got = ret;
+                got  = ret;
+                span = std::min(p.size, done + (size_t) n);
                 break;
             }
             const size_t next = (done + (size_t) n) & ~(p.align - 1);
@@ -755,11 +759,12 @@ struct moe_cache_reader {
             lock.unlock();
             bool res = true;
             size_t got = 0;
+            size_t span = 0;
             uint8_t rej = 0;
             if (p.n_parts > 0) {
                 res = copy_parts(p);
             } else {
-                res = read_piece(p, got);
+                res = read_piece(p, got, span);
                 // with a verification mode, what was read is compared with the mapping before the piece can be published (its upload is not issued before)
                 if (res && tier != nullptr && tier->verify && p.src != nullptr && memcmp(p.buf + p.skew, p.src, p.n) != 0) {
                     tier->count_verify_bad();
@@ -779,6 +784,7 @@ struct moe_cache_reader {
             lock.lock();
             state[i] = res ? 1 : 2;
             pieces[i].got = got;
+            pieces[i].span = span;
             pieces[i].rejected = rej;
             cv_done.notify_all();
         }
@@ -1052,7 +1058,7 @@ struct moe_cache_reader {
                 const int64_t t_read = pf ? ggml_time_us() : 0;
                 std::unique_lock<std::mutex> lock(mutex);
                 cv_done.wait(lock, [&] { return state[i] != 0; });
-                if (state[i] == 2 && ok && p.n_parts == 0) {
+                if (state[i] == 2 && ok && p.n_parts == 0 && p.rejected == 0) {
                     LLAMA_LOG_WARN("%s: direct I/O read failed, reading the experts through mmap from now on\n", __func__);
                     ok = false;
                 }
@@ -1060,16 +1066,23 @@ struct moe_cache_reader {
                     prof->us_read_wait += ggml_time_us() - t_read;
                 }
             }
-            // the shared rejection is looked at again when the piece is submitted: a tier that was disabled meanwhile (by this or another context) is not used
-            if (p.buf != nullptr && state[i] == 1 && p.n_parts > 0 && tier->is_disabled()) {
-                const std::lock_guard<std::mutex> lock(mutex);
-                state[i] = 2;
+            // a piece of tier experts is submitted with the tier locked against disable(): either it is submitted before the tier is disabled, or the tier is seen disabled here
+            // and the range is uploaded from the mapping (the lock is held until the upload is issued)
+            std::shared_lock<std::shared_mutex> tier_lock;
+            if (p.buf != nullptr && state[i] == 1 && p.n_parts > 0) {
+                tier_lock = std::shared_lock<std::shared_mutex>(tier->submit_mutex);
+                if (tier->is_disabled()) {
+                    const std::lock_guard<std::mutex> lock(mutex);
+                    state[i] = 2;
+                }
             }
             if (p.buf != nullptr && state[i] == 2 && p.rejected != 0 && pf) {
-                // a read that the verification rejected was read and is not uploaded
-                prof->n_ssd_reads++;
-                prof->bytes_ssd_read += std::max(p.got, p.skew + p.n);
-                prof->read_unused_readahead += std::max(p.got, p.skew + p.n);
+                // a read that the verification rejected was read, and is not uploaded (the range is uploaded from the mapping below, not read again)
+                const size_t span = std::max(p.span, p.skew + p.n);
+                const size_t got  = std::max(p.got, span);
+                prof->bytes_ssd_returned += got;
+                prof->read_unused_readahead += span;
+                prof->read_retry_discarded += got - span;
             }
             if (p.buf != nullptr && state[i] == 1) {
                 ggml_backend_tensor_set_async(backend, p.dst, p.buf + p.skew, p.dst_offs, p.n);
@@ -1090,10 +1103,13 @@ struct moe_cache_reader {
                         prof->bytes_direct += p.n;
                         prof->n_direct++;
                         prof->n_ssd_reads++;
-                        const size_t got = std::max(p.got, p.skew + p.n); // what the reads returned, not the aligned size asked for (they differ at the end of a file)
-                        prof->bytes_ssd_read += got;
+                        prof->bytes_ssd_read += p.size; // as before: the aligned size
+                        const size_t span = std::max(p.span, p.skew + p.n);
+                        const size_t got  = std::max(p.got, span);
+                        prof->bytes_ssd_returned += got;
                         prof->read_used += p.n;
-                        prof->read_padding_align += got - p.n;
+                        prof->read_padding_align += span - p.n;
+                        prof->read_retry_discarded += got - span;
                     }
                 }
             } else {
@@ -1336,7 +1352,8 @@ struct moe_cache_readahead {
             const moe_cache_reader::piece p = j->pieces[i];
             lock.unlock();
             size_t got = 0;
-            bool res = moe_cache_reader::read_piece(p, got);
+            size_t span = 0;
+            bool res = moe_cache_reader::read_piece(p, got, span);
             uint8_t rej = 0;
             // with a verification mode the bytes are compared with the mapping BEFORE the piece is published: no upload (arena, transit, tier) can use bytes that
             // were not compared, and a piece that fails is never ready
@@ -1349,6 +1366,7 @@ struct moe_cache_readahead {
             lock.lock();
             j->state[i] = res ? 1 : 2;
             j->pieces[i].got = got;
+            j->pieces[i].span = span;
             j->pieces[i].rejected = rej;
             std::vector<admit_item> adm; // the experts that this read completed
             if (res && tier != nullptr && !j->adm.empty()) {
@@ -2031,6 +2049,20 @@ struct moe_cache_readahead {
                 }
                 return true;
             });
+            bool rejected = false;
+            for (size_t i = p0; i <= p1; ++i) {
+                rejected = rejected || (j.state[i] == 2 && j.pieces[i].rejected != 0);
+            }
+            if (rejected) {
+                // bytes that the verification rejected: the range is uploaded from the mapping, it is not read again
+                lock.unlock();
+                ggml_backend_tensor_set_async(be, r.dst, r.src, r.offs, r.size);
+                if (prof) {
+                    prof->bytes_mmap += r.size;
+                    prof->n_mmap++;
+                }
+                return true;
+            }
             for (size_t i = p0; i <= p1; ++i) {
                 if (j.state[i] != 1) {
                     return false;
@@ -2181,30 +2213,39 @@ struct moe_cache_readahead {
             // first byte of an extent, the round-up after its last); what the callbacks uploaded from the job is read_used, the rest of the extent bytes was read for nothing
             size_t extent_read = 0;
             size_t padding     = 0;
+            size_t discarded   = 0;
+            size_t returned    = 0;
             for (size_t ri = 0; ri < j.runs.size(); ++ri) {
                 const run & rn = j.runs[ri];
                 const size_t p_end = ri + 1 < j.runs.size() ? j.runs[ri + 1].piece0 : j.pieces.size();
                 for (size_t i = rn.piece0; i < p_end && i < j.state.size(); ++i) {
                     // a piece that the verification rejected was read: it counts, and since nothing was uploaded from it its bytes are unused
-                    if (j.state[i] != 1 && !(j.state[i] == 2 && j.pieces[i].rejected != 0)) {
+                    const bool read_ok = j.state[i] == 1;
+                    if (!read_ok && !(j.state[i] == 2 && j.pieces[i].rejected != 0)) {
                         continue;
                     }
-                    const size_t span = std::min(j.pieces[i].size, j.pieces[i].n_need);   // the bytes that the piece covers: less than the aligned size at the end of a file
+                    const size_t span = std::max(j.pieces[i].span, j.pieces[i].n_need);   // the bytes from the start of the piece that the calls covered (at the end of a file less than the aligned size)
                     const size_t lo = (i - rn.piece0)*moe_cache_reader::slot_size; // of the piece in the aligned read of the run
                     const size_t a  = std::max(lo, rn.skew);
                     const size_t b  = std::min(lo + span, rn.skew + rn.len);
                     const size_t ov = b > a ? b - a : 0;
-                    const size_t sz = std::max(j.pieces[i].got, ov); // what the reads returned in all (a retry returns some bytes twice)
+                    const size_t got = std::max(j.pieces[i].got, span); // what the calls returned in all: a retry at an aligned offset returns some bytes twice
                     extent_read += ov;
-                    padding     += sz - ov;
-                    prof->n_ssd_reads++;
-                    prof->bytes_ssd_read += sz;
+                    padding     += span - ov;
+                    discarded   += got - span;
+                    returned    += got;
+                    if (read_ok) {
+                        prof->n_ssd_reads++;
+                        prof->bytes_ssd_read += j.pieces[i].size; // as before: the aligned size
+                    }
                 }
             }
             const size_t used = std::min(j.used, extent_read);
             prof->read_used += used;
             prof->read_unused_readahead += extent_read - used;
             prof->read_padding_align += padding;
+            prof->read_retry_discarded += discarded;
+            prof->bytes_ssd_returned += returned;
             prof->read_cancelled += j.cancelled;
             prof->bytes_ra_planned += j.planned;
             prof->bytes_ra_used    += j.used;
@@ -3059,7 +3100,21 @@ struct llama_moe_cache::impl {
     }
 
     // LLAMA_MOE_HOST_TIER_MIB=N: a tier of N MiB of host memory for the experts that the direct I/O reader reads, see docs/cie/host-tier.md
+    // an optional feature: whatever goes wrong while it is set up (an allocation) leaves the cache without a tier, never fails the creation of the context
     void setup_host_tier(const llama_model & model) {
+        try {
+            setup_host_tier_impl(model);
+        } catch (...) {
+            LLAMA_LOG_WARN("%s: no host expert tier, its setup failed (memory)\n", __func__);
+            tier_ok.clear();
+            host_tier.reset();
+            if (reader) {
+                reader->tier = nullptr;
+            }
+        }
+    }
+
+    void setup_host_tier_impl(const llama_model & model) {
         const char * env = getenv("LLAMA_MOE_HOST_TIER_MIB");
         const long long mib = env != nullptr && *env != '\0' ? atoll(env) : 0;
         if (mib <= 0) {
@@ -3100,6 +3155,7 @@ struct llama_moe_cache::impl {
         const bool lru = !(env_policy != nullptr && strcmp(env_policy, "fill") == 0);
         static std::mutex tier_mutex;
         std::shared_ptr<llama_moe_host_tier> t;
+        bool created = false;
         {
             std::lock_guard<std::mutex> lock(tier_mutex);
             t = model.moe_host_tier;
@@ -3114,13 +3170,13 @@ struct llama_moe_cache::impl {
                         return;
                     }
                 }
-                t = std::make_shared<llama_moe_host_tier>(grant, lru, verify);
+                t = std::make_shared<llama_moe_host_tier>(grant, lru, verify); // does not throw: a failure leaves it not ok
                 if (!t->ok()) {
                     LLAMA_LOG_WARN("%s: no host expert tier, %lld MiB of host memory could not be allocated\n", __func__, mib);
                     tier_ok.clear();
                     return;
                 }
-                model.moe_host_tier = t;
+                created = true;
             } else if (!t->usable_for(verify)) {
                 // this context wants every admission and hit compared with the mapping, and the tier of the model was built without that: it is not used by this context
                 LLAMA_LOG_WARN("%s: the host expert tier of this model was created without verification, this context asks for it and does not use the tier\n", __func__);
@@ -3134,6 +3190,9 @@ struct llama_moe_cache::impl {
                 if (!t->add_region((const uint8_t *) w->data, (size_t) w->ne[2], w->nb[2])) {
                     LLAMA_LOG_WARN("%s: a region of experts of %s overlaps another, it does not use the host tier\n", __func__, w->name);
                 }
+            }
+            if (created) {
+                model.moe_host_tier = t; // published only when the setup has succeeded
             }
         }
         host_tier = t;

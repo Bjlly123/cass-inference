@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstring>
 #include <random>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -551,6 +552,27 @@ static void test_throw_while_filling() {
     CHECK(t.admit(file.data(), file.data(), es) && t.contains(file.data(), es));
 }
 
+// a failure while the tier is built (an allocation) is not an exception for the caller: the tier is simply not usable
+static void test_ctor_failure() {
+    tier_t::test_ctor_hook = [] { throw std::bad_alloc(); };
+    bool threw = false;
+    bool usable = true;
+    try {
+        tier_t t(8*tier_t::page_size);
+        usable = t.ok();
+        CHECK(t.capacity() == 0);
+        const uint8_t b[16] = {};
+        CHECK(!t.admit(b, b, 16) && t.acquire(b, 16) == tier_t::none);
+    } catch (...) {
+        threw = true;
+    }
+    tier_t::test_ctor_hook = nullptr;
+    CHECK(!threw);
+    CHECK(!usable);
+    tier_t good(8*tier_t::page_size);
+    CHECK(good.ok());
+}
+
 static void test_off() {
     tier_t t(100); // less than a page: no memory, nothing is admitted or found
     CHECK(!t.ok() && t.capacity() == 0);
@@ -573,6 +595,7 @@ int main() {
     test_no_partial_eviction();
     test_usable_for();
     test_throw_while_filling();
+    test_ctor_failure();
     test_off();
     if (n_failed == 0) {
         printf("test-moe-host-tier: ok\n");

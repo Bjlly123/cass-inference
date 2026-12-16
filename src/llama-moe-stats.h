@@ -50,7 +50,10 @@ struct llama_moe_prefill_profile {
     // the host expert tier (LLAMA_MOE_HOST_TIER_MIB): experts that were uploaded from the tier instead of being read from the SSD
     size_t  bytes_tier      = 0; // bytes of those uploads
     int64_t n_tier          = 0; // pieces uploaded from the tier
-    // the read dispositions: every aligned byte counted in bytes_ssd_read is exactly one of read_used, read_padding_align or read_unused_readahead
+    // the read dispositions: every byte that the reads returned (bytes_ssd_returned) is exactly one of read_used, read_padding_align, read_unused_readahead or read_retry_discarded
+    // (bytes_ssd_read keeps its meaning: the aligned bytes of the pieces that were read, as before)
+    size_t  bytes_ssd_returned = 0; // the bytes that the reads of the SSD returned, in all the calls (a read that continues at an aligned offset returns some bytes twice)
+    size_t  read_retry_discarded = 0; // returned twice: the part of a retry that overlaps what an earlier call returned
     size_t  read_used       = 0; // read and uploaded to the device (foreground reads, read-ahead extents that were uploaded)
     size_t  read_padding_align = 0; // read to satisfy the alignment of the direct I/O (skew before the first byte, round-up after the last), never uploaded
     size_t  read_unused_readahead = 0; // read ahead (extent bytes) and never uploaded: speculative or a released job, the pad of an extent, a range the callback did not take
@@ -83,8 +86,9 @@ struct llama_moe_phase_stats {
     uint64_t n_ra_jobs = 0, n_ra_late = 0;
     // the upload stream (LLAMA_MOE_UPLOAD_STREAM): bytes copied out of the transit buffer on the device, uploaded to it, and of those never copied out
     uint64_t bytes_transit = 0, bytes_tr_up = 0, bytes_tr_wasted = 0;
-    // the dispositions of the bytes read from the SSD, see llama_moe_prefill_profile: ssd_read_bytes = read_used + read_padding_align + read_unused_readahead
+    // the dispositions of the bytes read from the SSD, see llama_moe_prefill_profile: bytes_ssd_returned = read_used + read_padding_align + read_unused_readahead + read_retry_discarded
     uint64_t read_used = 0, read_padding_align = 0, read_unused_readahead = 0, read_cancelled = 0;
+    uint64_t bytes_ssd_returned = 0, read_retry_discarded = 0;
     uint64_t n_tier = 0, bytes_tier = 0; // uploaded from the host expert tier (read from the host memory of the tier, not from the SSD)
 
     // microseconds, only what the copy callbacks measure, not the whole time of the phase
@@ -113,6 +117,7 @@ struct llama_moe_phase_stats {
         us_tr_wait += p.us_tr_wait;
         read_used += p.read_used; read_padding_align += p.read_padding_align;
         read_unused_readahead += p.read_unused_readahead; read_cancelled += p.read_cancelled;
+        bytes_ssd_returned += p.bytes_ssd_returned; read_retry_discarded += p.read_retry_discarded;
         n_tier += p.n_tier; bytes_tier += p.bytes_tier;
         us_gap += p.us_gap;
         us_read_wait += p.us_read_wait;
@@ -164,6 +169,7 @@ struct llama_moe_phase_stats {
         bytes_transit += o.bytes_transit; bytes_tr_up += o.bytes_tr_up; bytes_tr_wasted += o.bytes_tr_wasted; us_tr_wait += o.us_tr_wait;
         read_used += o.read_used; read_padding_align += o.read_padding_align;
         read_unused_readahead += o.read_unused_readahead; read_cancelled += o.read_cancelled;
+        bytes_ssd_returned += o.bytes_ssd_returned; read_retry_discarded += o.read_retry_discarded;
         n_tier += o.n_tier; bytes_tier += o.bytes_tier;
         us_gap += o.us_gap; us_read_wait += o.us_read_wait; us_slot_wait += o.us_slot_wait; us_stage_wait += o.us_stage_wait;
         const size_t n = std::min(o.layer_hits.size(), o.layer_misses.size());
@@ -280,14 +286,15 @@ inline void llama_moe_stats_phase_json(std::string & json, const llama_moe_phase
 }
 
 // the key "reads": what became of the bytes that were read from the SSD, per phase (the seed is the re-upload of a resized or seeded cache)
-// ssd_read_bytes = read_used + read_padding_align + read_unused_readahead; read_cancelled is planned and never read, so it is not part of ssd_read_bytes
+// ssd_read_bytes (here: the bytes that the reads returned) = read_used + read_padding_align + read_unused_readahead + read_retry_discarded; read_cancelled is planned and never read, so it is not part of ssd_read_bytes
 inline void llama_moe_stats_reads_json(std::string & json, const llama_moe_stats & s) {
     auto phase = [&](const char * name, const llama_moe_phase_stats & p) {
         json += std::string("\"") + name + "\":{";
-        json += "\"ssd_read_bytes\":" + std::to_string(p.bytes_ssd_read);
+        json += "\"ssd_read_bytes\":" + std::to_string(p.bytes_ssd_returned); // the bytes that the reads returned (the phase's own ssd_read_bytes is in aligned bytes)
         json += ",\"read_used\":" + std::to_string(p.read_used);
         json += ",\"read_unused_readahead\":" + std::to_string(p.read_unused_readahead);
         json += ",\"read_padding_align\":" + std::to_string(p.read_padding_align);
+        json += ",\"read_retry_discarded\":" + std::to_string(p.read_retry_discarded);
         json += ",\"read_cancelled\":" + std::to_string(p.read_cancelled);
         if (s.host_tier.present) {
             json += ",\"host_tier_hit_bytes\":" + std::to_string(p.bytes_tier);

@@ -21,6 +21,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <vector>
 
 class llama_moe_host_tier {
@@ -31,7 +32,22 @@ public:
     // the tier holds at most capacity_bytes rounded down to whole pages; ok() is false if the memory could not be had (nothing is then admitted or found)
     // the policy and the verification are fixed at construction: read by the read threads without a lock
     explicit llama_moe_host_tier(size_t capacity_bytes, bool evict_lru = true, bool verify_bytes = false) : verify(verify_bytes), evicting(evict_lru) {
+        try {
+            build(capacity_bytes);
+        } catch (...) {
+            // an allocation failed: no tier, as if the memory could not be had (the caller sees ok() == false)
+            mem_owner.reset();
+            mem = nullptr;
+            n_pages = 0;
+        }
+    }
+
+private:
+    void build(size_t capacity_bytes) {
         n_pages = capacity_bytes/page_size;
+        if (test_ctor_hook) {
+            test_ctor_hook(); // tests only: stands for a failing allocation
+        }
         if (n_pages == 0 || n_pages >= (size_t) none) {
             n_pages = 0;
             return;
@@ -57,6 +73,8 @@ public:
     ~llama_moe_host_tier() {
         llama_mem_host::set(this, LLAMA_MEM_HOST_OWNER_EXPERT_TIER, 0); // the slab itself is freed by mem_owner
     }
+
+public:
 
     llama_moe_host_tier(const llama_moe_host_tier &) = delete;
     llama_moe_host_tier & operator=(const llama_moe_host_tier &) = delete;
@@ -183,6 +201,7 @@ public:
     // no entry is served or admitted any more and what is held is dropped (the pinned entries when their last pin is released): a file of the model was found
     // to differ from its mapping, or an entry from the tier did
     void disable() {
+        std::unique_lock<std::shared_mutex> submit_lock(submit_mutex);
         std::lock_guard<std::mutex> lock(mutex);
         disabled = true;
         for (uint32_t v = lru_tail; v != none; ) {
@@ -279,6 +298,9 @@ public:
         c_verify_bad++;
     }
 
+    static inline std::function<void()> test_ctor_hook; // tests only: called by the constructor, may throw
+    // admissions read, disable() writes: a tier piece is submitted with this held shared, so that it is either submitted before the tier is disabled or sees it disabled
+    mutable std::shared_mutex submit_mutex;
     std::function<void()> test_before_publish; // tests only: called by an admission after its pages are taken and before it publishes the entry
     const bool verify;   // compare what is admitted and what is taken with the mapping (tests)
     const bool evicting; // false: the tier only fills (an expert that does not fit is not admitted, nothing is replaced)
