@@ -2,6 +2,7 @@
 // the numbers are those of a made-up device: 16 GiB budget, a model of 8000 MiB, a memory module of 256 KiB per token
 
 #include "llama-mem-plan.h"
+#include "llama-mem-caps.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -1270,6 +1271,263 @@ int main() {
         for (const char * why : { up, sl, mg, ts }) {
             CHECK(strstr(why, "unset LLAMA_MEM_BUDGET_MIB") != nullptr);      // every refusal names the way out
         }
+    }
+
+    // the new fields at their defaults change nothing: the same numbers as without them (everything off = v0.4)
+    {
+        auto s = base();
+        CHECK(!s.uma && s.host_budget == 0 && llama_mem_plan_host_total(s) == 0 && s.reclaimable == 0);
+        CHECK(s.graph_est == 0 && s.graph_reserve == 0 && s.graph_seen == 0 && s.graph_credit == 0);
+        CHECK(llama_mem_plan_graph_held(s) == 0 && llama_mem_plan_host_in_device_budget(s) == 0);
+        CHECK(llama_mem_plan_limit(s) == (16384 - 256) * MIB);
+        s.free_known = true;
+        s.dev_free = 400 * MIB;
+        CHECK(llama_mem_plan_limit(s) == llama_mem_plan_sat_sub(llama_mem_plan_steady(s) + 400 * MIB, 256 * MIB));
+        CHECK(llama_mem_plan_tracked(s) == llama_mem_plan_steady(s));   // unaccounted is 0 here
+        // the phase decision with the switch off decides nothing, and applying it changes nothing
+        llama_mem_phase_in off;
+        off.budget = 16384 * MIB; off.cache_on = true; off.graph_backend = true; off.measured_backend = true;
+        const auto d = llama_mem_phase_decide(off);
+        CHECK(!d.disable_graphs && !d.graphs_off && d.graph_est == 0 && d.reserve == 0 && d.credit == 0);
+        auto s2 = base();
+        llama_mem_plan_phase_apply(s2, d);
+        CHECK(s2.cache_pref == base().cache_pref && s2.cache_ceiling == base().cache_ceiling && s2.graph_credit == 0);
+        CHECK(llama_mem_plan_cache_credit_grow(s2).verdict == LLAMA_MEM_PLAN_SAME);
+        // no budget: nothing either
+        llama_mem_phase_in nb = off;
+        nb.enabled = true; nb.budget = 0;
+        CHECK(!llama_mem_phase_decide(nb).disable_graphs);
+    }
+
+    // the capability descriptor from fake devices: the type decides discrete or unified, never a name
+    {
+        ggml_backend_dev_caps c = {};
+        c.host_buffer = true; c.async = true; c.events = true;
+        const llama_mem_caps gpu = llama_mem_caps_make(GGML_BACKEND_DEVICE_TYPE_GPU, 16368 * MIB, 15000 * MIB, c, "ROCm");
+        CHECK(gpu.kind == LLAMA_MEM_KIND_DISCRETE && !gpu.unified() && gpu.planned() && gpu.mem_known);
+        CHECK(gpu.total == 16368 * MIB && gpu.free == 15000 * MIB && gpu.host_buffer && gpu.async && gpu.events && !gpu.buffer_from_host_ptr);
+        CHECK(gpu.graph_backend() && gpu.measured_graph_backend());
+        ggml_backend_dev_caps c2 = {};
+        c2.buffer_from_host_ptr = true;
+        const llama_mem_caps igpu = llama_mem_caps_make(GGML_BACKEND_DEVICE_TYPE_IGPU, 14000 * MIB, 9000 * MIB, c2, "Vulkan");
+        CHECK(igpu.kind == LLAMA_MEM_KIND_UNIFIED && igpu.unified() && igpu.planned() && !igpu.host_buffer && igpu.buffer_from_host_ptr);
+        CHECK(!igpu.graph_backend() && !igpu.measured_graph_backend());
+        // an integrated AMD GPU with HIP captures graphs but the saving was not measured on it
+        const llama_mem_caps apu = llama_mem_caps_make(GGML_BACKEND_DEVICE_TYPE_IGPU, 14000 * MIB, 9000 * MIB, c2, "ROCm");
+        CHECK(apu.graph_backend() && !apu.measured_graph_backend());
+        const llama_mem_caps nv = llama_mem_caps_make(GGML_BACKEND_DEVICE_TYPE_GPU, 24000 * MIB, 20000 * MIB, c, "CUDA");
+        CHECK(nv.graph_backend() && !nv.measured_graph_backend());
+        const llama_mem_caps cpu = llama_mem_caps_make(GGML_BACKEND_DEVICE_TYPE_CPU, 0, 0, c2, "CPU");
+        CHECK(cpu.kind == LLAMA_MEM_KIND_NONE && !cpu.planned() && !cpu.mem_known);
+        CHECK(llama_mem_caps_make(GGML_BACKEND_DEVICE_TYPE_META, 1, 1, c2, "META").kind == LLAMA_MEM_KIND_NONE);
+        // a free figure above the total (a driver that rounds) is cut at the total; a null backend name is an empty one
+        const llama_mem_caps odd = llama_mem_caps_make(GGML_BACKEND_DEVICE_TYPE_GPU, 1000 * MIB, 1100 * MIB, c2, nullptr);
+        CHECK(odd.free == 1000 * MIB && odd.backend.empty());
+        CHECK(llama_mem_caps_query(nullptr).kind == LLAMA_MEM_KIND_NONE);
+    }
+
+    // the host domain of a discrete GPU: a budget of its own, the device plan is not touched
+    {
+        auto s = base();
+        s.host_budget = 10000 * MIB;
+        llama_mem_plan_host_set(s, LLAMA_MEM_HOST_EXPERT_TIER, 6000 * MIB);
+        llama_mem_plan_host_set(s, LLAMA_MEM_HOST_KV, 2000 * MIB);
+        llama_mem_plan_host_set(s, 99, 1);   // not a consumer: ignored
+        CHECK(llama_mem_plan_host_total(s) == 8000 * MIB);
+        CHECK(llama_mem_plan_limit(s) == (16384 - 256) * MIB && llama_mem_plan_steady(s) == base().cache_cur + (8000 + 800 + 1024) * MIB);
+        CHECK(llama_mem_plan_host_in_device_budget(s) == 0);
+        const auto g = llama_mem_plan_host_request(s, LLAMA_MEM_HOST_STAGING, 4000 * MIB);
+        CHECK(g.clamped && g.granted == 2000 * MIB && g.reason.find("host budget") != std::string::npos);
+        CHECK(!llama_mem_plan_host_request(s, LLAMA_MEM_HOST_STAGING, 2000 * MIB).clamped);
+        // a consumer that grows counts what it has already as its own: the tier may go from 6000 to 8000 but not to 9000
+        CHECK(llama_mem_plan_host_request(s, LLAMA_MEM_HOST_EXPERT_TIER, 8000 * MIB).granted == 8000 * MIB);
+        CHECK(llama_mem_plan_host_request(s, LLAMA_MEM_HOST_EXPERT_TIER, 9000 * MIB).granted == 8000 * MIB);
+        // without a host budget there is no limit on a discrete GPU
+        s.host_budget = 0;
+        CHECK(llama_mem_plan_host_request(s, LLAMA_MEM_HOST_STAGING, 500000 * MIB).granted == 500000 * MIB);
+        // the cache grants are those of the device alone, whatever the host holds
+        auto s0 = base();
+        CHECK(llama_mem_plan_cache_request(s, 7000 * MIB, s.cache_cur).granted == llama_mem_plan_cache_request(s0, 7000 * MIB, s0.cache_cur).granted);
+    }
+
+    // one physical pool: the device and the host reservations are counted against one budget, once
+    {
+        auto s = base();
+        s.uma = true;
+        llama_mem_plan_host_set(s, LLAMA_MEM_HOST_EXPERT_TIER, 100 * MIB);
+        llama_mem_plan_host_set(s, LLAMA_MEM_HOST_KV, 50 * MIB);
+        CHECK(llama_mem_plan_host_in_device_budget(s) == 150 * MIB);
+        CHECK(llama_mem_plan_limit(s) == (16384 - 256 - 150) * MIB);
+        // steady is the device part: 8000 + 800 + 6000 + 1024 = 15824; the headroom is 15978 - 15824 = 154 MiB, the host consumers share it
+        CHECK(llama_mem_plan_steady(s) == 15824 * MIB);
+        CHECK(llama_mem_plan_host_room(s, LLAMA_MEM_HOST_STAGING) == 154 * MIB);
+        CHECK(llama_mem_plan_host_room(s, LLAMA_MEM_HOST_KV) == 50 * MIB + 154 * MIB);   // its own bytes first
+        const auto g = llama_mem_plan_host_request(s, LLAMA_MEM_HOST_STAGING, 1000 * MIB);
+        CHECK(g.clamped && g.granted == 154 * MIB && g.reason.find("share") != std::string::npos);
+        // a host budget is a second ceiling on top
+        s.host_budget = 200 * MIB;
+        CHECK(llama_mem_plan_host_room(s, LLAMA_MEM_HOST_STAGING) == 50 * MIB);
+        s.host_budget = 0;
+        // what the host holds takes room from the cache: the same request is granted less than on a discrete GPU
+        auto d = base();
+        llama_mem_plan_host_set(d, LLAMA_MEM_HOST_EXPERT_TIER, 100 * MIB);
+        d.cache_cur = 1000 * MIB; s.cache_cur = 1000 * MIB;
+        const uint64_t grant_d = llama_mem_plan_cache_request(d, 12000 * MIB, 1000 * MIB).granted;
+        llama_mem_plan_state u = d;
+        u.uma = true;
+        const uint64_t grant_u = llama_mem_plan_cache_request(u, 12000 * MIB, 1000 * MIB).granted;
+        CHECK(grant_u + 100 * MIB == grant_d || grant_u + 101 * MIB == grant_d || grant_u + 100 * MIB == grant_d + 1 * MIB);   // whole MiB: the host's 100 MiB come off
+        CHECK(grant_u < grant_d);
+        // no double count: what the devices report in use is device buffers + host buffers + the rest, and the plan adds up to exactly that
+        auto m = base();
+        m.uma = true;
+        llama_mem_plan_host_set(m, LLAMA_MEM_HOST_EXPERT_TIER, 700 * MIB);
+        const uint64_t dev_used = 17000 * MIB;   // total - free as the device reports it
+        m.unaccounted = llama_mem_plan_unaccounted(dev_used, llama_mem_plan_tracked(m));
+        CHECK(m.unaccounted == dev_used - (15824 + 700) * MIB);
+        CHECK(llama_mem_plan_steady(m) + llama_mem_plan_host_total(m) == dev_used);
+        auto disc = m;
+        disc.uma = false;
+        disc.unaccounted = llama_mem_plan_unaccounted(dev_used, llama_mem_plan_tracked(disc));
+        CHECK(llama_mem_plan_steady(disc) == dev_used);                                  // the host buffers are not in what the device reports
+        // refusal paths are those of v0.4: the same verdicts with the new fields set
+        auto e = base();
+        auto r0 = llama_mem_plan_ctx_grow(e, 4097);
+        e.uma = true; e.host_budget = 1 * MIB; e.graph_est = 1900 * MIB;   // fields that do not change the numbers while nothing is reserved
+        auto r1 = llama_mem_plan_ctx_grow(e, 4097);
+        CHECK(r0.verdict == r1.verdict && r0.new_ctx == r1.new_ctx && r0.cache_pre == r1.cache_pre);
+        auto fl = base();
+        fl.cache_min = 6000 * MIB;
+        CHECK(llama_mem_plan_ctx_grow(fl, 4097).verdict == LLAMA_MEM_PLAN_REFUSE_FLOOR);
+        fl.fixed = 20000 * MIB;
+        CHECK(llama_mem_plan_ctx_grow(fl, 4097).verdict == LLAMA_MEM_PLAN_REFUSE_NO_MEMORY);
+    }
+
+    // the reserve for captured graphs: held while they are on, released as they show up in the untracked memory
+    {
+        auto s = base();
+        const uint64_t room0 = llama_mem_plan_max_cache_steady(s, s.ctx_cur);
+        s.graph_reserve = 1900 * MIB;
+        CHECK(llama_mem_plan_graph_held(s) == 1900 * MIB);
+        CHECK(llama_mem_plan_limit(s) == (16384 - 256 - 1900) * MIB);
+        CHECK(llama_mem_plan_max_cache_steady(s, s.ctx_cur) + 1900 * MIB == room0 || llama_mem_plan_max_cache_steady(s, s.ctx_cur) + 1900 * MIB == room0 - 0);
+        s.graph_seen = 700 * MIB;
+        CHECK(llama_mem_plan_graph_held(s) == 1200 * MIB);
+        s.graph_seen = 5000 * MIB;
+        CHECK(llama_mem_plan_graph_held(s) == 0 && llama_mem_plan_limit(s) == (16384 - 256) * MIB);
+        // the reserve also lowers the limit that comes from the free memory of the devices
+        auto f = base();
+        f.free_known = true; f.dev_free = 3000 * MIB;
+        const uint64_t lim0 = llama_mem_plan_limit(f);
+        f.graph_reserve = 1000 * MIB;
+        CHECK(llama_mem_plan_limit(f) + 1000 * MIB == lim0);
+        // a growth of the context that fits without the reserve is held back with it: the cache goes down by the same amount
+        auto g = base();
+        const auto a = llama_mem_plan_ctx_grow(g, 4097);
+        g.graph_reserve = 1900 * MIB;
+        const auto b = llama_mem_plan_ctx_grow(g, 4097);
+        CHECK(a.verdict == LLAMA_MEM_PLAN_GO_AFTER_CACHE_SHRINK && b.verdict == LLAMA_MEM_PLAN_GO_AFTER_CACHE_SHRINK && b.cache_pre + 1900 * MIB == a.cache_pre);
+    }
+
+    // the decision of the plan: when the graphs go off, what is credited to the cache, who is respected
+    {
+        llama_mem_phase_in in;
+        in.enabled = true; in.budget = 14336 * MIB; in.cache_on = true; in.graph_backend = true; in.measured_backend = true;
+        // a discrete AMD GPU with HIP, nothing set: the plan turns them off and credits the measured estimate
+        auto d = llama_mem_phase_decide(in);
+        CHECK(d.disable_graphs && d.graphs_off && d.graph_est == 1900 * MIB && d.credit == 1900 * MIB && d.reserve == 0);
+        // an operator that already set GGML_CUDA_DISABLE_GRAPHS: respected (nothing is set again), and no credit: the budget was sized with that in view
+        in.user_graphs_off = true;
+        d = llama_mem_phase_decide(in);
+        CHECK(!d.disable_graphs && d.graphs_off && d.credit == 0 && d.reserve == 0);
+        // unless the operator gives the estimate
+        in.graph_est_cfg = 1000 * MIB;
+        d = llama_mem_phase_decide(in);
+        CHECK(!d.disable_graphs && d.graphs_off && d.credit == 1000 * MIB && d.graph_est == 1000 * MIB);
+        in.user_graphs_off = false;
+        // the estimate set by the operator replaces the measured one
+        d = llama_mem_phase_decide(in);
+        CHECK(d.disable_graphs && d.credit == 1000 * MIB);
+        in.graph_est_cfg = 0;
+        // graphs wanted on: kept, and the memory is held for them (the measured estimate, on the device it was measured on)
+        in.mode = LLAMA_MEM_GRAPHS_ON;
+        d = llama_mem_phase_decide(in);
+        CHECK(!d.disable_graphs && !d.graphs_off && d.credit == 0 && d.reserve == 1900 * MIB);
+        // forced off
+        in.mode = LLAMA_MEM_GRAPHS_OFF;
+        d = llama_mem_phase_decide(in);
+        CHECK(d.disable_graphs && d.credit == 1900 * MIB);
+        // no expert cache: the graphs go off but there is nothing to credit
+        in.mode = LLAMA_MEM_GRAPHS_AUTO; in.cache_on = false;
+        d = llama_mem_phase_decide(in);
+        CHECK(d.disable_graphs && d.credit == 0);
+        in.cache_on = true;
+        // CUDA (not measured): the graphs stay, no estimate, nothing held, nothing credited: v0.4
+        in.measured_backend = false;
+        d = llama_mem_phase_decide(in);
+        CHECK(!d.disable_graphs && !d.graphs_off && d.graph_est == 0 && d.reserve == 0 && d.credit == 0);
+        // CUDA with an estimate from the operator: held; forced off there needs an estimate to credit anything
+        in.graph_est_cfg = 800 * MIB;
+        d = llama_mem_phase_decide(in);
+        CHECK(!d.disable_graphs && d.reserve == 800 * MIB);
+        in.mode = LLAMA_MEM_GRAPHS_OFF;
+        d = llama_mem_phase_decide(in);
+        CHECK(d.disable_graphs && d.credit == 800 * MIB);
+        in.graph_est_cfg = 0;
+        d = llama_mem_phase_decide(in);
+        CHECK(d.disable_graphs && d.credit == 0);
+        // devices without graphs (Vulkan, CPU): nothing to recover
+        in.mode = LLAMA_MEM_GRAPHS_AUTO; in.graph_backend = false;
+        d = llama_mem_phase_decide(in);
+        CHECK(!d.disable_graphs && !d.graphs_off && d.credit == 0 && d.reserve == 0);
+        CHECK(llama_mem_graph_mode_parse(nullptr) == LLAMA_MEM_GRAPHS_AUTO && llama_mem_graph_mode_parse("") == LLAMA_MEM_GRAPHS_AUTO && llama_mem_graph_mode_parse("auto") == LLAMA_MEM_GRAPHS_AUTO);
+        CHECK(llama_mem_graph_mode_parse("on") == LLAMA_MEM_GRAPHS_ON && llama_mem_graph_mode_parse("1") == LLAMA_MEM_GRAPHS_ON);
+        CHECK(llama_mem_graph_mode_parse("off") == LLAMA_MEM_GRAPHS_OFF && llama_mem_graph_mode_parse("0") == LLAMA_MEM_GRAPHS_OFF);
+        CHECK(llama_mem_graph_mode_parse("junk") == LLAMA_MEM_GRAPHS_AUTO);
+    }
+
+    // the credit becomes capacity: the cache really grows, through the same transaction as every other step, and the plan's numbers (requested, reserved, observed) stay apart
+    {
+        auto s = base();
+        s.cache_cur = 2000 * MIB; s.cache_pref = 2000 * MIB; s.cache_ceiling = 2000 * MIB;
+        llama_mem_phase_in in;
+        in.enabled = true; in.budget = s.budget; in.cache_on = true; in.graph_backend = true; in.measured_backend = true;
+        const auto d = llama_mem_phase_decide(in);
+        llama_mem_plan_phase_apply(s, d);
+        CHECK(s.graph_est == 1900 * MIB && s.graph_reserve == 0 && s.graph_credit == 1900 * MIB);   // requested, reserved (none: the graphs are off), credited
+        CHECK(s.cache_pref == 3900 * MIB && s.cache_ceiling == 3900 * MIB);
+        const auto r = llama_mem_plan_cache_credit_grow(s);
+        CHECK(r.verdict == LLAMA_MEM_PLAN_GO && r.cache_pre == 2000 * MIB && r.cache_post == 3900 * MIB && r.post_step() && !r.pre_step(s) && !r.ctx_step(s));
+        CHECK(r.peak_estimate <= llama_mem_plan_limit(s));
+        auto m = make_mock(s);
+        auto ops = m.ops();
+        auto st = s;
+        const auto run = llama_mem_plan_run_plan(st, r, ops);
+        CHECK(run.changed && run.post_run && run.post_status == 1 && st.cache_cur == 3900 * MIB && st.generation == s.generation + 1);
+        CHECK(m.log.size() == 1 && m.log[0] == "cache:3900");
+        CHECK(llama_mem_plan_steady(st) <= llama_mem_plan_limit(st));
+        // a credit that does not fit next to what is in use is held, not granted
+        auto t = s;
+        t.fixed = 13000 * MIB;
+        const auto rt = llama_mem_plan_cache_credit_grow(t);
+        CHECK(rt.verdict == LLAMA_MEM_PLAN_HOLD && rt.cache_post == t.cache_cur);
+        // a ceiling below the preference caps it
+        auto c = s;
+        c.cache_ceiling = 3000 * MIB;
+        CHECK(llama_mem_plan_cache_credit_grow(c).cache_post == 3000 * MIB);
+        // the free memory of the device caps it too
+        auto fr = s;
+        fr.free_known = true; fr.dev_free = 500 * MIB;
+        const auto rf = llama_mem_plan_cache_credit_grow(fr);
+        CHECK(rf.verdict == LLAMA_MEM_PLAN_GO && rf.cache_post <= 2500 * MIB);
+        // once the cache holds the credit there is nothing more to do
+        CHECK(llama_mem_plan_cache_credit_grow(st).verdict == LLAMA_MEM_PLAN_SAME);
+        // the cache that does not take what it is given lowers the preference to what it holds (the existing rule): nothing is asked again
+        auto cap = make_mock(s);
+        cap.cache_cap = 2300 * MIB;
+        auto st2 = s;
+        const auto run2 = llama_mem_plan_run_plan(st2, r, cap.ops());
+        CHECK(run2.saturated && st2.cache_pref == st2.cache_cur);
     }
 
     // texts

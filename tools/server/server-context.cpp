@@ -20,6 +20,7 @@
 #include "llama.h"
 #include "../../src/llama-ext.h" // staging API: llama_get_embeddings_pool_span
 #include "../../src/llama-mem-plan.h" // the unified memory plan (LLAMA_MEM_BUDGET_MIB)
+#include "../../src/llama-mem-caps.h" // what the plan reads of a device (discrete or unified memory, the backend)
 #include "log.h"
 #include "sampling.h"
 #include "speculative.h"
@@ -1303,6 +1304,8 @@ private:
                 return false;
             }
         }
+
+        mem_phase_decide(params);
 
         params_base = params;
         const auto output_limits = server_output_limits(params_base);
@@ -3793,6 +3796,80 @@ private:
         return v != nullptr && *v != '\0' ? (int64_t) std::atoll(v) : def;
     }
 
+    // ---- phase reuse (LLAMA_MEM_PHASE_REUSE=1 with LLAMA_MEM_BUDGET_MIB, off by default) ----
+    // the memory that the backend keeps for captured graphs (HIP: about 1.9 GiB after a long prompt with multi-token prediction) is given to the expert cache when the graphs are off, or held back when they are on;
+    // whether the backend captures graphs is read once, at the first graph that is computed (GGML_CUDA_DISABLE_GRAPHS), and the warm-up of the model computes one, so the decision is made here, before the model is loaded
+    // LLAMA_MEM_GRAPHS = auto (default) | on | off; LLAMA_MEM_GRAPH_MIB = the estimate of the memory that the graphs keep (default: the measured one, only on the device where it was measured)
+    llama_mem_phase_decision mem_phase;
+    bool                     mem_phase_env_set = false;   // this process set GGML_CUDA_DISABLE_GRAPHS (the operator did not: a resume does not read it as an operator's choice)
+    std::string              mem_phase_backend;           // the backend of the planned device, for GET /moe-cache
+    std::string              mem_phase_kind = "none";     // discrete | unified | none
+
+    // what the plan reads of the device that it covers (one GPU): the first planned device of the target model; none: a device that is not planned
+    llama_mem_caps mem_phase_caps() const {
+        for (int i = 0; model_tgt != nullptr && i < llama_model_n_devices(model_tgt); i++) {
+            const llama_mem_caps caps = llama_mem_caps_query(llama_model_get_device(model_tgt, i));
+            if (caps.planned()) {
+                return caps;
+            }
+        }
+        return llama_mem_caps();
+    }
+
+    // a consumer of host memory reports what it keeps now (the expert host tier, the host-resident KV, the pinned staging): llama_mem_host_consumer; runs on the loop thread
+    void mem_plan_set_host(int consumer, uint64_t bytes) {
+        if (mem_plan_on) {
+            llama_mem_plan_host_set(mem_plan, consumer, bytes);
+        }
+    }
+
+    void mem_phase_decide(const common_params & params) {
+        mem_phase = llama_mem_phase_decision();
+        const int64_t budget_mib = mem_env("LLAMA_MEM_BUDGET_MIB", 0);
+        if (mem_env("LLAMA_MEM_PHASE_REUSE", 0) <= 0 || budget_mib <= 0) {
+            return;
+        }
+        std::vector<ggml_backend_dev_t> devs = params.devices;
+        if (devs.empty()) {
+            for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
+                ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+                const enum ggml_backend_dev_type type = ggml_backend_dev_type(dev);
+                if (type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+                    devs.push_back(dev);
+                }
+            }
+        }
+        bool any = false, all_graph = true, all_measured = true;
+        for (ggml_backend_dev_t dev : devs) {
+            const llama_mem_caps caps = llama_mem_caps_query(dev);
+            if (!caps.planned()) {
+                continue;
+            }
+            any = true;
+            all_graph    = all_graph && caps.graph_backend();
+            all_measured = all_measured && caps.measured_graph_backend();
+            mem_phase_backend = caps.backend;
+            mem_phase_kind    = caps.unified() ? "unified" : "discrete";
+        }
+        llama_mem_phase_in in;
+        in.enabled          = true;
+        in.budget           = (uint64_t) budget_mib * LLAMA_MEM_PLAN_MIB;
+        in.cache_on         = params.moe_cache_size > 0;
+        in.mode             = llama_mem_graph_mode_parse(std::getenv("LLAMA_MEM_GRAPHS"));
+        in.graph_backend    = any && all_graph;
+        in.measured_backend = any && all_measured;
+        in.user_graphs_off  = std::getenv("GGML_CUDA_DISABLE_GRAPHS") != nullptr && !mem_phase_env_set;
+        in.graph_est_cfg    = (uint64_t) std::max<int64_t>(0, mem_env("LLAMA_MEM_GRAPH_MIB", 0)) * LLAMA_MEM_PLAN_MIB;
+        mem_phase = llama_mem_phase_decide(in);
+        if (mem_phase.disable_graphs) {
+            common_set_env("GGML_CUDA_DISABLE_GRAPHS", "1");
+            mem_phase_env_set = true;
+        }
+        SRV_INF("memory plan, phase reuse: %s (backend %s, %s memory; graph estimate %lld MiB, held %lld MiB, credited to the expert cache %lld MiB)\n", mem_phase.reason.c_str(),
+                mem_phase_backend.empty() ? "?" : mem_phase_backend.c_str(), mem_phase_kind.c_str(), (long long) (mem_phase.graph_est / LLAMA_MEM_PLAN_MIB),
+                (long long) (mem_phase.reserve / LLAMA_MEM_PLAN_MIB), (long long) (mem_phase.credit / LLAMA_MEM_PLAN_MIB));
+    }
+
     // why a positive LLAMA_MEM_BUDGET_MIB cannot be planned with this configuration (nullptr: it can, or no budget is set); read once the models are loaded
     // single device only: the numbers are summed over the devices that are read, which is exact for one device; a model on several devices, or split by tensor (a META device), is not planned;
     // the upload stream (LLAMA_MOE_UPLOAD_STREAM) is not planned: its transit buffer is set up, resized and lost by the library on its own terms, which the plan cannot know before a rebuild
@@ -3868,10 +3945,19 @@ private:
         mem_plan_compute_pct      = (uint32_t) std::max<int64_t>(0, std::min<int64_t>(1000, mem_env("LLAMA_MEM_COMPUTE_GROW_PCT", 25)));
         mem_plan_on = true;
         mem_anchor_n = 0;
+        // the memory domains: one physical pool when the device is an integrated one (its reservations and the host reservations of the consumers count against one budget)
+        // the host ceiling of a discrete GPU's host pool is LLAMA_MEM_HOST_BUDGET_MIB (0: none)
+        const llama_mem_caps caps = mem_phase_caps();
+        s.uma             = caps.unified();
+        mem_phase_backend = caps.backend;
+        mem_phase_kind    = caps.unified() ? "unified" : caps.planned() ? "discrete" : "none";
+        s.host_budget = (uint64_t) std::max<int64_t>(0, mem_env("LLAMA_MEM_HOST_BUDGET_MIB", 0)) * MIB;
         mem_plan_observe();
         if (s.cache_pref == 0) {
             s.cache_pref = s.cache_cur;
         }
+        // phase reuse: the reserve for the graphs that stay on, the credit for the graphs that are off
+        llama_mem_plan_phase_apply(s, mem_phase);
         mem_plan_last_commit_ms = ggml_time_ms();
         mem_plan_active_ms.store(ggml_time_ms());
         SRV_INF("memory plan on: budget %lld MiB, margin %lld MiB, in use %lld MiB (fixed %lld, not tracked by the library %lld, compute %lld, expert cache %lld, context memory %lld + draft %lld), n_ctx %u, idle path %s\n",
@@ -3895,6 +3981,21 @@ private:
         if (llama_mem_plan_steady(s) > llama_mem_plan_limit(s)) {
             SRV_WRN("memory plan: the memory in use (%lld MiB) is above the limit (%lld MiB, budget %lld MiB less the margin): no growth will be planned\n",
                     (long long) (llama_mem_plan_steady(s) / MIB), (long long) (llama_mem_plan_limit(s) / MIB), (long long) budget_mib);
+        }
+        // the memory of the graphs that are off becomes expert cache (the cache is empty at start: nothing warm is lost), as far as the plan says it fits
+        if (s.graph_credit > 0 && llama_mem_plan_steady(s) <= llama_mem_plan_limit(s)) {
+            const llama_mem_plan_result r = llama_mem_plan_cache_credit_grow(s);
+            if (llama_mem_plan_ok(r.verdict)) {
+                std::string reason;
+                int status_dft = 0;
+                bool state_lost = false;
+                const uint64_t before = s.cache_cur;
+                mem_plan_execute(r, "phase_credit", reason, status_dft, state_lost);
+                SRV_INF("memory plan, phase reuse: expert cache %lld -> %lld MiB (credit %lld MiB, preferred %lld MiB)\n",
+                        (long long) (before / MIB), (long long) (s.cache_cur / MIB), (long long) (s.graph_credit / MIB), (long long) (s.cache_pref / MIB));
+            } else {
+                SRV_WRN("memory plan, phase reuse: the credit of %lld MiB is not given to the expert cache (%s)\n", (long long) (s.graph_credit / MIB), r.reason.c_str());
+            }
         }
         if (mem_plan_idle_on) {
             mem_plan_stop.store(false);
@@ -4084,12 +4185,15 @@ private:
             } else if (mem_plan_unaccounted_fixed >= 0) {
                 s.unaccounted = (uint64_t) mem_plan_unaccounted_fixed * LLAMA_MEM_PLAN_MIB;
             } else if (known) {
-                const uint64_t tracked = s.fixed + llama_mem_plan_transit(s, s.cache_cur) + s.compute + s.cache_cur + s.kv_tgt_cur + s.kv_dft_cur;
+                // with one physical pool the host reservations of the consumers are in what the device reports in use: they are tracked too (llama_mem_plan_tracked), so that they are counted once
+                const uint64_t tracked = llama_mem_plan_tracked(s);
                 s.unaccounted = llama_mem_plan_unaccounted(total_sum - std::min(total_sum, free_sum), tracked);
                 if (!mem_plan_unaccounted_seen) {
                     mem_plan_unaccounted_seen = true;
                     mem_plan_unaccounted_init = s.unaccounted;
                 }
+                // observed: the untracked memory grew by this much since the plan started; the reserve for the graphs that stay on is released as they appear there
+                s.graph_seen = llama_mem_plan_sat_sub(s.unaccounted, mem_plan_unaccounted_init);
             }
             s.free_known = known && mem_plan_use_free;
             s.dev_free   = free_sum;
@@ -4166,6 +4270,26 @@ private:
             { "generation",     s.generation },
             { "idle_path",      mem_plan_idle_on },
             { "ctx_shrink",     s.cfg.ctx_shrink },
+            { "memory_kind",    mem_phase_kind },                           // discrete: the device and the host are two pools; unified: one pool, shared by the device and the host reservations
+            { "reclaimable_mib", mib(s.reclaimable) },                      // device bytes in use that their owner can give back (reported, never counted as free)
+            { "host", {
+                { "budget_mib",       mib(s.host_budget) },                 // 0: no ceiling
+                { "reserved_mib",     mib(llama_mem_plan_host_total(s)) },
+                { "expert_tier_mib",  mib(s.host_res[LLAMA_MEM_HOST_EXPERT_TIER]) },
+                { "kv_mib",           mib(s.host_res[LLAMA_MEM_HOST_KV]) },
+                { "staging_mib",      mib(s.host_res[LLAMA_MEM_HOST_STAGING]) },
+                { "in_device_budget_mib", mib(llama_mem_plan_host_in_device_budget(s)) },
+            } },
+            { "phase", {
+                { "backend",          mem_phase_backend },
+                { "decision",         mem_phase.reason },
+                { "graphs_off",       mem_phase.graphs_off },
+                { "graph_requested_mib", mib(s.graph_est) },                // the estimate the plan works with
+                { "graph_reserved_mib",  mib(s.graph_reserve) },            // held by the limit while the graphs are on
+                { "graph_held_mib",      mib(llama_mem_plan_graph_held(s)) },
+                { "graph_observed_mib",  mib(s.graph_seen) },               // the untracked device memory has grown by this much since the plan started
+                { "graph_credit_mib",    mib(s.graph_credit) },             // added to the preferred size of the expert cache
+            } },
             { "last_transaction", mem_plan_last_txn },
         };
         return j;

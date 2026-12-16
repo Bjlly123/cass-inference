@@ -87,6 +87,23 @@ struct llama_mem_plan_cfg {
     uint64_t cache_min_step      = 64ull * LLAMA_MEM_PLAN_MIB;  // a request that would grow the cache by less than this is not carried out (the same request twice does not rebuild the cache)
 };
 
+// the consumers that keep host memory for the plan: the host tier of the expert cache, the host-resident part of the KV cache, and the pinned staging of the transfers
+enum llama_mem_host_consumer {
+    LLAMA_MEM_HOST_EXPERT_TIER = 0,
+    LLAMA_MEM_HOST_KV          = 1,
+    LLAMA_MEM_HOST_STAGING     = 2,
+    LLAMA_MEM_HOST_N           = 3,
+};
+
+inline const char * llama_mem_host_consumer_text(int c) {
+    switch (c) {
+        case LLAMA_MEM_HOST_EXPERT_TIER: return "expert host tier";
+        case LLAMA_MEM_HOST_KV:          return "host-resident KV";
+        case LLAMA_MEM_HOST_STAGING:     return "pinned staging";
+    }
+    return "?";
+}
+
 struct llama_mem_plan_state {
     // requested
     uint64_t budget      = 0;   // the ceiling for the memory of the devices of this process, bytes
@@ -118,6 +135,25 @@ struct llama_mem_plan_state {
     bool     dft_unified = true;
     bool     free_known  = false;
     uint64_t dev_free    = 0;   // free memory reported by the devices now (a second limit besides the budget: other processes use the devices too)
+
+    // memory domains and phase reuse (all zero / false by default: the arithmetic is then exactly that of v0.4)
+    //   uma:           the device and the host memory are one physical pool (an integrated GPU): the host reservations below count against `budget` together with the device bytes, once
+    //                  (a discrete GPU has two pools: the host reservations count against host_budget and never against the device budget)
+    //   host_budget:   the ceiling for the host reservations of the consumers, bytes, 0: none (the ceiling of a discrete GPU's host pool, and a second ceiling with a unified pool)
+    //   host_res:      requested by the consumers and reported through llama_mem_plan_host_set: the expert host tier, the host-resident KV, the pinned staging
+    //   reclaimable:   device bytes in use now (they are in the numbers above) that their owner can give back on request; reported, never counted as free
+    //   graph_est:     requested: the device memory that the backend is expected to keep for captured graphs after the first long prompt (the plan cannot see it before)
+    //   graph_reserve: reserved: the part of that estimate which the limit holds while the graphs are on (0 when the graphs are off, or when nothing was estimated)
+    //   graph_seen:    observed: how much the untracked device memory has grown since the plan started (the graphs and the pool are in it once they exist); it releases the reserve
+    //   graph_credit:  the bytes that turning the graphs off added to the preferred size of the expert cache (cache_pref)
+    bool     uma           = false;
+    uint64_t host_budget   = 0;
+    uint64_t host_res[LLAMA_MEM_HOST_N] = { 0, 0, 0 };
+    uint64_t reclaimable   = 0;
+    uint64_t graph_est     = 0;
+    uint64_t graph_reserve = 0;
+    uint64_t graph_seen    = 0;
+    uint64_t graph_credit  = 0;
 
     // estimated (the slope of a memory module with the capacity, the growth of the compute buffers, a reserve for the compute buffers that are reserved again)
     uint64_t kv_tgt_per_token = 0;
@@ -226,6 +262,37 @@ inline uint64_t llama_mem_plan_unaccounted(uint64_t dev_used, uint64_t tracked) 
     return dev_used > tracked ? dev_used - tracked : 0;
 }
 
+//
+// memory domains: the host reservations of the consumers, and the unified pool
+//
+
+// all the host reservations reported by the consumers
+inline uint64_t llama_mem_plan_host_total(const llama_mem_plan_state & s) {
+    uint64_t t = 0;
+    for (int i = 0; i < LLAMA_MEM_HOST_N; i++) {
+        t += s.host_res[i];
+    }
+    return t;
+}
+
+// the host bytes that count against the device budget: all of them when the memory is one physical pool, none when the device has a pool of its own
+inline uint64_t llama_mem_plan_host_in_device_budget(const llama_mem_plan_state & s) {
+    return s.uma ? llama_mem_plan_host_total(s) : 0;
+}
+
+// a consumer reports what it keeps in host memory now (the observed size, not a request)
+inline void llama_mem_plan_host_set(llama_mem_plan_state & s, int consumer, uint64_t bytes) {
+    if (consumer >= 0 && consumer < LLAMA_MEM_HOST_N) {
+        s.host_res[consumer] = bytes;
+    }
+}
+
+// the buffers that the library tracks, as the devices see them: with one physical pool the host reservations are part of what the devices report in use, so they are tracked too
+// (otherwise they would be in `unaccounted` and counted a second time through the host reservations)
+inline uint64_t llama_mem_plan_tracked(const llama_mem_plan_state & s) {
+    return s.fixed + llama_mem_plan_transit(s, s.cache_cur) + s.compute + s.cache_cur + s.kv_tgt_cur + s.kv_dft_cur + llama_mem_plan_host_in_device_budget(s);
+}
+
 // the highest device memory while the capacity changes from ctx_cur to n with the cache at the given size (the cache is set before: a cache resize runs first)
 inline uint64_t llama_mem_plan_ctx_peak(const llama_mem_plan_state & s, uint64_t n, uint64_t cache) {
     if (n == s.ctx_cur) {
@@ -247,12 +314,18 @@ inline uint64_t llama_mem_plan_cache_peak(const llama_mem_plan_state & s, uint64
 }
 
 // the highest peak that the plan allows: the budget less the margin, and when the free memory of the device is known, what is in use now plus what is free less the margin
+// the graph reserve that is still held: the estimate of the memory that the backend keeps for captured graphs, less what has appeared in the untracked memory since (it is counted there from then on)
+inline uint64_t llama_mem_plan_graph_held(const llama_mem_plan_state & s) {
+    return llama_mem_plan_sat_sub(s.graph_reserve, s.graph_seen);
+}
+
+// with one physical pool the host reservations come off the budget (the free memory of the devices already shows the host memory that is allocated); the graph reserve comes off both
 inline uint64_t llama_mem_plan_limit(const llama_mem_plan_state & s) {
-    uint64_t limit = llama_mem_plan_sat_sub(s.budget, s.margin);
+    uint64_t limit = llama_mem_plan_sat_sub(llama_mem_plan_sat_sub(s.budget, s.margin), llama_mem_plan_host_in_device_budget(s));
     if (s.free_known) {
         limit = std::min(limit, llama_mem_plan_sat_sub(llama_mem_plan_steady(s) + s.dev_free, s.margin));
     }
-    return limit;
+    return llama_mem_plan_sat_sub(limit, llama_mem_plan_graph_held(s));
 }
 
 // the largest cache for which a capacity change to n is within the limit, false if even an empty cache does not fit
@@ -633,6 +706,166 @@ inline llama_mem_plan_cache_grant llama_mem_plan_cache_request(const llama_mem_p
         g.reason = "limited to the ceiling of the expert cache (" + llama_mem_plan_mib_text(s.cache_ceiling) + ")";
     }
     return g;
+}
+
+// a request of a consumer for host memory: the bytes that it may hold in total (its own reservation included), and the reason if that is less than it asked for
+// a discrete GPU has a host pool of its own: host_budget is the ceiling (0: none)
+// one physical pool (uma): the host bytes share the device budget, so what is left to share is the headroom of the device plan (limit - steady), plus what the consumer holds already
+struct llama_mem_plan_host_grant {
+    uint64_t granted = 0;
+    bool     clamped = false;
+    std::string reason;
+};
+
+inline uint64_t llama_mem_plan_host_room(const llama_mem_plan_state & s, int consumer) {
+    const uint64_t own    = consumer >= 0 && consumer < LLAMA_MEM_HOST_N ? s.host_res[consumer] : 0;
+    const uint64_t others = llama_mem_plan_host_total(s) - own;
+    uint64_t room = UINT64_MAX;
+    if (s.host_budget > 0) {
+        room = llama_mem_plan_sat_sub(s.host_budget, others);
+    }
+    if (s.uma) {
+        room = std::min(room, own + llama_mem_plan_sat_sub(llama_mem_plan_limit(s), llama_mem_plan_steady(s)));
+    }
+    return room;
+}
+
+inline llama_mem_plan_host_grant llama_mem_plan_host_request(const llama_mem_plan_state & s, int consumer, uint64_t requested) {
+    llama_mem_plan_host_grant g;
+    g.granted = requested;
+    const uint64_t room = llama_mem_plan_host_room(s, consumer);
+    if (requested > room) {
+        g.granted = room;
+        g.clamped = true;
+        g.reason = std::string(llama_mem_host_consumer_text(consumer)) + " limited to " + llama_mem_plan_mib_text(room) +
+                   (s.uma ? " by the memory budget that the device and the host share" : " by the host budget (" + llama_mem_plan_mib_text(s.host_budget) + ")");
+    }
+    return g;
+}
+
+//
+// phase reuse: the memory that the backend keeps for captured graphs
+//
+// HIP graph capture keeps about 1.9 GiB of device memory after a 7000-token prompt with multi-token prediction on an RX 6800 XT (docs/cie/performance-configuration.md);
+// with the graphs off the same kernels run, the memory is not taken, and the plan can give it to the expert cache. The decision has to be made before the first graph is computed
+// (the switch of the backend is read once), so it is a pure function of what is known at load; the plan then holds the reserve while the graphs are on, or credits the cache when they are off
+
+enum llama_mem_graph_mode {
+    LLAMA_MEM_GRAPHS_AUTO = 0,   // the plan decides: off where the saving was measured (a discrete AMD GPU with HIP), as they are elsewhere
+    LLAMA_MEM_GRAPHS_ON   = 1,   // the operator wants them: the plan reserves memory for them
+    LLAMA_MEM_GRAPHS_OFF  = 2,   // the operator wants them off: the plan counts the memory as free
+};
+
+inline llama_mem_graph_mode llama_mem_graph_mode_parse(const char * v) {
+    if (v == nullptr || *v == '\0' || std::string(v) == "auto") {
+        return LLAMA_MEM_GRAPHS_AUTO;
+    }
+    const std::string t = v;
+    if (t == "on" || t == "1" || t == "true") {
+        return LLAMA_MEM_GRAPHS_ON;
+    }
+    if (t == "off" || t == "0" || t == "false") {
+        return LLAMA_MEM_GRAPHS_OFF;
+    }
+    return LLAMA_MEM_GRAPHS_AUTO;
+}
+
+static constexpr uint64_t LLAMA_MEM_GRAPH_EST_MEASURED = 1900ull * LLAMA_MEM_PLAN_MIB;   // RX 6800 XT, HIP 6.4, 7k prompt, MTP depth 1, -ub 2048: 14167 against 12276 MiB at the same cache
+
+struct llama_mem_phase_in {
+    bool     enabled          = false;   // LLAMA_MEM_PHASE_REUSE
+    uint64_t budget           = 0;       // LLAMA_MEM_BUDGET_MIB, bytes
+    bool     cache_on         = false;   // an expert cache exists (it is what the memory is given to)
+    llama_mem_graph_mode mode = LLAMA_MEM_GRAPHS_AUTO;
+    bool     graph_backend    = false;   // the devices run a backend that captures graphs (CUDA, HIP)
+    bool     measured_backend = false;   // the saving was measured on this kind of device (a discrete GPU with HIP)
+    bool     user_graphs_off  = false;   // the operator has set GGML_CUDA_DISABLE_GRAPHS already: it is respected, and the plan does not choose for them
+    uint64_t graph_est_cfg    = 0;       // LLAMA_MEM_GRAPH_MIB, bytes, 0: not set
+};
+
+struct llama_mem_phase_decision {
+    bool     disable_graphs = false;     // the caller sets GGML_CUDA_DISABLE_GRAPHS before the first graph is computed
+    bool     graphs_off     = false;     // the graphs are off, by the plan or by the operator
+    uint64_t graph_est      = 0;         // requested: the estimate that the plan works with
+    uint64_t reserve        = 0;         // reserved: held by the limit while the graphs are on
+    uint64_t credit         = 0;         // given to the preferred size of the expert cache (the graphs are off, and the budget was not already sized for that)
+    std::string reason;
+};
+
+inline llama_mem_phase_decision llama_mem_phase_decide(const llama_mem_phase_in & in) {
+    llama_mem_phase_decision d;
+    if (!in.enabled || in.budget == 0) {
+        d.reason = "phase reuse is off";
+        return d;
+    }
+    if (!in.graph_backend) {
+        d.reason = "the devices do not capture graphs: nothing to recover";
+        return d;
+    }
+    const bool est_set = in.graph_est_cfg > 0;
+    d.graph_est = est_set ? in.graph_est_cfg : (in.measured_backend ? LLAMA_MEM_GRAPH_EST_MEASURED : 0);
+    const bool off_by_plan = in.mode == LLAMA_MEM_GRAPHS_OFF || (in.mode == LLAMA_MEM_GRAPHS_AUTO && in.measured_backend);
+    d.graphs_off     = in.user_graphs_off || off_by_plan;
+    d.disable_graphs = off_by_plan && !in.user_graphs_off;
+    if (d.graphs_off) {
+        // an operator who turned the graphs off has sized the budget with that in view: the plan credits the cache only for an estimate that was given explicitly
+        if (in.cache_on && d.graph_est > 0 && (!in.user_graphs_off || est_set)) {
+            d.credit = d.graph_est;
+        }
+        d.reason = std::string(in.user_graphs_off ? "graphs are off (GGML_CUDA_DISABLE_GRAPHS is set)" : "the plan turns the graphs off") +
+                   (d.credit > 0 ? ", " + llama_mem_plan_mib_text(d.credit) + " go to the expert cache" : ", nothing is credited to the cache");
+    } else {
+        if (in.mode == LLAMA_MEM_GRAPHS_ON || est_set) {
+            d.reserve = d.graph_est;
+        }
+        d.reason = "graphs stay on" + (d.reserve > 0 ? ", " + llama_mem_plan_mib_text(d.reserve) + " are held for them" : std::string(", no memory is held for them"));
+    }
+    return d;
+}
+
+// the decision becomes part of the state: the reserve, and the credit that raises the size the cache is given back up to (and, if it was at a ceiling, the ceiling with it)
+inline void llama_mem_plan_phase_apply(llama_mem_plan_state & s, const llama_mem_phase_decision & d) {
+    s.graph_est     = d.graph_est;
+    s.graph_reserve = d.reserve;
+    s.graph_credit  = d.credit;
+    if (d.credit > 0) {
+        s.cache_pref += d.credit;
+        if (s.cache_ceiling > 0) {
+            s.cache_ceiling = std::max(s.cache_ceiling, s.cache_pref);
+        }
+    }
+}
+
+// grow the cache to the size that the credit allows, as far as the plan says it fits now (the cache is built empty at start, so nothing warm is lost); nothing to do without a credit
+inline llama_mem_plan_result llama_mem_plan_cache_credit_grow(const llama_mem_plan_state & s) {
+    llama_mem_plan_result r;
+    r.cache_pre = r.cache_post = s.cache_cur;
+    r.steady_estimate = llama_mem_plan_steady(s);
+    r.peak_estimate   = r.steady_estimate;
+    if (s.graph_credit == 0 || s.cache_pref <= s.cache_cur) {
+        r.verdict = LLAMA_MEM_PLAN_SAME;
+        r.reason = "no credit to give to the expert cache";
+        return r;
+    }
+    uint64_t grow = std::min(s.cache_pref, llama_mem_plan_max_cache_steady(s, s.ctx_cur));
+    if (s.cache_ceiling > 0) {
+        grow = std::min(grow, s.cache_ceiling);
+    }
+    if (s.free_known) {
+        grow = std::min(grow, llama_mem_plan_free_room(s, s.cache_cur));
+    }
+    grow = llama_mem_plan_down_mib(grow);
+    if (grow < s.cache_cur + std::max<uint64_t>(s.cfg.cache_min_step, LLAMA_MEM_PLAN_MIB)) {
+        r.verdict = LLAMA_MEM_PLAN_HOLD;
+        r.reason = "the credit of " + llama_mem_plan_mib_text(s.graph_credit) + " does not fit next to the memory in use";
+        return r;
+    }
+    r.verdict = LLAMA_MEM_PLAN_GO;
+    r.cache_post = grow;
+    r.peak_estimate   = llama_mem_plan_cache_peak(s, s.ctx_cur, s.cache_cur, grow);
+    r.steady_estimate = llama_mem_plan_ctx_steady(s, s.ctx_cur, grow);
+    r.reason = "expert cache " + llama_mem_plan_mib_text(s.cache_cur) + " -> " + llama_mem_plan_mib_text(grow) + " with the memory of the graphs that are off";
+    return r;
 }
 
 // the cache size to restore after a capacity change failed, with the state as observed after the failure (cache_cur is what is set now)
