@@ -158,6 +158,11 @@ public:
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
+    // the device bytes of the transit buffer of the upload stream that this cache has now (0 if the stream is off, failed or is not allocated; they are in memory_breakdown too)
+    size_t transit_bytes() const;
+    // the device bytes that the transit buffer of a cache like this one has when the stream is on and set up (the same formula as the allocation), 0 if the stream is off or cannot be had
+    size_t transit_expected() const;
+
     // resize support: call snapshot() on the old cache between decodes (it brings the state of the device to the host), then seed() the new cache, before its first decode
     // seed() uploads the most valuable resident experts of the snapshot that fit, from the host copy of the model, and gives them the statistics of the snapshot
     // hash_experts: also hash the bytes of the resident experts on the device (slow, for check = true of seed)

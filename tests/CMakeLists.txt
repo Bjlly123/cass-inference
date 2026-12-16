@@ -391,6 +391,10 @@ target_include_directories(test-moe-stats PRIVATE ${PROJECT_SOURCE_DIR}/src)
 llama_build_and_test(test-ctx-resize.cpp LABEL behavior LINK ggml)
 target_include_directories(test-ctx-resize PRIVATE ${PROJECT_SOURCE_DIR}/src)
 
+# the unified memory plan of the expert cache and the context capacity (header only)
+llama_build_and_test(test-mem-plan.cpp LABEL behavior LINK ggml)
+target_include_directories(test-mem-plan PRIVATE ${PROJECT_SOURCE_DIR}/src)
+
 llama_build_and_test(test-backend-tensor.cpp LINK ggml)
 llama_build_and_test(test-sleep.cpp LINK ggml)
 llama_build_and_test(test-backend-sched.cpp LINK ggml)

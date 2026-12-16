@@ -253,6 +253,7 @@ struct server_task {
     bool moe_cache_save_seed = false;  // write the seed file instead of resizing
     int64_t ctx_n = 0;                 // > 0: set the context capacity to this many tokens instead (POST /moe-cache {"n_ctx": N})
     std::string moe_cache_seed_path;   // the file, from the environment of the server
+    bool mem_plan_idle = false;        // an internal task of the memory plan (LLAMA_MEM_BUDGET_MIB): look at the idle server, nothing to answer
 
     // used by SERVER_TASK_TYPE_SET_LORA
     std::map<int, float> set_lora; // mapping adapter ID -> scale

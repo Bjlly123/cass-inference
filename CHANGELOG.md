@@ -2,6 +2,10 @@
 
 CIE versions are listed below. Each is a pinned upstream llama.cpp commit plus the patches in [CIE-PATCHES.md](CIE-PATCHES.md). Upstream's own changes are in its git history.
 
+## Unreleased
+
+- Added (experimental, opt-in, `LLAMA_MEM_BUDGET_MIB`): a unified memory plan for the expert cache and the context capacity. A context growth that does not fit next to the cache first shrinks the cache (and restores it as far as it fits if the growth fails), `POST /moe-cache {"mib": N}` is clamped to what fits, an idle path gives unused capacity back to the cache, and `GET /moe-cache` reports the plan. Off by default; without the variable the server is unchanged. See `docs/cie/unified-memory.md`.
+
 ## v0.3.0-alpha.1
 
 Experimental prerelease. It adds three opt-in features to `v0.2.0-alpha.1`; all are off by default, and with them off the engine behaves as `v0.2.0-alpha.1`. Measured on one machine only (RX 6800 XT, HIP SDK 6.4.2 on Windows, Qwen4-35B-A3B UD-Q4_K_XL); see the documents linked below for the exact settings.

@@ -111,3 +111,5 @@ These are known and are not fixed in this release. For live resizing, use a stan
 - No automatic policy. CIE never resizes by itself: an operator or a controller decides.
 - No coordination with an external resource manager. The ceiling is fixed at launch.
 - No prefetch of experts that were not in the cache: growing leaves the added slots empty.
+
+See also [unified-memory.md](unified-memory.md): with `LLAMA_MEM_BUDGET_MIB` set, a cache growth that does not fit next to the context capacity is clamped, and a context growth can shrink the cache first.

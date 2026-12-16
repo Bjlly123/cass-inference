@@ -135,3 +135,5 @@ With a server, one model and the token and ceiling set (`LLAMA_MOE_CACHE_TOKEN`,
    - `LLAMA_CTX_RESIZE_FAIL=reserve2`: `status` -2, the next completion reserves the compute buffers and works.
    - The old values `2` and `3` that gave -3 and -4 no longer mean that: `-3` and `-4` are never expected.
 8. Real out of memory: ask for a size whose new memory does not fit next to the old one. Expect `status` -1 (the new memory could not be allocated, nothing changed) or -2 (the reserve failed, the old memory is back), never -3 or -4, and a working next completion.
+
+See also [unified-memory.md](unified-memory.md): with `LLAMA_MEM_BUDGET_MIB` set, the server plans this resize together with the expert cache (a growth that does not fit shrinks the cache first).

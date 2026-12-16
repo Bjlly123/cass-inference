@@ -19,6 +19,7 @@
 #include "fit.h"
 #include "llama.h"
 #include "../../src/llama-ext.h" // staging API: llama_get_embeddings_pool_span
+#include "../../src/llama-mem-plan.h" // the unified memory plan (LLAMA_MEM_BUDGET_MIB)
 #include "log.h"
 #include "sampling.h"
 #include "speculative.h"
@@ -1093,6 +1094,7 @@ public:
     }
 
     ~server_context_impl() {
+        mem_plan_stop_thread();
         if (!sleeping) {
             // destroy() is already called when entering sleeping state
             // we don't call it again here to avoid double free
@@ -1132,7 +1134,8 @@ public:
     void moe_info_refresh() noexcept {
         try {
             std::string s = ctx_tgt != nullptr ? std::string("{\"loaded\":true,\"moe_cache\":") + llama_moe_cache_info(ctx_tgt) + ",\"context\":" + llama_context_resize_info(ctx_tgt) +
-                                                 (ctx_dft != nullptr ? std::string(",\"context_draft\":") + llama_context_resize_info(ctx_dft) : std::string()) + "}"
+                                                 (ctx_dft != nullptr ? std::string(",\"context_draft\":") + llama_context_resize_info(ctx_dft) : std::string()) +
+                                                 mem_plan_snapshot() + "}"
                                                : std::string("{\"loaded\":false}");
             std::lock_guard<std::mutex> lock(mutex_moe_info);
             moe_info_json = std::move(s);
@@ -1289,6 +1292,16 @@ private:
         load_progress_data load_progress_spec  (this, "spec_model");
 
         const bool is_resume = sleeping;
+
+        // a requested memory budget is not given up for the experimental upload stream: the combination is refused before anything is loaded
+        // (the plan does not support the stream's transit buffer, see mem_plan_init; the variables are read as the plan and the library read them)
+        if (mem_env("LLAMA_MEM_BUDGET_MIB", 0) > 0) {
+            if (const char * up = std::getenv("LLAMA_MOE_UPLOAD_STREAM"); up != nullptr && *up != '\0' && std::atoi(up) != 0) {
+                SRV_ERR("%s", "LLAMA_MEM_BUDGET_MIB and LLAMA_MOE_UPLOAD_STREAM cannot be combined: the memory plan does not support the upload stream; "
+                        "unset LLAMA_MOE_UPLOAD_STREAM to keep the budget, or unset LLAMA_MEM_BUDGET_MIB to use the stream without a plan\n");
+                return false;
+            }
+        }
 
         params_base = params;
         const auto output_limits = server_output_limits(params_base);
@@ -1863,6 +1876,10 @@ private:
                 }
             }
         }
+
+        // the memory plan reads the sizes of the loaded contexts, the slots exist now (off unless LLAMA_MEM_BUDGET_MIB is set)
+        mem_plan_init();
+        moe_info_refresh();
 
         return true;
     }
@@ -3476,6 +3493,11 @@ private:
                 {
                     // runs on the main loop between two decodes (a decode in flight declines the task above), the slots and their KV cache stay
                     // resizes are serialized by the task queue: each one runs to completion and reports its own before and after
+                    if (task.mem_plan_idle) {
+                        // the idle path of the memory plan, nobody waits for an answer
+                        mem_plan_idle_tick();
+                        break;
+                    }
                     if (ctx_tgt == nullptr) {
                         send_error(task, "model not loaded", ERROR_TYPE_UNAVAILABLE);
                         break;
@@ -3512,7 +3534,62 @@ private:
                         break;
                     }
                     SRV_INF("MoE cache resize to %lld MiB requested (%d slots processing)\n", (long long) task.moe_cache_mib, n_processing_slots);
+                    // with the memory plan a growth is granted only as far as it fits next to the context capacity (a shrink is granted down to the floor)
+                    json plan_info;
+                    uint64_t pref_new = 0;
+                    bool have_pref = false;
+                    if (mem_plan_on) {
+                        mem_plan_observe();
+                        const uint64_t req_now = mem_plan_cache_requested();
+                        pref_new = (uint64_t) bytes;
+                        have_pref = true; // what the operator wants: the idle path gives the cache back up to it (set when the request has worked)
+                        if ((uint64_t) bytes != req_now) {
+                            const llama_mem_plan_cache_grant g = llama_mem_plan_cache_request(mem_plan, bytes, req_now);
+                            plan_info = {
+                                { "requested_mib", (uint64_t) bytes / LLAMA_MEM_PLAN_MIB },
+                                { "granted_mib",   g.granted / LLAMA_MEM_PLAN_MIB },
+                                { "clamped",       g.clamped },
+                                { "reason",        g.reason },
+                                { "in_use_mib",    llama_mem_plan_steady(mem_plan) / LLAMA_MEM_PLAN_MIB },
+                                { "budget_mib",    mem_plan.budget / LLAMA_MEM_PLAN_MIB },
+                            };
+                            bytes = (size_t) g.granted; // equal to the size installed: the library answers 0 (same size), the cache is not rebuilt
+                            if (g.clamped) {
+                                SRV_INF("memory plan: cache request of %llu MiB granted as %llu MiB: %s\n", (unsigned long long) (plan_info.value("requested_mib", (uint64_t) 0)), (unsigned long long) (g.granted / LLAMA_MEM_PLAN_MIB), g.reason.c_str());
+                            }
+                        }
+                    }
+                    const int64_t t_plan0 = ggml_time_us();
+                    const uint64_t cache_mib_before = mem_plan_on ? mem_plan.cache_cur / LLAMA_MEM_PLAN_MIB : 0;
                     const int32_t status = llama_moe_cache_resize(ctx_tgt, bytes);
+                    if (mem_plan_on) {
+                        mem_plan_observe();
+                        if (status >= 0 && have_pref) {
+                            mem_plan.cache_pref = pref_new;
+                        }
+                        if (status > 0) {
+                            llama_mem_plan_commit(mem_plan);
+                            mem_plan_last_commit_ms = ggml_time_ms();
+                            mem_plan_low_since_ms = 0;
+                        }
+                        if (!plan_info.is_null()) {
+                            mem_plan_last_txn = {
+                                { "kind",       "cache_request" },
+                                { "verdict",    plan_info.value("clamped", false) ? "clamped" : "granted" },
+                                { "plan",       plan_info.value("reason", std::string()) },
+                                { "committed",  status > 0 },
+                                { "status",     status },
+                                { "requested_mib", plan_info.value("requested_mib", (uint64_t) 0) },
+                                { "granted_mib",   plan_info.value("granted_mib", (uint64_t) 0) },
+                                { "cache_mib_before", cache_mib_before },
+                                { "cache_mib_after",  mem_plan.cache_cur / LLAMA_MEM_PLAN_MIB },
+                                { "n_ctx_after", mem_plan.ctx_cur },
+                                { "generation", mem_plan.generation },
+                                { "latency_us", ggml_time_us() - t_plan0 },
+                                { "t_ms",       ggml_time_ms() },
+                            };
+                        }
+                    }
                     moe_info_refresh();
                     auto res = std::make_unique<server_task_result_moe_cache>();
                     res->id   = task.id;
@@ -3522,6 +3599,9 @@ private:
                         { "before",           before },
                         { "after",            json::parse_no_throw(llama_moe_cache_info(ctx_tgt)) },
                     };
+                    if (!plan_info.is_null()) {
+                        res->data["plan"] = plan_info; // only with the memory plan: what was asked, what was granted and why
+                    }
                     queue_results.send(std::move(res));
                 } break;
         }
@@ -3620,11 +3700,17 @@ private:
         int status_dft = 0;
         bool state_lost = false;
         const bool busy = n_processing_slots > 0;
+        bool refused_by_plan = false;
 
         if (busy) {
             reason = "busy: a slot is processing a request, resize when the server is idle";
         } else if (task.ctx_n > (int64_t) UINT32_MAX) {
             reason = "n_ctx is too large for this build";
+        } else if (mem_plan_on) {
+            mem_plan_refused_by_plan = false;
+            status = mem_plan_ctx_request((uint32_t) task.ctx_n, reason, status_dft, state_lost);
+            refused_by_plan = status < 0 && mem_plan_refused_by_plan;
+            mem_plan_refused_by_plan = false;
         } else {
             status = ctx_resize_apply((uint32_t) task.ctx_n, reason, status_dft, state_lost);
         }
@@ -3637,6 +3723,7 @@ private:
             { "reason",           reason },
             { "state_lost",       state_lost },
             { "busy",             busy },
+            { "refused_by_plan",  refused_by_plan },
             { "slots_processing", n_processing_slots },
             { "n_ctx",            n_ctx },
             { "n_ctx_slot",       n_ctx_slot() },
@@ -3650,9 +3737,617 @@ private:
                 { "after",  json::parse_no_throw(llama_context_resize_info(ctx_dft)) },
             };
         }
+        if (mem_plan_on) {
+            res->data["plan"] = mem_plan_json(); // only with the memory plan: the numbers and the last transaction
+        }
         SRV_INF("context resize to %lld tokens: status %d, n_ctx %d -> %d%s%s\n", (long long) task.ctx_n, status, n_ctx_old, n_ctx,
                 reason.empty() ? "" : ", ", reason.c_str());
         queue_results.send(std::move(res));
+    }
+
+    // ---- the unified memory plan (LLAMA_MEM_BUDGET_MIB, off by default) ----
+    // the expert cache and the context capacity draw on one device budget: with LLAMA_MEM_BUDGET_MIB=<MiB> set, a growth of the capacity (automatic or POST {"n_ctx": N}) that does not fit next to the
+    // cache first shrinks the cache (llama_moe_cache_resize), then resizes the context; POST {"mib": N} that would not fit is clamped; when the server has been idle the capacity that is not used is given back
+    // and the cache grows again. it is a planning model (see src/llama-mem-plan.h), not an operating-system limit. everything runs on the task loop, between two decodes, as the resizes did before
+    // without the variable none of this is touched
+    bool                 mem_plan_on      = false;
+    bool                 mem_plan_idle_on = true;
+    bool                 mem_plan_use_free = true;
+    bool                 mem_plan_dev_known = false;
+    bool                 mem_plan_in_txn = false;           // a transaction is running: the untracked device memory is not read again until it is over
+    int64_t              mem_plan_unaccounted_fixed = -1;   // LLAMA_MEM_UNACCOUNTED_MIB, -1: read from the devices
+    bool                 mem_plan_unaccounted_seen = false;
+    uint64_t             mem_plan_unaccounted_init = 0;
+    uint64_t             mem_plan_dev_total = 0;
+    uint64_t             mem_plan_dev_free  = 0;
+    llama_mem_plan_state mem_plan;
+    uint32_t             mem_anchor_n      = 0;  // the capacity and sizes at which the slopes were last measured
+    uint32_t             mem_anchor_n_dft  = 0;  // (the draft context has its own capacity)
+    uint32_t             mem_plan_compute_pct = 25;
+    uint64_t             mem_anchor_kv_tgt = 0;
+    uint64_t             mem_anchor_kv_dft = 0;
+    uint64_t             mem_anchor_compute = 0;
+    int64_t              mem_plan_last_commit_ms = 0;
+    int64_t              mem_plan_low_since_ms   = 0;   // since when the cells in use have been below the shrink threshold (0: not low)
+    int64_t              mem_plan_last_sample_ms = 0;
+    uint64_t             mem_plan_window_peak    = 0;   // the most cells in use since then
+    uint64_t             mem_plan_last_peak      = 0;
+    bool                 mem_plan_refused_by_plan = false;  // the last POST {"n_ctx"} was refused by the plan (read and cleared by handle_ctx_resize)
+    llama_mem_plan_hold  mem_plan_hold;                 // the last refused or failed growth: not planned again until the state changes
+    json                 mem_plan_last_txn;             // loop thread only; the snapshot for GET /moe-cache is built on the loop thread too
+    std::atomic<bool>    mem_plan_busy{false};          // a slot is processing (set by the loop, read by the timer thread)
+    std::atomic<int64_t> mem_plan_active_ms{0};         // when the loop last saw a slot processing
+    std::atomic<int64_t> mem_plan_next_tick_ms{0};      // the timer posts the next idle task not before this time
+    std::atomic<bool>    mem_plan_tick_pending{false};
+    std::atomic<bool>    mem_plan_stop{false};
+    std::thread          mem_plan_thread;
+
+    static int64_t mem_env(const char * name, int64_t def) {
+        const char * v = std::getenv(name);
+        return v != nullptr && *v != '\0' ? (int64_t) std::atoll(v) : def;
+    }
+
+    void mem_plan_init() {
+        mem_plan_stop_thread(); // init() can run again after a resume
+        mem_plan_on = false;
+        const int64_t budget_mib = mem_env("LLAMA_MEM_BUDGET_MIB", 0);
+        if (budget_mib <= 0 || ctx_tgt == nullptr) {
+            return;
+        }
+        if (params_base.sleep_idle_seconds >= 0) {
+            SRV_WRN("%s", "LLAMA_MEM_BUDGET_MIB is ignored: the memory plan cannot be combined with idle sleep (--sleep-idle-seconds)\n");
+            return;
+        }
+        // the upload stream (LLAMA_MOE_UPLOAD_STREAM) is not planned: its transit buffer is set up, resized and lost by the library on its own terms, which the plan cannot know before a rebuild
+        if (const char * up = std::getenv("LLAMA_MOE_UPLOAD_STREAM"); up != nullptr && *up != '\0' && std::atoi(up) != 0) {
+            SRV_WRN("%s", "LLAMA_MEM_BUDGET_MIB is ignored: the memory plan does not support LLAMA_MOE_UPLOAD_STREAM; plan off (not reached: load_model refuses the combination)\n");
+            return;
+        }
+        // single device only: the numbers are summed over the devices that are read, which is exact for one device; a model on several devices, or split by tensor (a META device), is not planned
+        {
+            std::vector<ggml_backend_dev_t> devs;
+            bool meta = false;
+            for (const llama_model * m : { (const llama_model *) model_tgt, ctx_dft != nullptr ? llama_get_model(ctx_dft) : (const llama_model *) nullptr }) {
+                for (int i = 0; m != nullptr && i < llama_model_n_devices(m); i++) {
+                    ggml_backend_dev_t dev = llama_model_get_device(m, i);
+                    const enum ggml_backend_dev_type type = ggml_backend_dev_type(dev);
+                    meta = meta || type == GGML_BACKEND_DEVICE_TYPE_META;
+                    if (type != GGML_BACKEND_DEVICE_TYPE_CPU && std::find(devs.begin(), devs.end(), dev) == devs.end()) {
+                        devs.push_back(dev);
+                    }
+                }
+            }
+            if (meta || devs.size() > 1) {
+                SRV_WRN("LLAMA_MEM_BUDGET_MIB is ignored: the memory plan supports one GPU only (the target and the draft use %zu devices%s)\n", devs.size(), meta ? ", one of them a tensor-split device" : "");
+                return;
+            }
+        }
+        constexpr uint64_t MIB = LLAMA_MEM_PLAN_MIB;
+        mem_plan = llama_mem_plan_state();
+        auto & s = mem_plan;
+        s.budget     = (uint64_t) budget_mib * MIB;
+        s.margin     = (uint64_t) std::max<int64_t>(0, mem_env("LLAMA_MEM_MARGIN_MIB", 256)) * MIB;
+        s.cache_min  = (uint64_t) std::max<int64_t>(0, mem_env("LLAMA_MEM_CACHE_MIN_MIB", 0)) * MIB;
+        // no transit buffer is planned: the plan is off with the upload stream (above), and without it the cache has none (transit_min stays 0)
+        s.compute_slack = (uint64_t) std::max<int64_t>(0, mem_env("LLAMA_MEM_SLACK_MIB", 128)) * MIB;
+        s.ctx_launch = (uint32_t) n_ctx_launch;
+        s.n_seq_max  = std::max<uint32_t>(1, llama_n_seq_max(ctx_tgt));
+        s.unified    = s.n_seq_max <= 1 || llama_n_ctx(ctx_tgt) == llama_n_ctx_seq(ctx_tgt);
+        s.n_batch    = llama_n_batch(ctx_tgt);
+        s.cfg.grow_factor_pct     = (uint32_t) std::max<int64_t>(101, mem_env("LLAMA_MEM_GROW_PCT", 200));
+        s.cfg.grow_step_tokens    = (uint32_t) std::max<int64_t>(0, mem_env("LLAMA_MEM_GROW_STEP", 0));
+        s.cfg.shrink_below_pct    = (uint32_t) std::max<int64_t>(1, std::min<int64_t>(50, mem_env("LLAMA_MEM_SHRINK_BELOW_PCT", 25)));
+        s.cfg.shrink_headroom_pct = (uint32_t) std::max<int64_t>(100, mem_env("LLAMA_MEM_SHRINK_HEADROOM_PCT", 200));
+        s.cfg.shrink_dwell_ms     = (uint64_t) std::max<int64_t>(0, mem_env("LLAMA_MEM_DWELL_S", 60)) * 1000;
+        s.cfg.cooldown_ms         = (uint64_t) std::max<int64_t>(0, mem_env("LLAMA_MEM_COOLDOWN_S", 30)) * 1000;
+        s.cfg.cache_regrow        = mem_env("LLAMA_MEM_CACHE_REGROW", 1) != 0;
+        s.cfg.cache_regrow_min    = (uint64_t) std::max<int64_t>(0, mem_env("LLAMA_MEM_REGROW_MIN_MIB", 256)) * MIB;
+        // the capacity is given back only if it can grow back by itself
+        s.cfg.ctx_shrink          = ctx_autogrow;
+        mem_plan_idle_on          = mem_env("LLAMA_MEM_IDLE", 1) != 0;
+        mem_plan_use_free         = mem_env("LLAMA_MEM_USE_DEVICE_FREE", 1) != 0;
+        mem_plan_unaccounted_fixed = mem_env("LLAMA_MEM_UNACCOUNTED_MIB", -1);
+        mem_plan_unaccounted_seen = false;
+        s.cfg.cache_shrink_extra  = (uint64_t) std::max<int64_t>(0, mem_env("LLAMA_MEM_SHRINK_EXTRA_MIB", 64)) * MIB;
+        s.cfg.cache_min_step      = (uint64_t) std::max<int64_t>(0, mem_env("LLAMA_MEM_MIN_STEP_MIB", 64)) * MIB;
+        s.cache_pref              = (uint64_t) params_base.moe_cache_size;
+        // the draft context pads and splits its capacity on its own
+        if (ctx_dft != nullptr) {
+            s.dft_n_seq_max = std::max<uint32_t>(1, llama_n_seq_max(ctx_dft));
+            s.dft_unified   = s.dft_n_seq_max <= 1 || llama_n_ctx(ctx_dft) == llama_n_ctx_seq(ctx_dft);
+        }
+        // the largest cache that a request may be granted: --moe-cache-max-mib, or the launch size
+        s.cache_ceiling           = (uint64_t) (params_base.moe_cache_max_size > 0 ? params_base.moe_cache_max_size : params_base.moe_cache_size);
+        mem_plan_compute_pct      = (uint32_t) std::max<int64_t>(0, std::min<int64_t>(1000, mem_env("LLAMA_MEM_COMPUTE_GROW_PCT", 25)));
+        mem_plan_on = true;
+        mem_anchor_n = 0;
+        mem_plan_observe();
+        if (s.cache_pref == 0) {
+            s.cache_pref = s.cache_cur;
+        }
+        mem_plan_last_commit_ms = ggml_time_ms();
+        mem_plan_active_ms.store(ggml_time_ms());
+        SRV_INF("memory plan on: budget %lld MiB, margin %lld MiB, in use %lld MiB (fixed %lld, not tracked by the library %lld, compute %lld, expert cache %lld, context memory %lld + draft %lld), n_ctx %u, idle path %s\n",
+                (long long) budget_mib, (long long) (s.margin / MIB), (long long) (llama_mem_plan_steady(s) / MIB), (long long) (s.fixed / MIB), (long long) (s.unaccounted / MIB), (long long) (s.compute / MIB),
+                (long long) (s.cache_cur / MIB), (long long) (s.kv_tgt_cur / MIB), (long long) (s.kv_dft_cur / MIB), s.ctx_cur, mem_plan_idle_on ? "on" : "off");
+        // the cache that was launched can be larger than the budget allows: shrink it to fit before serving (never grow); the first reading of the untracked memory is taken before,
+        // the second after the cache was rebuilt (a backend can keep the memory of the old cache in a pool)
+        for (int pass = 0; pass < 2 && llama_mem_plan_steady(s) > llama_mem_plan_limit(s); pass++) {
+            const llama_mem_plan_result r = llama_mem_plan_init_fit(s, mem_plan_cache_requested());
+            if (!llama_mem_plan_ok(r.verdict)) {
+                SRV_WRN("memory plan: the memory in use (%lld MiB) is above the limit (%lld MiB) and the expert cache cannot be shrunk to fit (%s): nothing that grows will be planned\n",
+                        (long long) (llama_mem_plan_steady(s) / MIB), (long long) (llama_mem_plan_limit(s) / MIB), r.reason.c_str());
+                mem_plan_record_refusal("init_fit", r, 0);
+                break;
+            }
+            std::string reason;
+            int status_dft = 0;
+            bool state_lost = false;
+            mem_plan_execute(r, "init_fit", reason, status_dft, state_lost);
+        }
+        if (llama_mem_plan_steady(s) > llama_mem_plan_limit(s)) {
+            SRV_WRN("memory plan: the memory in use (%lld MiB) is above the limit (%lld MiB, budget %lld MiB less the margin): no growth will be planned\n",
+                    (long long) (llama_mem_plan_steady(s) / MIB), (long long) (llama_mem_plan_limit(s) / MIB), (long long) budget_mib);
+        }
+        if (mem_plan_idle_on) {
+            mem_plan_stop.store(false);
+            mem_plan_thread = std::thread([this]() {
+                int64_t last_post = 0;
+                while (!mem_plan_stop.load()) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                    if (!mem_plan_on || mem_plan_busy.load() || mem_plan_tick_pending.load()) {
+                        continue;
+                    }
+                    const int64_t now = ggml_time_ms();
+                    if (now - mem_plan_active_ms.load() < 1000 || now < mem_plan_next_tick_ms.load() || now - last_post < 2000) {
+                        continue;
+                    }
+                    last_post = now;
+                    mem_plan_tick_pending.store(true);
+                    server_task task(SERVER_TASK_TYPE_MOE_CACHE);
+                    task.id = queue_tasks.get_new_id();
+                    task.mem_plan_idle = true;
+                    queue_tasks.post(std::move(task));
+                }
+            });
+        }
+    }
+
+    void mem_plan_stop_thread() {
+        mem_plan_stop.store(true);
+        if (mem_plan_thread.joinable()) {
+            mem_plan_thread.join();
+        }
+    }
+
+    // the cells in use now: the highest position + 1 of each sequence; the sum (the bound of a shared pool) and the largest (the bound of a pool per sequence)
+    uint64_t mem_plan_cells_in_use(uint64_t * max_seq = nullptr) {
+        uint64_t used = 0, mx = 0;
+        llama_memory_t mem = ctx_tgt != nullptr ? llama_get_memory(ctx_tgt) : nullptr;
+        if (mem != nullptr) {
+            for (const server_slot & slot : slots) {
+                const llama_pos p = llama_memory_seq_pos_max(mem, slot.id);
+                if (p >= 0) {
+                    used += (uint64_t) p + 1;
+                    mx = std::max<uint64_t>(mx, (uint64_t) p + 1);
+                }
+            }
+        }
+        if (max_seq != nullptr) {
+            *max_seq = mx;
+        }
+        return used;
+    }
+
+    uint64_t mem_plan_cache_requested() {
+        const json info = json::parse_no_throw(llama_moe_cache_info(ctx_tgt));
+        return info.is_object() ? info.value("requested_bytes", (uint64_t) 0) : 0;
+    }
+
+    // read the numbers of the libraries again (device buffers by type, the cache, the memory modules, the free memory of the devices); never throws
+    // the device bytes are the buffers whose type is not host memory; the memory module is what llama_context_resize_info reports (capped by what the context has on the devices apart from the cache)
+    void mem_plan_observe() noexcept {
+        if (!mem_plan_on || ctx_tgt == nullptr) {
+            return;
+        }
+        try {
+            auto & s = mem_plan;
+            uint64_t model = 0, other = 0, compute = 0, cache_tot = 0, kv_t = 0, kv_d = 0, transit_obs = 0, transit_exp = 0;
+            auto one = [&](llama_context * c, bool count_model, uint64_t & kv_out) {
+                uint64_t m = 0, cx = 0, k = 0;
+                for (const auto & [buft, mb] : llama_get_memory_breakdown(c)) {
+                    if (ggml_backend_buft_is_host(buft)) {
+                        continue;
+                    }
+                    m += mb.model;
+                    cx += mb.context;
+                    k += mb.compute;
+                }
+                uint64_t cache_c = 0;
+                const json mi = json::parse_no_throw(llama_moe_cache_info(c));
+                if (mi.is_object()) {
+                    transit_obs += mi.value("transit_bytes", (uint64_t) 0);
+                    transit_exp = std::max(transit_exp, mi.value("transit_expected_bytes", (uint64_t) 0));
+                }
+                if (mi.is_object() && mi.contains("devices") && mi.at("devices").is_array()) {
+                    for (const auto & d : mi.at("devices")) {
+                        // the cache share of the CPU backend (if any) is host memory
+                        if (d.is_object() && d.value("backend", std::string()) != "CPU") {
+                            cache_c += d.value("cache_bytes", (uint64_t) 0);
+                        }
+                    }
+                }
+                const json ri = json::parse_no_throw(llama_context_resize_info(c));
+                const uint64_t mem_b = ri.is_object() ? ri.value("memory_bytes", (uint64_t) 0) : 0;
+                cache_c = std::min(cache_c, cx);
+                const uint64_t ctx_no_cache = cx - cache_c;
+                const uint64_t kv = std::min(mem_b, ctx_no_cache);
+                other += ctx_no_cache - kv;
+                if (count_model) {
+                    model += m;
+                }
+                compute += k;
+                cache_tot += cache_c;
+                kv_out = kv;
+            };
+            one(ctx_tgt, true, kv_t);
+            if (ctx_dft != nullptr) {
+                one(ctx_dft, llama_get_model(ctx_dft) != llama_get_model(ctx_tgt), kv_d);
+            }
+            const uint32_t n = llama_n_ctx(ctx_tgt);
+            const uint32_t n_d = ctx_dft != nullptr ? llama_n_ctx(ctx_dft) : 0;   // the draft pads its capacity on its own
+            if (mem_anchor_n == 0) {
+                s.kv_tgt_per_token = n > 0 ? kv_t / n : 0;
+                s.kv_dft_per_token = n_d > 0 ? kv_d / n_d : 0;
+                // the compute buffers may grow with the capacity: until a growth has been measured, a share of them is assumed to grow in proportion
+                s.compute_per_token = llama_mem_plan_compute_seed(compute, n, mem_plan_compute_pct);
+                mem_anchor_n = n;
+                mem_anchor_n_dft = n_d;
+            } else {
+                if (n != mem_anchor_n) {
+                    // two sizes were seen: the slope without what does not depend on the capacity
+                    s.kv_tgt_per_token = llama_mem_plan_kv_slope(mem_anchor_kv_tgt, mem_anchor_n, kv_t, n);
+                    if (n > mem_anchor_n && compute > 0) {
+                        // measured: what the compute buffers did (not less than nothing)
+                        s.compute_per_token = compute > mem_anchor_compute ? (compute - mem_anchor_compute + (n - mem_anchor_n) - 1) / (n - mem_anchor_n) : 0;
+                    }
+                    mem_anchor_n = n;
+                }
+                if (n_d != mem_anchor_n_dft && n_d != 0) {
+                    s.kv_dft_per_token = llama_mem_plan_kv_slope(mem_anchor_kv_dft, mem_anchor_n_dft, kv_d, n_d);
+                    mem_anchor_n_dft = n_d;
+                }
+            }
+            mem_anchor_kv_tgt  = kv_t;
+            mem_anchor_kv_dft  = kv_d;
+            mem_anchor_compute = compute;
+            s.fixed      = model + other;
+            s.compute    = compute;
+            // the device bytes of the cache include the transit buffer of an upload stream, which a request of a cache size does not include and the library adds again to every request:
+            // the plan keeps it apart (the size that the library reports), so that every size it plans or restores is a size that can be requested
+            s.transit_obs = transit_obs;
+            s.transit_exp = transit_exp;
+            s.cache_cur   = llama_mem_plan_cache_slots(s, cache_tot);
+            s.kv_tgt_cur = kv_t;
+            s.kv_dft_cur = kv_d;
+            s.ctx_cur    = n;
+            s.ctx_dft_cur = n_d;
+            if (compute > 0) {
+                s.compute_ref = compute;
+            }
+            s.ctx_ceiling = (uint32_t) std::min<int64_t>(ctx_resize_ceiling(), (int64_t) UINT32_MAX);
+            s.cells_in_use = mem_plan_cells_in_use(&s.cells_max_seq);
+            // the free memory of the devices of the model
+            uint64_t free_sum = 0, total_sum = 0;
+            bool known = false;
+            // every device that holds a buffer of the target or of the draft context (a draft model can be on another device): the tracked buffers that are subtracted below are those of both
+            std::vector<ggml_backend_dev_t> devs;
+            for (const llama_model * m : { (const llama_model *) model_tgt, ctx_dft != nullptr ? llama_get_model(ctx_dft) : (const llama_model *) nullptr }) {
+                for (int i = 0; m != nullptr && i < llama_model_n_devices(m); i++) {
+                    ggml_backend_dev_t dev = llama_model_get_device(m, i);
+                    if (std::find(devs.begin(), devs.end(), dev) == devs.end()) {
+                        devs.push_back(dev);
+                    }
+                }
+            }
+            for (ggml_backend_dev_t dev : devs) {
+                const enum ggml_backend_dev_type type = ggml_backend_dev_type(dev);
+                if (type != GGML_BACKEND_DEVICE_TYPE_GPU && type != GGML_BACKEND_DEVICE_TYPE_IGPU) {
+                    continue;
+                }
+                size_t f = 0, t = 0;
+                ggml_backend_dev_memory(dev, &f, &t);
+                if (t > 0) {
+                    free_sum += f;
+                    total_sum += t;
+                    known = true;
+                }
+            }
+            // the free memory is a second limit (other processes and the driver use the devices too); LLAMA_MEM_USE_DEVICE_FREE=0 leaves it out
+            mem_plan_dev_total = total_sum;
+            mem_plan_dev_free  = free_sum;
+            mem_plan_dev_known = known;
+            // what the devices report in use beyond the buffers that the library tracks (runtime, driver, pools, the context of the backend): part of the device usage that the budget is about
+            // the devices report it for the whole device, not for this process: other processes on the device are in it, which is the conservative reading
+            // refreshed at steady state only: not between the steps of a transaction, where bytes that a step released and the backend still holds in a pool would show up as untracked
+            // and cancel the release that the next check is about (and a pool that is kept is then counted once, when the transaction is over, not in every step);
+            // LLAMA_MEM_UNACCOUNTED_MIB sets it instead, 0 leaves it out
+            if (mem_plan_in_txn) {
+                // keep the value of the last steady state
+            } else if (mem_plan_unaccounted_fixed >= 0) {
+                s.unaccounted = (uint64_t) mem_plan_unaccounted_fixed * LLAMA_MEM_PLAN_MIB;
+            } else if (known) {
+                const uint64_t tracked = s.fixed + llama_mem_plan_transit(s, s.cache_cur) + s.compute + s.cache_cur + s.kv_tgt_cur + s.kv_dft_cur;
+                s.unaccounted = llama_mem_plan_unaccounted(total_sum - std::min(total_sum, free_sum), tracked);
+                if (!mem_plan_unaccounted_seen) {
+                    mem_plan_unaccounted_seen = true;
+                    mem_plan_unaccounted_init = s.unaccounted;
+                }
+            }
+            s.free_known = known && mem_plan_use_free;
+            s.dev_free   = free_sum;
+        } catch (...) {
+        }
+    }
+
+    // the occupancy over time, for the idle path: since when the cells in use have been below the threshold, and their peak since
+    void mem_plan_note_occupancy(int64_t now_ms) {
+        if (!mem_plan_on) {
+            return;
+        }
+        mem_plan_last_sample_ms = now_ms;
+        uint64_t mx = 0;
+        const uint64_t sum  = mem_plan_cells_in_use(&mx);
+        const uint64_t used = mem_plan.unified ? sum : mx;   // per pool, as the library decides
+        const uint64_t ctx  = llama_mem_plan_pool_cap(mem_plan, llama_n_ctx(ctx_tgt));
+        if (used * 100 >= ctx * mem_plan.cfg.shrink_below_pct) {
+            mem_plan_low_since_ms = 0;
+            mem_plan_window_peak  = used;
+        } else if (mem_plan_low_since_ms == 0) {
+            mem_plan_low_since_ms = now_ms;
+            mem_plan_window_peak  = used;
+        } else {
+            mem_plan_window_peak = std::max(mem_plan_window_peak, used);
+        }
+    }
+
+    // the member of the GET /moe-cache snapshot: empty without the plan
+    std::string mem_plan_snapshot() {
+        if (!mem_plan_on || ctx_tgt == nullptr) {
+            return std::string();
+        }
+        mem_plan_observe();
+        return std::string(",\"mem_plan\":") + safe_json_to_str(mem_plan_json());
+    }
+
+    // the plan for GET /moe-cache (the snapshot is built on the loop thread)
+    json mem_plan_json() const {
+        const auto & s = mem_plan;
+        const auto mib = [](uint64_t b) { return (int64_t) (b / LLAMA_MEM_PLAN_MIB); };
+        const uint64_t steady = llama_mem_plan_steady(s);
+        const uint64_t limit  = llama_mem_plan_limit(s);
+        json j = {
+            { "enabled",        true },
+            { "model",          "planning model of the device memory of this process, not an operating-system limit" },
+            { "budget_mib",     mib(s.budget) },
+            { "margin_mib",     mib(s.margin) },
+            { "limit_mib",      mib(limit) },
+            { "in_use_mib",     mib(steady) },
+            { "headroom_mib",   limit > steady ? mib(limit - steady) : -mib(steady - limit) },
+            { "fixed_mib",      mib(s.fixed) },
+            { "compute_mib",    mib(s.compute) },
+            { "transit_mib",    mib(llama_mem_plan_transit(s, s.cache_cur)) },
+            { "transit_expected_mib", mib(s.transit_exp) },
+            { "transit_min_mib", mib(s.transit_min) },
+            { "unaccounted_mib", mib(s.unaccounted) },                     // device memory in use that the library does not track (read from the devices, whole device)
+            { "unaccounted_init_mib", mib(mem_plan_unaccounted_init) },
+            { "cache_mib",      mib(s.cache_cur) },
+            { "cache_min_mib",  mib(s.cache_min) },
+            { "cache_pref_mib", mib(s.cache_pref) },
+            { "kv_mib",         mib(s.kv_tgt_cur) },
+            { "kv_draft_mib",   mib(s.kv_dft_cur) },
+            { "kv_bytes_per_token",       s.kv_tgt_per_token },
+            { "kv_draft_bytes_per_token", s.kv_dft_per_token },
+            { "n_ctx",          s.ctx_cur },
+            { "n_ctx_launch",   s.ctx_launch },
+            { "n_ctx_ceiling",  s.ctx_ceiling },
+            { "cells_in_use",   s.cells_in_use },
+            { "device_free_mib", mem_plan_dev_known ? json(mib(mem_plan_dev_free)) : json(nullptr) },
+            { "device_used_mib", mem_plan_dev_known ? json(mib(mem_plan_dev_total - std::min(mem_plan_dev_total, mem_plan_dev_free))) : json(nullptr) }, // what the devices report, with the driver and other processes
+            { "device_free_limit", s.free_known },
+            { "peak_estimate_mib", mib(mem_plan_last_peak) },
+            { "generation",     s.generation },
+            { "idle_path",      mem_plan_idle_on },
+            { "ctx_shrink",     s.cfg.ctx_shrink },
+            { "last_transaction", mem_plan_last_txn },
+        };
+        return j;
+    }
+
+    // run a plan (llama_mem_plan_run_plan, the order of the steps is documented there) with the real calls, and record the transaction for GET /moe-cache
+    // returns the status of the capacity step as ctx_resize_apply does when the plan has one, otherwise 1 if a cache step worked, 0 if there was nothing to do, -1 if a cache step failed
+    int mem_plan_execute(const llama_mem_plan_result & r, const char * kind, std::string & reason, int & status_dft, bool & state_lost) {
+        constexpr uint64_t MIB = LLAMA_MEM_PLAN_MIB;
+        const int64_t t0 = ggml_time_us();
+        status_dft = 0;
+        state_lost = false;
+        auto & s = mem_plan;
+        const uint64_t cache_before = s.cache_cur;
+        const uint32_t ctx_before   = s.ctx_cur;
+        const uint64_t gen_before   = s.generation;
+
+        llama_mem_plan_ops ops;
+        ops.cache_resize = [this](uint64_t bytes) -> int32_t { return llama_moe_cache_resize(ctx_tgt, (size_t) bytes); };
+        ops.ctx_check = [this](uint32_t n, std::string & why) -> int32_t {
+            const int32_t chk     = llama_context_resize_ctx_check(ctx_tgt, n);
+            const int32_t chk_dft = ctx_dft != nullptr ? llama_context_resize_ctx_check(ctx_dft, n) : 0;
+            if (chk < 0 || chk_dft < 0) {
+                const json info = json::parse_no_throw(llama_context_resize_info(chk < 0 ? ctx_tgt : ctx_dft));
+                why = std::string(chk < 0 ? "refused: " : "refused by the draft context: ") + (info.is_object() ? info.value("last_error", std::string("the context cannot be resized")) : std::string("the context cannot be resized"));
+                return -1;
+            }
+            return 0;
+        };
+        ops.ctx_resize = [this, &status_dft, &state_lost](uint32_t n, std::string & why) -> int32_t {
+            std::string rs;
+            const int status = ctx_resize_apply(n, rs, status_dft, state_lost);
+            why = rs;
+            return status;
+        };
+        ops.observe = [this](llama_mem_plan_state &) { mem_plan_observe(); };
+        ops.cache_requested = [this]() -> uint64_t { return mem_plan_cache_requested(); };
+
+        mem_plan_in_txn = true;
+        llama_mem_plan_run o;
+        try {
+            o = llama_mem_plan_run_plan(s, r, ops);
+        } catch (...) {
+            mem_plan_in_txn = false;
+            throw;
+        }
+        mem_plan_in_txn = false;
+        if (o.refused_by_plan) {
+            mem_plan_refused_by_plan = true; // a refusal of the plan before the library was called: 409 with the reason
+        }
+        if (o.changed || o.status < 0 || (o.pre_run && o.pre_status < 0) || (o.post_run && o.post_status < 0)) {
+            // a transaction that changed something, or failed, restarts the cool-down: a failing step is not retried at once by the idle path
+            mem_plan_last_commit_ms = ggml_time_ms();
+            mem_plan_low_since_ms = 0;
+        }
+        mem_plan_observe();
+        reason = o.reason;
+        const int64_t t1 = ggml_time_us();
+        json txn = {
+            { "kind",            kind },
+            { "verdict",         llama_mem_plan_verdict_text(r.verdict) },
+            { "plan",            r.reason },
+            { "committed",       o.changed },
+            { "status",          o.status },
+            { "reason",          o.reason },
+            { "generation_before", gen_before },
+            { "generation",      s.generation },
+            { "n_ctx_before",    ctx_before },
+            { "n_ctx_after",     s.ctx_cur },
+            { "cache_mib_before", cache_before / MIB },
+            { "cache_mib_after", s.cache_cur / MIB },
+            { "planned_n_ctx",   r.new_ctx },
+            { "planned_cache_pre_mib",  r.cache_pre / MIB },
+            { "planned_cache_post_mib", r.cache_post / MIB },
+            { "planned_peak_mib",   r.peak_estimate / MIB },
+            { "planned_steady_mib", r.steady_estimate / MIB },
+            { "observed_in_use_mib", llama_mem_plan_steady(s) / MIB },
+            { "latency_us",      t1 - t0 },
+            { "t_ms",            ggml_time_ms() },
+        };
+        if (o.pre_run)   { txn["cache_pre_status"]  = o.pre_status; txn["released_mib"] = o.released / MIB; }
+        if (o.ctx_run)   { txn["ctx_status"]        = o.ctx_status; }
+        if (o.post_run)  { txn["cache_post_status"] = o.post_status; txn["cache_saturated"] = o.saturated; }
+        if (o.rollback_run) {
+            txn["rollback"] = { { "target_mib", o.rollback_target / MIB }, { "restored", o.rolled_back }, { "status", o.rollback_status }, { "cache_mib", s.cache_cur / MIB } };
+        }
+        mem_plan_last_txn  = txn;
+        mem_plan_last_peak = r.peak_estimate;
+        SRV_INF("memory plan %s: %s; status %d, n_ctx %u -> %u, expert cache %llu -> %llu MiB, generation %llu, %.2f s%s%s\n", kind, llama_mem_plan_verdict_text(r.verdict), o.status, ctx_before, s.ctx_cur,
+                (unsigned long long) (cache_before / MIB), (unsigned long long) (s.cache_cur / MIB), (unsigned long long) s.generation, (t1 - t0) * 1e-6, reason.empty() ? "" : ", ", reason.c_str());
+        moe_info_refresh();
+        return o.status;
+    }
+
+    // a plan that was refused is recorded too, so that GET /moe-cache says why the capacity did not grow
+    void mem_plan_record_refusal(const char * kind, const llama_mem_plan_result & r, uint64_t n_needed) {
+        mem_plan_last_txn = {
+            { "kind",       kind },
+            { "verdict",    llama_mem_plan_verdict_text(r.verdict) },
+            { "plan",       r.reason },
+            { "n_needed",   n_needed },
+            { "committed",  false },
+            { "status",     -1 },
+            { "generation", mem_plan.generation },
+            { "t_ms",       ggml_time_ms() },
+        };
+        SRV_INF("memory plan %s: refused (%s): %s\n", kind, llama_mem_plan_verdict_text(r.verdict), r.reason.c_str());
+        moe_info_refresh();
+    }
+
+    // POST {"n_ctx": N} with the memory plan: a growth first makes room in the expert cache when the plan needs it, a shrink gives the memory back to the cache
+    // the ceiling and the refusals of the library are those of ctx_resize_apply, the plan adds the memory
+    int mem_plan_ctx_request(uint32_t n_req, std::string & reason, int & status_dft, bool & state_lost) {
+        status_dft = 0;
+        state_lost = false;
+        mem_plan_observe();
+        const int64_t padded = ctx_padded_size(n_req);
+        if (padded == (int64_t) mem_plan.ctx_cur) {
+            return ctx_resize_apply(n_req, reason, status_dft, state_lost); // the same size: nothing is allocated, the library answers 0
+        }
+        llama_mem_plan_result r;
+        if (padded > (int64_t) mem_plan.ctx_cur) {
+            r = llama_mem_plan_ctx_grow(mem_plan, n_req, n_req);
+        } else {
+            // a shrink must also hold the largest prompt that the prompt cache has saved, or that prompt could not be restored
+            llama_mem_plan_idle idle;
+            idle.used_peak = mem_plan_cached_prompt_max();
+            r = llama_mem_plan_ctx_shrink_and_cache_regrow(mem_plan, idle, true, n_req);
+        }
+        // with the plan on, a refusal of the plan is final: it never falls through to a resize that the plan has not checked against the budget
+        if (!llama_mem_plan_ok(r.verdict)) {
+            reason = "refused by the memory plan: " + r.reason;
+            mem_plan_refused_by_plan = true; // answered as a conflict with the state of the server (409), with the reason
+            if (r.verdict != LLAMA_MEM_PLAN_SAME) {
+                mem_plan_record_refusal("ctx_request", r, n_req);
+            }
+            return r.verdict == LLAMA_MEM_PLAN_SAME ? 0 : -1;
+        }
+        return mem_plan_execute(r, "ctx_request", reason, status_dft, state_lost);
+    }
+
+    // the idle path: runs as a task on the loop when the timer thread sees no slot processing for a while
+    void mem_plan_idle_tick() {
+        mem_plan_idle_tick_run();
+        // the timer posts the next one only when this one is done, and not sooner than 5 s after it
+        mem_plan_next_tick_ms.store(std::max<int64_t>(mem_plan_next_tick_ms.load(), ggml_time_ms() + 5000));
+        mem_plan_tick_pending.store(false);
+    }
+
+    // the largest prompt that the prompt cache holds: it must still fit after a shrink, or it cannot be restored
+    uint64_t mem_plan_cached_prompt_max() const {
+        uint64_t n = 0;
+        if (prompt_cache) {
+            for (const auto & st : prompt_cache->states) {
+                n = std::max<uint64_t>(n, (uint64_t) st.prompt.n_tokens());
+            }
+        }
+        return n;
+    }
+
+    void mem_plan_idle_tick_run() {
+        const int64_t now = ggml_time_ms();
+        mem_plan_next_tick_ms.store(now + 5000);
+        if (!mem_plan_on || !mem_plan_idle_on || ctx_tgt == nullptr) {
+            return;
+        }
+        for (const server_slot & slot : slots) {
+            if (slot.is_processing()) {
+                return;
+            }
+        }
+        mem_plan_observe();
+        mem_plan_note_occupancy(now);
+        llama_mem_plan_idle idle;
+        idle.used_peak       = std::max(mem_plan_window_peak, mem_plan_cached_prompt_max());
+        idle.idle_ms         = (uint64_t) std::max<int64_t>(0, now - mem_plan_active_ms.load());
+        idle.low_ms          = mem_plan_low_since_ms > 0 ? (uint64_t) (now - mem_plan_low_since_ms) : 0;
+        idle.since_change_ms = (uint64_t) std::max<int64_t>(0, now - mem_plan_last_commit_ms);
+        const llama_mem_plan_result r = llama_mem_plan_ctx_shrink_and_cache_regrow(mem_plan, idle);
+        if (!llama_mem_plan_ok(r.verdict)) {
+            mem_plan_next_tick_ms.store(now + 15000);
+            moe_info_refresh(); // the report shows the occupancy as of now
+            return;
+        }
+        std::string reason;
+        int status_dft = 0;
+        bool state_lost = false;
+        mem_plan_execute(r, "idle", reason, status_dft, state_lost);
+        mem_plan_next_tick_ms.store(ggml_time_ms() + 5000);
     }
 
     // LLAMA_CTX_AUTOGROW=1 (off by default): a request that does not fit in the capacity is given room instead of being refused or shifted out
@@ -3739,7 +4434,36 @@ private:
         std::string reason;
         int status_dft = 0;
         bool state_lost = false;
-        const int status = ctx_resize_apply((uint32_t) target, reason, status_dft, state_lost);
+        int status = -1;
+        if (mem_plan_on) {
+            // the plan decides the size that fits and shrinks the expert cache first when that is needed
+            const int64_t min_total = std::min<int64_t>(ceiling, std::min<int64_t>(cap, n_needed) * n_pools);
+            // a growth that the plan refused is not planned again at every decode step: until the state changes (a transaction), the size asked for does not shrink, or 5 s have passed
+            const int64_t now_ms = ggml_time_ms();
+            // (a growth that was planned but failed when it ran is held off for 60 s: an allocation that failed once is likely to fail again, and each try shrinks the cache and rebuilds it)
+            if (mem_plan_hold.skip(mem_plan.generation, (uint64_t) min_total, now_ms)) {
+                return false;
+            }
+            mem_plan_observe();
+            // the growth factor and step of the plan (LLAMA_MEM_GROW_PCT, LLAMA_MEM_GROW_STEP), per pool, bounded as the target above is
+            const int64_t grown_seq = std::max<int64_t>(per_seq * (int64_t) mem_plan.cfg.grow_factor_pct / 100, per_seq + (int64_t) mem_plan.cfg.grow_step_tokens);
+            const int64_t wanted    = std::max<int64_t>(min_total, std::min<int64_t>(ceiling, std::min<int64_t>(cap, std::max<int64_t>(grown_seq, n_needed)) * n_pools));
+            const llama_mem_plan_result r = llama_mem_plan_ctx_grow(mem_plan, (uint64_t) min_total, (uint64_t) wanted);
+            if (!llama_mem_plan_ok(r.verdict)) {
+                if (r.verdict != LLAMA_MEM_PLAN_SAME) {
+                    mem_plan_hold.note(mem_plan.generation, (uint64_t) min_total, now_ms, 5000);
+                    mem_plan_record_refusal("autogrow", r, (uint64_t) min_total);
+                    SLT_INF(slot, "context not grown for a request of %lld tokens: %s\n", (long long) n_needed, r.reason.c_str());
+                }
+                return false;
+            }
+            status = mem_plan_execute(r, "autogrow", reason, status_dft, state_lost);
+            if (status < 0) {
+                mem_plan_hold.note(mem_plan.generation, (uint64_t) min_total, ggml_time_ms(), 60000);
+            }
+        } else {
+            status = ctx_resize_apply((uint32_t) target, reason, status_dft, state_lost);
+        }
         SLT_INF(slot, "context grown for a request of %lld tokens: status %d, n_ctx %d%s%s\n", (long long) n_needed, status, n_ctx, reason.empty() ? "" : ", ", reason.c_str());
         // a slot that was processing and is not any more was ended with an error by ctx_resize_apply: the caller checks slot.is_processing()
         return status >= 0 && slot.is_processing() && n_needed <= slot.n_ctx;
@@ -3908,11 +4632,26 @@ private:
             if (all_idle) {
                 SRV_TRC("%s", "all slots are idle\n");
 
+                if (mem_plan_on && mem_plan_busy.exchange(false)) {
+                    // the end of a request: the idle path counts from here, with the occupancy it left
+                    const int64_t now_ms = ggml_time_ms();
+                    mem_plan_active_ms.store(now_ms);
+                    mem_plan_note_occupancy(now_ms);
+                }
+
                 metrics_flush_idle();
 
                 return; // skip further processing
 
             } else {
+                if (mem_plan_on) {
+                    const int64_t now_ms = ggml_time_ms();
+                    mem_plan_busy.store(true);
+                    mem_plan_active_ms.store(now_ms);
+                    if (now_ms - mem_plan_last_sample_ms >= 500) {
+                        mem_plan_note_occupancy(now_ms);
+                    }
+                }
                 SRV_DBG("%s", "posting NEXT_RESPONSE\n");
 
                 server_task task(SERVER_TASK_TYPE_NEXT_RESPONSE);
@@ -7126,8 +7865,8 @@ void server_routes::init_routes() {
                 data.value("save_seed", false) ? "MoE cache seed file could not be written (no cache, or the file could not be written)" :
                 "MoE cache resize failed, see \"after\" for the state of the cache", ERROR_TYPE_SERVER);
             err["moe_cache"] = data;
-            if (is_ctx && data.value("busy", false)) {
-                // not a failure: the server is processing a request, the caller may retry when it is idle
+            if (is_ctx && (data.value("busy", false) || data.value("refused_by_plan", false))) {
+                // not a failure: the server is processing a request (retry when it is idle), or the memory plan says that the size does not fit the state of the server (its reason is in the answer)
                 err["code"] = 409;
                 err["type"] = "conflict_error";
             }

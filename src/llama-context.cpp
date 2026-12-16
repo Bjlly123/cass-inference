@@ -3078,6 +3078,9 @@ int32_t llama_context::moe_cache_resize(size_t size) {
             gf_res_prev_active = nullptr;
             sched.reset();
             moe_stats_release();
+            if (moe_cache && moe_cache->transit_expected() > 0) {
+                moe_transit_expected = moe_cache->transit_expected();
+            }
             moe_cache.reset();
             cparams.moe_cache_size = 0;
             sched_need_reserve = true;
@@ -3246,6 +3249,10 @@ const char * llama_context::moe_cache_info() {
             GGML_UNUSED(buft);
             cache += size;
         }
+        const size_t transit = moe_cache ? moe_cache->transit_bytes() : 0;
+        if (moe_cache && moe_cache->transit_expected() > 0) {
+            moe_transit_expected = moe_cache->transit_expected();
+        }
         std::string per_dev = "[";
         for (size_t i = 0; i < backend_ptrs.size(); ++i) {
             size_t c = 0;
@@ -3270,6 +3277,8 @@ const char * llama_context::moe_cache_info() {
         json += ",\"requested_bytes\":" + std::to_string(cparams.moe_cache_size);
         json += ",\"cache_bytes\":" + std::to_string(cache);
         json += ",\"cache_mib\":" + std::to_string(cache/1048576);
+        json += ",\"transit_bytes\":" + std::to_string(transit);                     // in cache_bytes: the transit buffer of the upload stream, 0 if the stream is off, failed or not allocated
+        json += ",\"transit_expected_bytes\":" + std::to_string(moe_transit_expected); // what a cache that is built again has when the stream is set up, 0 if it never was
         json += ",\"resizes\":" + std::to_string(moe_resizes);
         json += ",\"failed\":" + std::to_string(moe_resize_fails);
         json += ",\"last_us\":" + std::to_string(moe_resize_last_us);

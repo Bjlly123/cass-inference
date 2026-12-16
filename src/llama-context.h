@@ -384,6 +384,7 @@ private:
     bool    moe_cache_unusable = false; // a resize failed down to the build without a cache: decode and encode refuse until a resize succeeds
     size_t  moe_resize_last_before = 0;
     size_t  moe_resize_last_after  = 0;
+    size_t  moe_transit_expected   = 0;   // the transit buffer that the last cache that had an upload stream was set up with: what a cache that is built again has (kept across a resize to no cache)
     std::string moe_info_json;
 
     // run-time resize of the memory module, see memory_resize

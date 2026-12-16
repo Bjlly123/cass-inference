@@ -1248,6 +1248,18 @@ struct moe_cache_readahead {
         return tr_buf ? ggml_backend_buffer_get_size(tr_buf.get()) : 0;
     }
 
+    // the device bytes that the transit buffer of an upload stream has, from the bytes asked for (LLAMA_MOE_UPLOAD_TRANSIT_MIB, else twice the largest tensor of the experts, at most 512 MiB):
+    // whole slots, 0 when there are fewer than two (the stream is not set up then); the one place of this formula, init_transit allocates what it gives
+    static size_t transit_size(size_t arena, const char * env_tr) {
+        const size_t big = (size_t) 512*1024*1024;
+        size_t bytes = std::min(big, 2*(arena - 8*1024*1024));
+        if (env_tr != nullptr && *env_tr != '\0') {
+            bytes = (size_t) std::max(0, atoi(env_tr))*1024*1024;
+        }
+        const size_t n = bytes/tr_seg_size;
+        return n >= 2 ? n*tr_seg_size : 0;
+    }
+
     // stops the uploader, waits for the device work that uses the transit buffer and the arenas, frees the transit buffer and its events and the second backend
     void shutdown_transit() noexcept {
         {
@@ -2142,6 +2154,7 @@ struct llama_moe_cache::impl {
     // after the reader: it uses the files of the reader
     std::unique_ptr<moe_cache_readahead> ra;
     int32_t ra_level = 0;
+    size_t  tr_expected = 0; // the device bytes of the transit buffer of an upload stream that this cache would have when it is set up, see llama_moe_cache::transit_expected
     std::vector<const ggml_tensor *> ra_order; // the host experts of the layers in order, a layer's tensors together (in any order within the layer)
     std::unordered_map<const ggml_tensor *, int64_t> ra_pos;
     std::vector<std::vector<int64_t>> ra_layer_pos; // positions in ra_order of each layer
@@ -3114,12 +3127,8 @@ struct llama_moe_cache::impl {
 
         // LLAMA_MOE_UPLOAD_STREAM=1: the read experts go to the device on a second stream while the compute runs, through a transit buffer on the device
         if (const char * env_up = getenv("LLAMA_MOE_UPLOAD_STREAM"); env_up != nullptr && atoi(env_up) != 0) {
-            const char * env_tr = getenv("LLAMA_MOE_UPLOAD_TRANSIT_MIB");
-            const size_t big = (size_t) 512*1024*1024;
-            size_t tr_bytes = std::min(big, 2*(arena - 8*1024*1024));
-            if (env_tr != nullptr && *env_tr != '\0') {
-                tr_bytes = (size_t) std::max(0, atoi(env_tr))*1024*1024;
-            }
+            const size_t tr_bytes = moe_cache_readahead::transit_size(arena, getenv("LLAMA_MOE_UPLOAD_TRANSIT_MIB"));
+            tr_expected = tr_bytes;
             if (ra->init_transit(tr_bytes)) {
                 prof.transit = true;
             }
@@ -4433,6 +4442,14 @@ std::vector<uint8_t> llama_moe_cache::save_seed() {
 
 bool llama_moe_cache::load_seed(const uint8_t * data, size_t size, bool check, std::string & error, llama_moe_cache_seed_result * result) {
     return pimpl->load_seed(data, size, check, error, result);
+}
+
+size_t llama_moe_cache::transit_bytes() const {
+    return pimpl->ra ? pimpl->ra->tr_bytes() : 0;
+}
+
+size_t llama_moe_cache::transit_expected() const {
+    return pimpl->tr_expected;
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown() const {
