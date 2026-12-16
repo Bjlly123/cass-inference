@@ -3957,7 +3957,7 @@ private:
             s.cache_pref = s.cache_cur;
         }
         // phase reuse: the reserve for the graphs that stay on, the credit for the graphs that are off
-        llama_mem_plan_phase_apply(s, mem_phase);
+        llama_mem_plan_phase_apply(s, mem_phase, params_base.moe_cache_max_size > 0);   // an explicit --moe-cache-max-mib is never exceeded
         mem_plan_last_commit_ms = ggml_time_ms();
         mem_plan_active_ms.store(ggml_time_ms());
         SRV_INF("memory plan on: budget %lld MiB, margin %lld MiB, in use %lld MiB (fixed %lld, not tracked by the library %lld, compute %lld, expert cache %lld, context memory %lld + draft %lld), n_ctx %u, idle path %s\n",

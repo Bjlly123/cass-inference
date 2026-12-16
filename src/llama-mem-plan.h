@@ -823,14 +823,15 @@ inline llama_mem_phase_decision llama_mem_phase_decide(const llama_mem_phase_in 
     return d;
 }
 
-// the decision becomes part of the state: the reserve, and the credit that raises the size the cache is given back up to (and, if it was at a ceiling, the ceiling with it)
-inline void llama_mem_plan_phase_apply(llama_mem_plan_state & s, const llama_mem_phase_decision & d) {
+// the decision becomes part of the state: the reserve, and the credit that raises the size the cache is given back up to; the ceiling follows it only when it is the implicit one (the size at launch):
+// an operator's --moe-cache-max-mib is never exceeded
+inline void llama_mem_plan_phase_apply(llama_mem_plan_state & s, const llama_mem_phase_decision & d, bool ceiling_explicit = false) {
     s.graph_est     = d.graph_est;
     s.graph_reserve = d.reserve;
     s.graph_credit  = d.credit;
     if (d.credit > 0) {
         s.cache_pref += d.credit;
-        if (s.cache_ceiling > 0) {
+        if (s.cache_ceiling > 0 && !ceiling_explicit) {
             s.cache_ceiling = std::max(s.cache_ceiling, s.cache_pref);
         }
     }

@@ -1511,6 +1511,11 @@ int main() {
         t.fixed = 13000 * MIB;
         const auto rt = llama_mem_plan_cache_credit_grow(t);
         CHECK(rt.verdict == LLAMA_MEM_PLAN_HOLD && rt.cache_post == t.cache_cur);
+        // an explicit ceiling (--moe-cache-max-mib) is never raised by the credit: the cache is given what fits below it
+        auto ex = base();
+        ex.cache_cur = 2000 * MIB; ex.cache_pref = 2000 * MIB; ex.cache_ceiling = 2600 * MIB;
+        llama_mem_plan_phase_apply(ex, d, true);
+        CHECK(ex.cache_pref == 3900 * MIB && ex.cache_ceiling == 2600 * MIB && llama_mem_plan_cache_credit_grow(ex).cache_post == 2600 * MIB);
         // a ceiling below the preference caps it
         auto c = s;
         c.cache_ceiling = 3000 * MIB;
