@@ -4756,6 +4756,17 @@ int32_t llama_context::memory_resize(uint32_t n_ctx_req, bool dry_run) {
     const uint32_t n_ctx_old     = cparams.n_ctx;
     const uint32_t n_ctx_seq_old = cparams.n_ctx_seq;
 
+    // true while the layers of the memory are being replaced: an exception that leaves the function in that time must not leave a usable memory whose layers
+    // may have different sizes (the catch at the end drops it first, before it allocates anything)
+    bool inplace_unsafe = false;
+    // a message that does not fit in memory is left out, it must not turn into an exception on a path that has to end in a known state
+    const auto set_msg = [](std::string & dst, const char * src) {
+        try {
+            dst = src;
+        } catch (...) {
+        }
+    };
+
     auto fail = [this](int32_t status, const std::string & why) {
         mem_resize_fails++;
         mem_resize_last_error = why;
@@ -4860,6 +4871,207 @@ int32_t llama_context::memory_resize(uint32_t n_ctx_req, bool dry_run) {
 
         const size_t before = bytes_of(memory);
 
+        // LLAMA_CTX_RESIZE_FAIL makes the resize fail at one step, to test the way back (a test hook, off when unset):
+        //   alloc    the new module cannot be allocated: refused, nothing changed (in place: the first layer cannot be allocated)
+        //   reserve  the compute buffers of the new module cannot be reserved: the old module is put back
+        //   reserve2 the same, and the compute buffers of the old module cannot be reserved on the way back either: the next decode reserves them
+        //   with LLAMA_KV_GROW_INPLACE (the capacity changes layer by layer in the same buffers, no second allocation):
+        //   growN    (N >= 1) the allocation of layer N + 1 fails, counted over the caches of the memory (the attention cache, then the indexer cache), after N layers were swapped:
+        //            they are put back (-1, nothing changed)
+        //   throwN   as growN, but the cache throws an exception after N layers were swapped: nothing can be said of its layers, the memory is dropped (-4)
+        //   growback the compute buffers cannot be reserved and the way back cannot allocate its first layer either: the memory is dropped (-4), the worst case
+        //   (reserve and reserve2 apply as above, the way back is then an inverse growth)
+        //   (a number is accepted as before: 1 = reserve, 2 or more = reserve2; the earlier results -3 and -4 no longer exist)
+        enum { HOOK_NONE, HOOK_ALLOC, HOOK_RESERVE, HOOK_RESERVE2, HOOK_GROWN, HOOK_GROWBACK } hook = HOOK_NONE;
+        int32_t hook_grow_n = 0;
+        if (const char * inj = std::getenv("LLAMA_CTX_RESIZE_FAIL")) {
+            if (std::strcmp(inj, "alloc") == 0) {
+                hook = HOOK_ALLOC;
+            } else if (std::strcmp(inj, "reserve") == 0 || std::strcmp(inj, "1") == 0) {
+                hook = HOOK_RESERVE;
+            } else if (std::strncmp(inj, "grow", 4) == 0 && std::strcmp(inj, "growback") != 0 && std::atoi(inj + 4) >= 1) {
+                hook = HOOK_GROWN;
+                hook_grow_n = std::atoi(inj + 4);
+            } else if (std::strncmp(inj, "throw", 5) == 0 && std::atoi(inj + 5) >= 1) {
+                // as growN, but the cache throws instead of reporting the failure (llama_kv_cache::resize_inplace reads the variable too)
+                hook = HOOK_GROWN;
+                hook_grow_n = std::atoi(inj + 5);
+            } else if (std::strcmp(inj, "growback") == 0) {
+                hook = HOOK_GROWBACK;
+            } else if (std::strcmp(inj, "reserve2") == 0 || std::atoi(inj) >= 2) {
+                hook = HOOK_RESERVE2;
+            }
+        }
+
+        // the graphs and the scheduler refer to tensors of the memory: they go before the memory changes
+        const auto release_graphs = [&]() {
+            for (auto & r : gf_res_prev) {
+                r->reset();
+            }
+            gf_res_reserve->reset();
+            gf_res_prev_active = nullptr;
+            sched.reset();
+            sched_need_reserve = true;
+        };
+
+        // LLAMA_KV_GROW_INPLACE: a growth that needs no second copy of the memory and no host copy of the state: the KV cache replaces its layers one at a time
+        // (a new layer is allocated and filled from the old one, then the old one is freed), so the peak is the memory plus one layer. Anything it cannot do goes
+        // to the rebuild below, with a log line: a shrink, several streams, another memory type
+        const char * env_inplace = std::getenv("LLAMA_KV_GROW_INPLACE");
+        if (env_inplace != nullptr && std::atoi(env_inplace) != 0 && memory) {
+            std::string why;
+            const uint32_t kv_new = plan.sizes.n_ctx_seq;
+            if (kv_new <= n_ctx_seq_old) {
+                why = "not a growth";
+            } else if (memory->can_resize_inplace(kv_new, &why)) {
+                why.clear();
+                if (memory->resize_inplace_size() != n_ctx_seq_old) {
+                    why = "the capacity of the memory is not the capacity of the context";
+                }
+            }
+            if (!why.empty()) {
+                LLAMA_LOG_INFO("%s: LLAMA_KV_GROW_INPLACE: not used (%s), the memory is rebuilt\n", __func__, why.c_str());
+            } else {
+                // while the last layer is replaced the memory has its new size and one layer of the old size is still alive: that is the peak of a growth
+                const size_t extra = memory->resize_inplace_extra(n_ctx_seq_old);
+
+                release_graphs();
+                mem_resize_last_copy = 0; // no host copy of the state
+
+                int32_t budget = hook == HOOK_GROWN ? hook_grow_n : hook == HOOK_ALLOC ? 0 : -1;
+                std::string err_in;
+                // an exception from the memory means it could not say what state it is in: it is dropped like a failed way back
+                int32_t r_in = -1;
+                inplace_unsafe = true;
+                try {
+                    r_in = memory->resize_inplace(kv_new, budget >= 0 ? &budget : nullptr, &err_in);
+                } catch (...) {
+                    r_in = -1;
+                    set_msg(err_in, "exception");
+                }
+
+                // layers of different sizes cannot be used: the context has no memory until the next resize, as in the unexpected error at the end of this function
+                // the state is dropped first, with steps that do not allocate; the message is made after, and may be left out
+                const auto drop_memory = [&](const char * what, const std::string & e1, const std::string & e2) {
+                    memory.reset();
+                    mem_unusable = true;
+                    sched_need_reserve = true;
+                    cparams.n_ctx     = n_ctx_old;
+                    cparams.n_ctx_seq = n_ctx_seq_old;
+                    inplace_unsafe = false;
+                    try {
+                        return fail(-4, std::string(what) + " (" + e1 + (e2.empty() ? std::string() : "; " + e2) + "), the state is lost");
+                    } catch (...) {
+                        mem_resize_fails++;
+                        return (int32_t) -4;
+                    }
+                };
+
+                if (r_in < 0) {
+                    return drop_memory("the KV cache could not grow in place and could not be put back", err_in, std::string());
+                }
+                inplace_unsafe = false;
+                if (r_in == 0) {
+                    // nothing changed, only the compute buffers are released: reserve them again
+                    try {
+                        sched_reserve();
+                    } catch (...) {
+                        release_graphs();
+                    }
+                    return fail(-1, "refused: the KV cache could not grow in place (" + err_in + "), the context is unchanged");
+                }
+
+                cparams.n_ctx     = plan.sizes.n_ctx;
+                cparams.n_ctx_seq = plan.sizes.n_ctx_seq;
+                const bool pipeline_parallel_old = cparams.pipeline_parallel;
+
+                std::string err;
+                bool installed = false;
+                try {
+                    if (hook == HOOK_RESERVE || hook == HOOK_RESERVE2 || hook == HOOK_GROWBACK) {
+                        throw std::runtime_error("injected failure (LLAMA_CTX_RESIZE_FAIL)");
+                    }
+                    sched_reserve();
+                    installed = true;
+                } catch (const std::exception & e) {
+                    set_msg(err, e.what());
+                } catch (...) {
+                    set_msg(err, "unknown error");
+                }
+
+                if (installed) {
+                    mem_unusable = false;
+                    mem_resizes++;
+                    mem_resize_last_error.clear();
+                    mem_resize_last_us      = ggml_time_us() - t0;
+                    mem_resize_last_before  = before;
+                    mem_resize_last_after   = bytes_of(memory);
+                    mem_resize_last_inplace = true;
+                    moe_stats_publish();
+                    mem_resize_last_peak    = mem_resize_last_after + extra;
+                    try {
+                        LLAMA_LOG_INFO("%s: context resized in place: n_ctx %u -> %u (n_ctx_seq %u -> %u), memory %.2f -> %.2f MiB, peak estimate %.2f MiB (a rebuild: %.2f MiB), %.1f ms\n", __func__,
+                            n_ctx_old, cparams.n_ctx, n_ctx_seq_old, cparams.n_ctx_seq, before/1048576.0, mem_resize_last_after/1048576.0,
+                            mem_resize_last_peak/1048576.0, (before + mem_resize_last_after)/1048576.0, mem_resize_last_us/1000.0);
+                        if (cparams.pipeline_parallel != pipeline_parallel_old) {
+                            LLAMA_LOG_WARN("%s: pipeline parallelism was turned off for the compute buffers of the new capacity\n", __func__);
+                        }
+                    } catch (...) {
+                    }
+                    return 1;
+                }
+
+                // the way back: the layers are replaced again at the old size (an inverse growth), the state is in the old cells
+                release_graphs();
+                int32_t budget_back = 0;
+                std::string err_undo;
+                int32_t r_undo = -1;
+                inplace_unsafe = true;
+                try {
+                    r_undo = memory->resize_inplace(n_ctx_seq_old, hook == HOOK_GROWBACK ? &budget_back : nullptr, &err_undo);
+                } catch (...) {
+                    r_undo = -1;
+                    set_msg(err_undo, "exception");
+                }
+                if (r_undo != 1) {
+                    return drop_memory("the new capacity could not be installed and the KV cache could not be put back", err, err_undo);
+                }
+                inplace_unsafe = false;
+
+                cparams.n_ctx     = n_ctx_old;
+                cparams.n_ctx_seq = n_ctx_seq_old;
+                cparams.pipeline_parallel = pipeline_parallel_old;
+                std::string err_back;
+                bool back_failed = false;
+                try {
+                    if (hook == HOOK_RESERVE2) {
+                        throw std::runtime_error("injected failure (LLAMA_CTX_RESIZE_FAIL)");
+                    }
+                    sched_reserve();
+                } catch (const std::exception & e) {
+                    back_failed = true;
+                    set_msg(err_back, e.what());
+                } catch (...) {
+                    back_failed = true;
+                    set_msg(err_back, "unknown error");
+                }
+                if (back_failed) {
+                    release_graphs();
+                }
+                mem_resize_last_us     = ggml_time_us() - t0;
+                mem_resize_last_before = before;
+                mem_resize_last_after  = bytes_of(memory);
+                // the old capacity is back with its state: a message that cannot be made does not change that
+                try {
+                    return fail(-2, "the new capacity could not be installed (" + err + "), the previous one is back with its state" +
+                            (back_failed ? " (its compute buffers will be reserved by the next decode: " + err_back + ")" : std::string()));
+                } catch (...) {
+                    mem_resize_fails++;
+                    return (int32_t) -2;
+                }
+            }
+        }
+
         // the state of every sequence in host memory, written once and read as often as needed
         // one sequence at a time, as the prompt cache of the server does: that form does not depend on the size of the memory (the state of the whole memory
         // of a model with compressed caches does)
@@ -4886,22 +5098,6 @@ int32_t llama_context::memory_resize(uint32_t n_ctx_req, bool dry_run) {
             }
         }
         mem_resize_last_copy = host_bytes;
-
-        // LLAMA_CTX_RESIZE_FAIL makes the resize fail at one step, to test the way back (a test hook, off when unset):
-        //   alloc    the new module cannot be allocated: refused, nothing changed
-        //   reserve  the compute buffers of the new module cannot be reserved: the old module is put back
-        //   reserve2 the same, and the compute buffers of the old module cannot be reserved on the way back either: the next decode reserves them
-        //   (a number is accepted as before: 1 = reserve, 2 or more = reserve2; the earlier results -3 and -4 no longer exist)
-        enum { HOOK_NONE, HOOK_ALLOC, HOOK_RESERVE, HOOK_RESERVE2 } hook = HOOK_NONE;
-        if (const char * inj = std::getenv("LLAMA_CTX_RESIZE_FAIL")) {
-            if (std::strcmp(inj, "alloc") == 0) {
-                hook = HOOK_ALLOC;
-            } else if (std::strcmp(inj, "reserve") == 0 || std::strcmp(inj, "1") == 0) {
-                hook = HOOK_RESERVE;
-            } else if (std::strcmp(inj, "reserve2") == 0 || std::atoi(inj) >= 2) {
-                hook = HOOK_RESERVE2;
-            }
-        }
 
         // 1. the new module is allocated and filled while the old module, the scheduler and the graphs are alive and untouched
         //    the price is that the old and the new module exist together for a moment: the extra is the size of the KV cache
@@ -4942,15 +5138,6 @@ int32_t llama_context::memory_resize(uint32_t n_ctx_req, bool dry_run) {
 
         // 2. the graphs and the scheduler refer to tensors of the old module: they go first. then the new module takes over and the compute buffers are reserved for it
         //    the old module is kept until that has worked
-        const auto release_graphs = [&]() {
-            for (auto & r : gf_res_prev) {
-                r->reset();
-            }
-            gf_res_reserve->reset();
-            gf_res_prev_active = nullptr;
-            sched.reset();
-            sched_need_reserve = true;
-        };
         release_graphs();
 
         llama_memory_ptr mem_old = std::move(memory);
@@ -4984,6 +5171,8 @@ int32_t llama_context::memory_resize(uint32_t n_ctx_req, bool dry_run) {
             mem_resize_last_before = before;
             mem_resize_last_after  = bytes_of(memory);
             moe_stats_publish();
+            mem_resize_last_inplace = false;
+            mem_resize_last_peak    = before + mem_resize_last_after;
             try {
                 LLAMA_LOG_INFO("%s: context resized: n_ctx %u -> %u (n_ctx_seq %u -> %u), memory %.2f -> %.2f MiB, %.2f MiB of state kept, %.1f ms\n", __func__,
                     n_ctx_old, cparams.n_ctx, n_ctx_seq_old, cparams.n_ctx_seq, before/1048576.0, mem_resize_last_after/1048576.0, host_bytes/1048576.0, mem_resize_last_us/1000.0);
@@ -5024,6 +5213,13 @@ int32_t llama_context::memory_resize(uint32_t n_ctx_req, bool dry_run) {
                 (err_back.empty() ? std::string() : " (its compute buffers will be reserved by the next decode: " + err_back + ")"));
     } catch (const std::exception & e) {
         // before the teardown, or while composing a message: the state is whatever the code above left, it is only usable with a memory
+        // layers that were being replaced are dropped first, before anything that allocates
+        if (inplace_unsafe) {
+            memory.reset();
+            cparams.n_ctx     = n_ctx_old;
+            cparams.n_ctx_seq = n_ctx_seq_old;
+            inplace_unsafe = false;
+        }
         mem_resize_fails++;
         try { mem_resize_last_error = e.what(); } catch (...) {}
         if (!memory) {
@@ -5032,6 +5228,12 @@ int32_t llama_context::memory_resize(uint32_t n_ctx_req, bool dry_run) {
         }
         return memory ? -1 : -4;
     } catch (...) {
+        if (inplace_unsafe) {
+            memory.reset();
+            cparams.n_ctx     = n_ctx_old;
+            cparams.n_ctx_seq = n_ctx_seq_old;
+            inplace_unsafe = false;
+        }
         mem_resize_fails++;
         if (!memory) {
             mem_unusable = true;
@@ -5064,6 +5266,8 @@ const char * llama_context::memory_resize_info() {
         json += ",\"last_before_bytes\":" + std::to_string(mem_resize_last_before);
         json += ",\"last_after_bytes\":" + std::to_string(mem_resize_last_after);
         json += ",\"last_state_bytes\":" + std::to_string(mem_resize_last_copy);
+        json += ",\"kv_grow_inplace\":" + std::string(mem_resize_last_inplace ? "true" : "false");
+        json += ",\"last_peak_bytes\":" + std::to_string(mem_resize_last_peak);
         json += ",\"last_error\":";
         llama_json_append_string(json, mem_resize_last_error.c_str());
         json += "}";

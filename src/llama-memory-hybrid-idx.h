@@ -68,6 +68,11 @@ public:
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
 
+    // capacity change in place (LLAMA_KV_GROW_INPLACE): the attention cache and the indexer cache have the same size and change together
+    bool    can_resize_inplace(uint32_t kv_size_new, std::string * why) const override;
+    int32_t resize_inplace(uint32_t kv_size_new, int32_t * fail_budget, std::string * err) override;
+    size_t  resize_inplace_extra(uint32_t kv_size_new) const override;
+
     // state write/load
 
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;

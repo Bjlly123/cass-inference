@@ -190,6 +190,22 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid::memory_breakdo
     return mb;
 }
 
+bool llama_memory_hybrid::can_resize_inplace(uint32_t kv_size_new, std::string * why) const {
+    return mem_attn->can_resize_inplace(kv_size_new, why);
+}
+
+int32_t llama_memory_hybrid::resize_inplace(uint32_t kv_size_new, int32_t * fail_budget, std::string * err) {
+    return mem_attn->resize_inplace(kv_size_new, fail_budget, err);
+}
+
+uint32_t llama_memory_hybrid::resize_inplace_size() const {
+    return mem_attn->get_size();
+}
+
+size_t llama_memory_hybrid::resize_inplace_extra(uint32_t kv_size_new) const {
+    return mem_attn->resize_inplace_extra(kv_size_new);
+}
+
 void llama_memory_hybrid::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     mem_attn->state_write(io, seq_id, flags);
     mem_recr->state_write(io, seq_id, flags);

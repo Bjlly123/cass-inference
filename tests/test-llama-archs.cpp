@@ -2095,6 +2095,16 @@ static int test_ctx_resize(const std::string & arch_filter, const size_t seed, c
     size_t n_shared_refused = 0;
     size_t n_shift_tested = 0;
     size_t n_copy_tested  = 0;
+    // LLAMA_KV_GROW_INPLACE: the growths below change the KV cache layer by layer in its own buffers, the other steps use the rebuild
+    const char * env_inplace = getenv("LLAMA_KV_GROW_INPLACE");
+    const bool   inplace     = env_inplace != nullptr && atoi(env_inplace) != 0;
+    size_t n_inplace_failed  = 0; // a layer failed after the first was swapped, and the cache was put back
+    size_t n_inplace_failed2 = 0; // a layer failed after two were swapped (for a hybrid memory: in the indexer cache), and both caches were put back
+    size_t n_inplace_lost    = 0; // the way back failed too: the context ended without memory and a later resize made it usable
+    size_t n_inplace_thrown  = 0; // the cache threw after one or two layers were swapped: the memory was dropped, and a later resize made the context usable
+    size_t n_vtrans_inplace  = 0; // a context without flash attention (transposed V) that grew in place
+    std::vector<std::string> archs_inplace; // the architectures whose first growth was done in place
+    std::vector<std::string> archs_rebuilt; // and those that were rebuilt (a memory type that has no in-place change)
     common_log_flush(common_log_main());
     LOG(template_row.c_str(), "Model arch.", "Config", "Max NMSE", "Status");
 
@@ -2165,6 +2175,8 @@ static int test_ctx_resize(const std::string & arch_filter, const size_t seed, c
                 ok = false;
             };
 
+            bool first_inplace = false; // the first growth of this architecture was in place
+            size_t n_grow1_resized = 0; // a cache with one layer has no second layer to fail: the growth works and counts as a resize
             try {
                 llama_model * m = model.get();
                 // the batch of the context under test lives across the resizes, as the one of the server does: it must follow the memory when it is replaced
@@ -2231,6 +2243,11 @@ static int test_ctx_resize(const std::string & arch_filter, const size_t seed, c
                 }
                 step("s1 seq1", 20, 32, 0, 1);
                 resize("grow", 1024, 1, 1024);
+                if (inplace) {
+                    const std::string info = llama_context_resize_info(cur.get());
+                    first_inplace = info.find("\"kv_grow_inplace\":true") != std::string::npos;
+                    (first_inplace ? archs_inplace : archs_rebuilt).push_back(std::string(llama_arch_name(arch)) + "/" + config_name);
+                }
                 step("s2 seq0", 40, 20, 40, 0);
                 step("s2 seq1", 52, 12, 32, 1);
                 resize("same", 1024, 0, 1024);
@@ -2271,6 +2288,40 @@ static int test_ctx_resize(const std::string & arch_filter, const size_t seed, c
                 step("s9 seq0", 216, 6, 216, 0);
                 step("s9 seq1", 162, 6, 142, 1);
 
+                if (inplace) {
+                    // a layer cannot be allocated after N layers were swapped (N = 1: after the first; N = 2: for a hybrid memory with two attention layers
+                    // that is the first layer of the indexer cache, and the attention cache has to be put back): they go back, the context is as it was
+                    // (a memory with N layers or fewer has no layer to fail: it grows)
+                    uint32_t k_fail = 0;
+                    for (const char * hook : { "grow1", "grow2" }) {
+                        set_env_var("LLAMA_CTX_RESIZE_FAIL", hook);
+                        ud.verbosity = verbosity >= LOG_LEVEL_INFO ? verbosity : LOG_LEVEL_OUTPUT;
+                        const int32_t g1 = llama_context_resize_ctx(cur.get(), 2048);
+                        ud.verbosity = verbosity;
+                        set_env_var("LLAMA_CTX_RESIZE_FAIL", nullptr);
+                        if (g1 == -1) {
+                            (strcmp(hook, "grow1") == 0 ? n_inplace_failed : n_inplace_failed2)++;
+                            if (llama_n_ctx(cur.get()) != 1024) {
+                                fail(std::string(hook) + ": n_ctx " + std::to_string(llama_n_ctx(cur.get())));
+                            }
+                            // the steps continue where the sequences are: 6 more tokens each time a failure left the context in place
+                            step("s9a seq0", 222 + 6*k_fail, 6, 222 + 6*k_fail, 0);
+                            step("s9a seq1", 168 + 6*k_fail, 6, 148 + 6*k_fail, 1);
+                            k_fail++;
+                        } else if (g1 != 1 || llama_n_ctx(cur.get()) != 2048) {
+                            fail(std::string(hook) + ": status " + std::to_string(g1));
+                        } else {
+                            n_grow1_resized++;
+                            // it grew: the next hook runs from 2048, so go back to 1024 (a rebuild) to keep the sequence of the steps below
+                            const int32_t back = llama_context_resize_ctx(cur.get(), 1024);
+                            n_grow1_resized += back == 1 ? 1 : 0;
+                            if (back != 1) {
+                                fail(std::string(hook) + ": shrink back status " + std::to_string(back));
+                            }
+                        }
+                    }
+                }
+
                 // a sequence that is removed and filled again, as the server does when a new prompt takes a slot, right after a resize
                 llama_memory_seq_rm(llama_get_memory(ref.get()), 1, -1, -1);
                 llama_memory_seq_rm(llama_get_memory(cur.get()), 1, -1, -1);
@@ -2284,7 +2335,7 @@ static int test_ctx_resize(const std::string & arch_filter, const size_t seed, c
                 // the counters
                 {
                     const std::string info = llama_context_resize_info(cur.get());
-                    if (info.find("\"resizes\":5") == std::string::npos || info.find("\"usable\":true") == std::string::npos) {
+                    if (info.find("\"resizes\":" + std::to_string(5 + n_grow1_resized) + ",") == std::string::npos || info.find("\"usable\":true") == std::string::npos) {
                         fail("info " + info);
                     }
                 }
@@ -2301,6 +2352,91 @@ static int test_ctx_resize(const std::string & arch_filter, const size_t seed, c
                     step("s12 seq1", 130, 4, 24, 1);
                     step("s12 seq0", 134, 4, 24, 0);
                     n_shift_tested++;
+                }
+
+                // the capacity grows in place and the context ends without memory (-4): the way back cannot allocate either (the reserve fails first), or the cache throws
+                // after one or two layers were swapped (a hybrid memory: after two, in the indexer cache, with the attention cache already grown). Layers of different
+                // sizes must never stay in a usable context. The next resize makes the context usable again, empty; it must decode like a new context of that size
+                if (inplace) {
+                    uint32_t n_cur = llama_n_ctx(cur.get());
+                    for (const char * hook : { "growback", "throw1", "throw2" }) {
+                        const uint32_t target = n_cur*2;
+                        set_env_var("LLAMA_CTX_RESIZE_FAIL", hook);
+                        ud.verbosity = verbosity >= LOG_LEVEL_INFO ? verbosity : LOG_LEVEL_OUTPUT;
+                        const int32_t gb = llama_context_resize_ctx(cur.get(), target);
+                        ud.verbosity = verbosity;
+                        set_env_var("LLAMA_CTX_RESIZE_FAIL", nullptr);
+                        // a memory that cannot grow in place (a type that is rebuilt), or that has fewer layers than the hook counts, does not fail: it was resized
+                        if (gb == -4) {
+                            const std::string info = llama_context_resize_info(cur.get());
+                            if (info.find("\"usable\":false") == std::string::npos) {
+                                fail(std::string(hook) + ": info " + info);
+                            }
+                            if (llama_n_ctx(cur.get()) != n_cur) {
+                                fail(std::string(hook) + ": n_ctx " + std::to_string(llama_n_ctx(cur.get())));
+                            }
+                            resize("recover after a lost memory", target, 1, target);
+                            llama_context_ptr ref2(make_ctx(target));
+                            llama_memory_seq_rm(llama_get_memory(cur.get()), -1, -1, -1);
+                            const std::vector<float> a = decode_logits_seq(m, ref2.get(), tokens, 0, 30, 0, 0);
+                            const std::vector<float> b = decode_logits_seq(m, cur.get(), tokens, 0, 30, 0, 0, &batch_cur);
+                            const double e = nmse(a, b);
+                            worst = std::max(worst, std::isnan(e) ? 1.0 : e);
+                            if (!(e <= 1e-6)) {
+                                fail(std::string(hook) + ": logits after the memory was lost");
+                            }
+                            (strcmp(hook, "growback") == 0 ? n_inplace_lost : n_inplace_thrown)++;
+                            n_cur = target;
+                        } else if (gb == 1 && llama_n_ctx(cur.get()) == target) {
+                            n_cur = target;
+                        } else {
+                            fail(std::string(hook) + ": status " + std::to_string(gb));
+                        }
+                    }
+                }
+
+                // the same growth without flash attention: V is stored transposed, each embedding row holds kv_size cells and the rows move
+                if (inplace) {
+                    const auto make_ctx_nofa = [&](uint32_t n_ctx) {
+                        llama_context_params p = llama_context_default_params();
+                        p.n_ctx = n_ctx; p.n_threads = 4; p.n_threads_batch = 4; p.n_ubatch = 64; p.n_seq_max = 2; p.kv_unified = true; p.swa_full = true;
+                        p.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+                        return llama_context_ptr(llama_init_from_model(model.get(), p));
+                    };
+                    ud.verbosity = LOG_LEVEL_OUTPUT;
+                    llama_context_ptr rf(make_ctx_nofa(1024));
+                    llama_context_ptr cf(make_ctx_nofa(256));
+                    ud.verbosity = verbosity;
+                    if (rf && cf && llama_get_memory(rf.get()) != nullptr && llama_get_memory(cf.get()) != nullptr) {
+                        common_batch batch_cf(cf.get());
+                        for (llama_seq_id sid : { 0, 1 }) {
+                            const std::vector<float> a = decode_logits_seq(m, rf.get(), tokens, 10*sid, 40, 0, sid);
+                            const std::vector<float> b = decode_logits_seq(m, cf.get(), tokens, 10*sid, 40, 0, sid, &batch_cf);
+                            worst = std::max(worst, std::isnan(nmse(a, b)) ? 1.0 : nmse(a, b));
+                        }
+                        ud.verbosity = verbosity >= LOG_LEVEL_INFO ? verbosity : LOG_LEVEL_OUTPUT;
+                        const int32_t gf = llama_context_resize_ctx(cf.get(), 1024);
+                        ud.verbosity = verbosity;
+                        if (gf != 1) {
+                            fail("grow without flash attention: status " + std::to_string(gf));
+                        } else {
+                            if (std::string(llama_context_resize_info(cf.get())).find("\"kv_grow_inplace\":true") != std::string::npos) {
+                                n_vtrans_inplace++;
+                            } else if (first_inplace) {
+                                // the same model grew in place with flash attention: the transposed V must have too, or the pass proves nothing
+                                fail("grow without flash attention was not in place");
+                            }
+                            for (llama_seq_id sid : { 0, 1 }) {
+                                const std::vector<float> a = decode_logits_seq(m, rf.get(), tokens, 60 + 10*sid, 12, 40, sid);
+                                const std::vector<float> b = decode_logits_seq(m, cf.get(), tokens, 60 + 10*sid, 12, 40, sid, &batch_cf);
+                                const double e = nmse(a, b);
+                                worst = std::max(worst, std::isnan(e) ? 1.0 : e);
+                                if (!(e <= 1e-6)) {
+                                    fail("grow without flash attention: logits");
+                                }
+                            }
+                        }
+                    }
                 }
             } catch (const std::underflow_error & err) {
                 n_tests--;
@@ -2412,6 +2548,22 @@ static int test_ctx_resize(const std::string & arch_filter, const size_t seed, c
     }
 
     LOG("refusals: sliding-window cache %zu, rope factors %zu, shared cells %zu; resized with a pending shift: %zu, with a pending copy between streams: %zu\n", n_swa_refused, n_rope_refused, n_shared_refused, n_shift_tested, n_copy_tested);
+    if (inplace) {
+        LOG("LLAMA_KV_GROW_INPLACE: a layer failed after the first and was put back: %zu, after two: %zu, the way back failed and the context was made usable again: %zu, the cache threw: %zu\n", n_inplace_failed, n_inplace_failed2, n_inplace_lost, n_inplace_thrown);
+        const auto join = [](const std::vector<std::string> & v) { std::string r; for (const auto & x : v) { r += (r.empty() ? "" : " ") + x; } return r; };
+        LOG("LLAMA_KV_GROW_INPLACE: first growth in place (%zu): %s\n", archs_inplace.size(), join(archs_inplace).c_str());
+        LOG("LLAMA_KV_GROW_INPLACE: first growth rebuilt (%zu): %s\n", archs_rebuilt.size(), join(archs_rebuilt).c_str());
+        LOG("LLAMA_KV_GROW_INPLACE: growths in place without flash attention (transposed V): %zu\n", n_vtrans_inplace);
+        if (n_tests > 0 && !archs_inplace.empty() && n_vtrans_inplace == 0) {
+            LOG("LLAMA_KV_GROW_INPLACE: no growth in place without flash attention\n");
+            n_failed++;
+        }
+        if (arch_filter.empty() && n_tests > 0 && (n_inplace_failed == 0 || n_inplace_failed2 == 0 || n_inplace_lost == 0 || n_inplace_thrown == 0)) {
+            // no architecture reached an in-place growth: the run proves nothing about it
+            LOG("LLAMA_KV_GROW_INPLACE is set but no architecture grew in place\n");
+            n_failed++;
+        }
+    }
     if (n_tests == 0) {
         LOG("Summary: no tests executed\n");
     } else if (n_failed == 0) {

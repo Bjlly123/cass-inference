@@ -251,6 +251,67 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid_idx::memory_bre
     return mb;
 }
 
+bool llama_memory_hybrid_idx::can_resize_inplace(uint32_t kv_size_new, std::string * why) const {
+    if (!llama_memory_hybrid::can_resize_inplace(kv_size_new, why)) {
+        return false;
+    }
+
+    return mem_idx == nullptr || mem_idx->can_resize_inplace(kv_size_new, why);
+}
+
+int32_t llama_memory_hybrid_idx::resize_inplace(uint32_t kv_size_new, int32_t * fail_budget, std::string * err) {
+    const uint32_t kv_size_old = get_mem_attn()->get_size();
+
+    // an exception is a failure of the cache that threw it, in whatever state it left: the caches report that they cannot put themselves back (-1)
+    int32_t r = -1;
+    try {
+        r = llama_memory_hybrid::resize_inplace(kv_size_new, fail_budget, err);
+    } catch (...) {
+        if (err) {
+            *err = "attention cache: exception";
+        }
+        return -1;
+    }
+    if (r != 1 || mem_idx == nullptr) {
+        return r;
+    }
+
+    // the indexer cache follows; if it fails the attention cache goes back, so that both keep the size they had
+    std::string err_idx;
+    int32_t r_idx = -1;
+    try {
+        r_idx = mem_idx->resize_inplace(kv_size_new, fail_budget, &err_idx);
+    } catch (...) {
+        err_idx = "exception";
+        r_idx = -1;
+    }
+    if (r_idx == 1) {
+        return 1;
+    }
+
+    std::string err_back;
+    int32_t r_back = -1;
+    try {
+        r_back = llama_memory_hybrid::resize_inplace(kv_size_old, nullptr, &err_back);
+    } catch (...) {
+        err_back = "exception";
+    }
+
+    if (err) {
+        *err = "indexer cache: " + err_idx;
+        if (r_back != 1) {
+            *err += "; the attention cache could not be put back (" + err_back + ")";
+        }
+    }
+
+    return (r_idx == 0 && r_back == 1) ? 0 : -1;
+}
+
+size_t llama_memory_hybrid_idx::resize_inplace_extra(uint32_t kv_size_new) const {
+    // the layers are replaced one at a time, in one cache after the other: the largest layer of either
+    return std::max(llama_memory_hybrid::resize_inplace_extra(kv_size_new), mem_idx ? mem_idx->resize_inplace_extra(kv_size_new) : (size_t) 0);
+}
+
 void llama_memory_hybrid_idx::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     llama_memory_hybrid::state_write(io, seq_id, flags);
 

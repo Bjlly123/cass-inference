@@ -395,6 +395,8 @@ private:
     size_t      mem_resize_last_before = 0;    // memory bytes before and after the last resize
     size_t      mem_resize_last_after  = 0;
     size_t      mem_resize_last_copy   = 0;    // host bytes the state took on the way
+    bool        mem_resize_last_inplace = false; // the last resize that worked changed the capacity in place (LLAMA_KV_GROW_INPLACE)
+    size_t      mem_resize_last_peak   = 0;    // estimate of the device memory of the memory module at the peak of that resize, from the tensor sizes
     std::string mem_resize_last_error;
     std::string mem_info_json;
 

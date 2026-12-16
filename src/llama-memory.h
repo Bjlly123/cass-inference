@@ -6,6 +6,7 @@
 #include <map>
 #include <memory>
 #include <functional>
+#include <string>
 #include <vector>
 
 struct llama_ubatch;
@@ -149,6 +150,46 @@ struct llama_memory_i {
     virtual llama_pos seq_pos_max(llama_seq_id seq_id) const = 0;
 
     virtual std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const = 0;
+
+    //
+    // capacity change in place (LLAMA_KV_GROW_INPLACE, see docs/cie/context-resize.md)
+    //
+
+    // true if resize_inplace() can take the capacity of this memory to kv_size_new cells (a growth of a single-stream cache with a buffer for each layer)
+    // if not, why (if given) is set to the reason and the caller uses the rebuild of the whole memory
+    virtual bool can_resize_inplace(uint32_t kv_size_new, std::string * why) const {
+        GGML_UNUSED(kv_size_new);
+        if (why) {
+            *why = "this memory type has no in-place capacity change";
+        }
+        return false;
+    }
+
+    // change the capacity to kv_size_new cells, a layer at a time: the new layer is allocated and filled, then the old layer is freed
+    // 1: done. 0: nothing changed (it was refused, or a layer failed and the layers swapped before it were put back, err says why).
+    // -1: a layer failed and the layers swapped before it could not be put back: the layers have different sizes and the memory must be dropped
+    // fail_budget (test hook, may be null): the number of layer allocations that succeed before one fails, counted down across the caches of the memory
+    // the caller has released everything that points into the buffers (graphs, scheduler) and has applied the pending updates
+    virtual int32_t resize_inplace(uint32_t kv_size_new, int32_t * fail_budget, std::string * err) {
+        GGML_UNUSED(kv_size_new);
+        GGML_UNUSED(fail_budget);
+        if (err) {
+            *err = "this memory type has no in-place capacity change";
+        }
+        return 0;
+    }
+
+    // the number of cells of the memory that resize_inplace() changes (0: none)
+    virtual uint32_t resize_inplace_size() const {
+        return 0;
+    }
+
+    // the largest layer of the memory with kv_size_new cells, K and V (an estimate from the tensor sizes)
+    // at the peak of a growth the memory has its new size and one layer of the old size is still alive: the peak is the new size plus this for the old size
+    virtual size_t resize_inplace_extra(uint32_t kv_size) const {
+        GGML_UNUSED(kv_size);
+        return 0;
+    }
 
     //
     // state write/read

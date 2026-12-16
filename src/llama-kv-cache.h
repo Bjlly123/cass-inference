@@ -148,6 +148,12 @@ public:
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
 
+    // capacity change in place, a layer at a time (LLAMA_KV_GROW_INPLACE), see llama_memory_i
+    bool    can_resize_inplace(uint32_t kv_size_new, std::string * why) const override;
+    int32_t resize_inplace(uint32_t kv_size_new, int32_t * fail_budget, std::string * err) override;
+    size_t  resize_inplace_extra(uint32_t kv_size_new) const override;
+    uint32_t resize_inplace_size() const override;
+
     // state write/load
 
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
@@ -330,7 +336,19 @@ private:
     const llama_swa_type swa_type = LLAMA_SWA_TYPE_NONE;
 
     // ggml contexts for the KV cache along with the allocated backend buffers:
+    // with layer_bufs there is one entry for each element of `layers`, in the same order
     llama_memory_bufs ctxs_bufs;
+
+    // env: LLAMA_KV_GROW_INPLACE (single stream, no shared cells): one ggml context and one buffer for each layer, so that
+    // resize_inplace() can replace the buffer of one layer at a time
+    bool layer_bufs = false;
+
+    // another cache views the cells and the layers of this one (the mirrored caches of the draft contexts): it would be left with freed tensors
+    bool shared_by_other = false;
+
+    // replace the K and V tensors of layer ikv by tensors of kv_size_new cells, copying the cells that both hold
+    // false: the new tensors could not be allocated, the layer is unchanged
+    bool resize_layer(uint32_t ikv, uint32_t kv_size_new, std::string * err);
 
     // the current index from where we start searching for a free slot in the ring buffer of KV cells (see find_slot())
     // note: this is not part of the KV state and it's only used to speed-up the find_slot() method
