@@ -4666,18 +4666,32 @@ struct llama_moe_cache::impl {
             sl.resident = std::move(st.resident);
             snap.layers.push_back(std::move(sl));
         }
+        // LLAMA_MOE_CACHE_PREFILL_FILL=2: the experts of a layer last used before this clock came from the seed file and were never used since
+        // the bookkeeping is allocated only for FILL=2, and BEFORE the seed is applied: if the allocation fails the seed is not applied (nothing is half done);
+        // only stores of values that already exist follow the seed
+        std::vector<int64_t> new_clock;
+        std::vector<std::vector<uint8_t>> new_hit;
+        if (prefill_replace) {
+            new_clock.assign(layers.size(), -1);
+            new_hit.assign(layers.size(), {});
+            for (const auto & sl : snap.layers) {
+                if (sl.il >= 0 && (size_t) sl.il < layers.size() && layers[sl.il].ig >= 0) {
+                    new_hit[sl.il].assign((size_t) groups[layers[sl.il].ig].lru.n_expert, 0);
+                }
+            }
+        }
         const auto r = seed(snap, check);
         if (result != nullptr) {
             *result = r;
         }
-        // LLAMA_MOE_CACHE_PREFILL_FILL=2: the experts of a layer last used before this clock came from the seed file and were never used since
-        seed_clock.assign(layers.size(), -1);
-        seed_hit.assign(layers.size(), {});
-        for (const auto & sl : snap.layers) {
-            if (sl.il >= 0 && (size_t) sl.il < layers.size() && layers[sl.il].ig >= 0) {
-                seed_clock[sl.il] = groups[layers[sl.il].ig].lru.clock[sl.il];
-                seed_hit[sl.il].assign((size_t) groups[layers[sl.il].ig].lru.n_expert, 0);
+        if (prefill_replace) {
+            for (const auto & sl : snap.layers) {
+                if (sl.il >= 0 && (size_t) sl.il < layers.size() && layers[sl.il].ig >= 0) {
+                    new_clock[sl.il] = groups[layers[sl.il].ig].lru.clock[sl.il];
+                }
             }
+            seed_clock = std::move(new_clock);
+            seed_hit   = std::move(new_hit);
         }
         return true;
     }
