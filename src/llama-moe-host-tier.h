@@ -70,11 +70,10 @@ private:
         llama_mem_host::set(this, LLAMA_MEM_HOST_OWNER_EXPERT_TIER, (uint64_t) n_pages*page_size);   // the host ceiling of the process counts it (last: a throw above leaves no ledger entry)
     }
 
+public:
     ~llama_moe_host_tier() {
         llama_mem_host::set(this, LLAMA_MEM_HOST_OWNER_EXPERT_TIER, 0); // the slab itself is freed by mem_owner
     }
-
-public:
 
     llama_moe_host_tier(const llama_moe_host_tier &) = delete;
     llama_moe_host_tier & operator=(const llama_moe_host_tier &) = delete;
