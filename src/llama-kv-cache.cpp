@@ -1427,6 +1427,24 @@ int32_t llama_kv_cache::relocate(bool to_host, const std::vector<int32_t> & ids,
                 blk /= 2;
             }
             tier_verify_blk = blk;
+
+            // the scratch is reserved in the host ledger before any layer moves (it is part of the entry of this cache until the call ends, when the ledger is set to what the cache holds): without the room for the least chunk the verified move is refused
+            const char * env_verify = getenv("LLAMA_KV_RELOCATE_VERIFY");
+            if (env_verify != nullptr && atoi(env_verify) != 0) {
+                const auto want = [&](size_t b) { return (uint64_t) std::min<size_t>(SIZE_MAX / 2, after) + 2 * (uint64_t) b; };
+                bool reserved = llama_mem_host::try_reserve(this, LLAMA_MEM_HOST_OWNER_KV, want(tier_verify_blk));
+                if (!reserved && tier_verify_blk > 4096) {
+                    tier_verify_blk = 4096;
+                    reserved = llama_mem_host::try_reserve(this, LLAMA_MEM_HOST_OWNER_KV, want(tier_verify_blk));
+                }
+                if (!reserved) {
+                    if (err) {
+                        *err = "the host memory budget (LLAMA_MEM_HOST_BUDGET_MIB) leaves no room for the scratch of the verification (LLAMA_KV_RELOCATE_VERIFY), the move is refused";
+                    }
+                    LLAMA_LOG_ERROR("%s: refused: %s\n", __func__, "no host memory budget for the scratch of the verification");
+                    return -1;
+                }
+            }
         }
 
         if (before_first_move) {

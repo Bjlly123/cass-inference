@@ -535,6 +535,24 @@ static void test_model(const std::string & dir, const cfg_t & cfg) {
             CHECK(llama_graph_reserve(t.get(), 1, 1, 1) == nullptr);
             CHECK(llama_kv_tier_host_bytes(t.get()) > 0);
             {
+                // a refused llama_opt_init leaves no optimizer: the epoch that follows is a logged no-op, not an assertion
+                llama_opt_params op = {};
+                op.n_ctx_train      = 0;
+                op.param_filter     = llama_opt_param_filter_all;
+                op.get_opt_pars     = ggml_opt_get_default_optimizer_params;
+                op.optimizer_type   = GGML_OPT_OPTIMIZER_TYPE_ADAMW;
+                llama_opt_init(t.get(), model.get(), op);
+                const uint32_t nc = llama_n_ctx(t.get());
+                ggml_opt_dataset_t ds = ggml_opt_dataset_init(GGML_TYPE_I32, GGML_TYPE_I32, nc, nc, 1, 1);
+                ggml_opt_result_t  rt = ggml_opt_result_init();
+                ggml_opt_result_t  re = ggml_opt_result_init();
+                llama_opt_epoch(t.get(), ds, rt, re, 1, nullptr, nullptr);
+                ggml_opt_result_free(rt);
+                ggml_opt_result_free(re);
+                ggml_opt_dataset_free(ds);
+                CHECK(llama_kv_tier_host_bytes(t.get()) > 0);   // still parked, nothing was touched
+            }
+            {
                 // the string of one context stays valid and unchanged while another context is asked (the target and the draft of the server)
                 const char * a = llama_kv_tier_info(t.get());
                 const std::string a_copy = a;

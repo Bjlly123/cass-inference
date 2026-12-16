@@ -34,7 +34,9 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
+#include <thread>
 #include <string>
 #include <unordered_map>
 
@@ -653,9 +655,26 @@ llama_context::llama_context(
 
 }
 
+// the copies of llama_kv_tier_info: one for each context and calling thread, they leave with their context
+static std::mutex kv_tier_info_mutex;
+static std::map<std::pair<const llama_context *, std::thread::id>, std::string> kv_tier_info_copies;
+
+static void kv_tier_info_forget(const llama_context * ctx) noexcept {
+    try {
+        std::lock_guard<std::mutex> lock(kv_tier_info_mutex);
+        auto it = kv_tier_info_copies.lower_bound({ ctx, std::thread::id() });
+        while (it != kv_tier_info_copies.end() && it->first.first == ctx) {
+            it = kv_tier_info_copies.erase(it);
+        }
+    } catch (...) {
+    }
+}
+
 llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
+
+    kv_tier_info_forget(this);
 
     // the MoE cache reads its counters from the devices
     moe_cache.reset();
@@ -826,7 +845,10 @@ void llama_context::sched_reserve() {
             kv_tier_publish();   // the published state follows the flag
         }
     } catch (...) {
-        sched_need_reserve = true;
+        // only a reservation that follows a KV relocation is retried: any other keeps the state that the baseline leaves (the flag is cleared when the reservation starts)
+        if (kv_tier_reserve_pending) {
+            sched_need_reserve = true;
+        }
         throw;
     }
 }
@@ -5478,9 +5500,9 @@ void llama_context::kv_tier_sync() noexcept {
 
 const char * llama_context::kv_tier_info() {
     // a copy for each thread and context: the HTTP threads of the server read it while the decoding thread publishes, and the string of the target stays valid while the draft is asked
-    static thread_local std::map<const llama_context *, std::string> copies;
     try {
-        std::string & s = copies[this];
+        std::lock_guard<std::mutex> lock_copies(kv_tier_info_mutex);
+        std::string & s = kv_tier_info_copies[{ this, std::this_thread::get_id() }];
         std::lock_guard<std::mutex> lock(kv_tier_mutex);
         s = kv_tier_pub.empty() ? std::string("{\"enabled\":false}") : kv_tier_pub;
         return s.c_str();
@@ -5929,6 +5951,11 @@ void llama_context::opt_epoch(
     const uint32_t n_ctx    = this->n_ctx();
     const uint32_t n_batch  = std::min(cparams.n_batch,  n_ctx);
     const uint32_t n_ubatch = std::min(cparams.n_ubatch, n_batch);
+    if (!opt_ctx) {
+        LLAMA_LOG_ERROR("%s: the optimizer is not initialized (llama_opt_init was refused or not called): nothing was done\n", __func__);
+        return;
+    }
+
     const  int64_t ndata    = ggml_opt_dataset_ndata(dataset);
 
     GGML_ASSERT(idata_split >= 0);
