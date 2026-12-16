@@ -882,6 +882,8 @@ struct moe_cache_reader {
                     prof->n_direct++;
                     prof->n_ssd_reads++;
                     prof->bytes_ssd_read += p.size;
+                    prof->read_used += p.n;
+                    prof->read_padding_align += p.size - p.n;
                 }
             } else {
                 ggml_backend_tensor_set_async(backend, p.dst, p.src, p.dst_offs, p.n);
@@ -935,6 +937,7 @@ struct moe_cache_readahead {
         size_t n_done  = 0;
         size_t planned = 0;                  // bytes of the extents
         size_t used    = 0;                  // of which uploaded
+        size_t cancelled = 0;                // aligned bytes of the pieces that were dropped before a thread took them (with the mutex)
         bool   queued  = false;              // has pieces that no thread has taken
         bool   issued  = false;              // an upload from the arena was issued since the job started
         bool   ev_rec  = false;              // ev was recorded after the uploads
@@ -1132,6 +1135,7 @@ struct moe_cache_readahead {
             j.pieces.clear();
             j.planned = 0;
             j.used    = 0;
+            j.cancelled = 0;
             j.n_taken = 0;
             j.n_done  = 0;
             j.issued  = false;
@@ -1792,6 +1796,7 @@ struct moe_cache_readahead {
                 queue.erase(std::find(queue.begin(), queue.end(), &j));
                 for (size_t i = j.n_taken; i < j.pieces.size(); ++i) {
                     j.state[i] = 2;
+                    j.cancelled += j.pieces[i].size;
                 }
                 j.n_done += j.pieces.size() - j.n_taken;
                 j.n_taken = j.pieces.size();
@@ -1814,6 +1819,7 @@ struct moe_cache_readahead {
                 queue.erase(std::find(queue.begin(), queue.end(), &j));
                 for (size_t i = j.n_taken; i < j.pieces.size(); ++i) {
                     j.state[i] = 2;
+                    j.cancelled += j.pieces[i].size;
                 }
                 j.n_done += j.pieces.size() - j.n_taken;
                 j.n_taken = j.pieces.size();
@@ -1829,12 +1835,33 @@ struct moe_cache_readahead {
         }
         j.unfenced = false;
         if (prof) {
-            for (size_t i = 0; i < j.pieces.size() && i < j.state.size(); ++i) {
-                if (j.state[i] == 1) {
+            // the aligned bytes of the pieces that were read, split into the bytes of the extents and the bytes that the alignment added (the skew before the
+            // first byte of an extent, the round-up after its last); what the callbacks uploaded from the job is read_used, the rest of the extent bytes was read for nothing
+            size_t extent_read = 0;
+            size_t padding     = 0;
+            for (size_t ri = 0; ri < j.runs.size(); ++ri) {
+                const run & rn = j.runs[ri];
+                const size_t p_end = ri + 1 < j.runs.size() ? j.runs[ri + 1].piece0 : j.pieces.size();
+                for (size_t i = rn.piece0; i < p_end && i < j.state.size(); ++i) {
+                    if (j.state[i] != 1) {
+                        continue;
+                    }
+                    const size_t sz = j.pieces[i].size;
+                    const size_t lo = (i - rn.piece0)*moe_cache_reader::slot_size; // of the piece in the aligned read of the run
+                    const size_t a  = std::max(lo, rn.skew);
+                    const size_t b  = std::min(lo + sz, rn.skew + rn.len);
+                    const size_t ov = b > a ? b - a : 0;
+                    extent_read += ov;
+                    padding     += sz - ov;
                     prof->n_ssd_reads++;
-                    prof->bytes_ssd_read += j.pieces[i].size;
+                    prof->bytes_ssd_read += sz;
                 }
             }
+            const size_t used = std::min(j.used, extent_read);
+            prof->read_used += used;
+            prof->read_unused_readahead += extent_read - used;
+            prof->read_padding_align += padding;
+            prof->read_cancelled += j.cancelled;
             prof->bytes_ra_planned += j.planned;
             prof->bytes_ra_used    += j.used;
             prof->n_ra_jobs++;
@@ -4187,6 +4214,7 @@ struct llama_moe_cache::impl {
     llama_moe_stats get_stats() const {
         llama_moe_stats s = tele;
         s.decode.add_profile(decode_prof);
+        s.seed.add_profile(seed_prof);
         s.prompt.fill_slots = pf_total.experts + pf_graph.experts - std::min(pf_total.experts + pf_graph.experts, tele_fill_experts);
         s.prompt.fill_bytes = pf_total.bytes   + pf_graph.bytes   - std::min(pf_total.bytes   + pf_graph.bytes,   tele_fill_bytes);
         s.has_cache = true;
@@ -4196,6 +4224,7 @@ struct llama_moe_cache::impl {
     void stats_reset() {
         tele = llama_moe_stats();
         decode_prof.reset();
+        seed_prof.reset();
         prof.reset();
         tele_cb_hits = 0;
         tele_fill_experts = pf_total.experts + pf_graph.experts;

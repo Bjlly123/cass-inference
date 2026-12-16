@@ -47,6 +47,11 @@ struct llama_moe_prefill_profile {
     size_t  bytes_tr_wasted = 0; // of these, never copied out (speculative reads of the next layer that the batch did not select, or a tensor that did not use them)
     int64_t us_tr_wait      = 0; // the copy callback waiting for the uploader to finish issuing a segment
     bool    transit         = false; // the upload stream is on (kept by reset)
+    // the read dispositions: every aligned byte counted in bytes_ssd_read is exactly one of read_used, read_padding_align or read_unused_readahead
+    size_t  read_used       = 0; // read and uploaded to the device (foreground reads, read-ahead extents that were uploaded)
+    size_t  read_padding_align = 0; // read to satisfy the alignment of the direct I/O (skew before the first byte, round-up after the last), never uploaded
+    size_t  read_unused_readahead = 0; // read ahead (extent bytes) and never uploaded: speculative or a released job, the pad of an extent, a range the callback did not take
+    size_t  read_cancelled  = 0; // planned read-ahead bytes that no thread read (the job was released or the graph ended first): NOT in bytes_ssd_read
 
     void reset() { const bool t = transit; *this = llama_moe_prefill_profile(); transit = t; }
 };
@@ -75,6 +80,8 @@ struct llama_moe_phase_stats {
     uint64_t n_ra_jobs = 0, n_ra_late = 0;
     // the upload stream (LLAMA_MOE_UPLOAD_STREAM): bytes copied out of the transit buffer on the device, uploaded to it, and of those never copied out
     uint64_t bytes_transit = 0, bytes_tr_up = 0, bytes_tr_wasted = 0;
+    // the dispositions of the bytes read from the SSD, see llama_moe_prefill_profile: ssd_read_bytes = read_used + read_padding_align + read_unused_readahead
+    uint64_t read_used = 0, read_padding_align = 0, read_unused_readahead = 0, read_cancelled = 0;
 
     // microseconds, only what the copy callbacks measure, not the whole time of the phase
     int64_t us_gap = 0;        // between callbacks: what the device computes plus what the scheduler waits for
@@ -100,6 +107,8 @@ struct llama_moe_phase_stats {
         n_ra_late += p.n_ra_late;
         bytes_transit += p.bytes_transit; bytes_tr_up += p.bytes_tr_up; bytes_tr_wasted += p.bytes_tr_wasted;
         us_tr_wait += p.us_tr_wait;
+        read_used += p.read_used; read_padding_align += p.read_padding_align;
+        read_unused_readahead += p.read_unused_readahead; read_cancelled += p.read_cancelled;
         us_gap += p.us_gap;
         us_read_wait += p.us_read_wait;
         us_slot_wait += p.us_slot_wait;
@@ -148,6 +157,8 @@ struct llama_moe_phase_stats {
         n_ssd_reads += o.n_ssd_reads; bytes_ssd_read += o.bytes_ssd_read;
         bytes_ra_planned += o.bytes_ra_planned; bytes_ra_used += o.bytes_ra_used; n_ra_jobs += o.n_ra_jobs; n_ra_late += o.n_ra_late;
         bytes_transit += o.bytes_transit; bytes_tr_up += o.bytes_tr_up; bytes_tr_wasted += o.bytes_tr_wasted; us_tr_wait += o.us_tr_wait;
+        read_used += o.read_used; read_padding_align += o.read_padding_align;
+        read_unused_readahead += o.read_unused_readahead; read_cancelled += o.read_cancelled;
         us_gap += o.us_gap; us_read_wait += o.us_read_wait; us_slot_wait += o.us_slot_wait; us_stage_wait += o.us_stage_wait;
         const size_t n = std::min(o.layer_hits.size(), o.layer_misses.size());
         if (!fit_layers(n)) {
@@ -163,6 +174,7 @@ struct llama_moe_phase_stats {
 struct llama_moe_stats {
     llama_moe_phase_stats prompt;
     llama_moe_phase_stats decode;
+    llama_moe_phase_stats seed;   // the reads and uploads of seeding a cache (a resize or a seed file): only the transfer counters are used
     uint64_t n_cache_resizes = 0; // expert-cache resizes of the context (llama_moe_cache_resize), set by the context
     uint64_t n_ctx_resizes   = 0; // context-capacity resizes (llama_context_resize_ctx), set by the context
     bool     has_cache = false;   // a cache exists, otherwise the counters are those of the caches that were released
@@ -170,6 +182,7 @@ struct llama_moe_stats {
     void add(const llama_moe_stats & o) {
         prompt.add(o.prompt);
         decode.add(o.decode);
+        seed.add(o.seed);
     }
 };
 
@@ -238,6 +251,27 @@ inline void llama_moe_stats_phase_json(std::string & json, const llama_moe_phase
     }
 }
 
+// the key "reads": what became of the bytes that were read from the SSD, per phase (the seed is the re-upload of a resized or seeded cache)
+// ssd_read_bytes = read_used + read_padding_align + read_unused_readahead; read_cancelled is planned and never read, so it is not part of ssd_read_bytes
+inline void llama_moe_stats_reads_json(std::string & json, const llama_moe_stats & s) {
+    auto phase = [&](const char * name, const llama_moe_phase_stats & p) {
+        json += std::string("\"") + name + "\":{";
+        json += "\"ssd_read_bytes\":" + std::to_string(p.bytes_ssd_read);
+        json += ",\"read_used\":" + std::to_string(p.read_used);
+        json += ",\"read_unused_readahead\":" + std::to_string(p.read_unused_readahead);
+        json += ",\"read_padding_align\":" + std::to_string(p.read_padding_align);
+        json += ",\"read_cancelled\":" + std::to_string(p.read_cancelled);
+        json += "}";
+    };
+    json += ",\"reads\":{";
+    phase("prompt", s.prompt);
+    json += ",";
+    phase("decode", s.decode);
+    json += ",";
+    phase("seed", s.seed);
+    json += "}";
+}
+
 inline std::string llama_moe_stats_json(const llama_moe_stats & s) {
     std::string json = "{\"cache\":";
     json += s.has_cache ? "true" : "false";
@@ -247,6 +281,8 @@ inline std::string llama_moe_stats_json(const llama_moe_stats & s) {
     llama_moe_stats_phase_json(json, s.prompt);
     json += "},\"decode\":{";
     llama_moe_stats_phase_json(json, s.decode);
-    json += "}}";
+    json += "}";
+    llama_moe_stats_reads_json(json, s);
+    json += "}";
     return json;
 }
