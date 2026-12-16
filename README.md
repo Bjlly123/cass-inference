@@ -26,6 +26,7 @@ Experimental features added in `v0.3.0-alpha.1` (all opt-in and off by default; 
 
 - [docs/cie/prefill-readahead.md](docs/cie/prefill-readahead.md): read-ahead of the experts of large batches, and the prefill profile.
 - [docs/cie/prefill-cache-fill.md](docs/cie/prefill-cache-fill.md): fill the expert cache after a long prompt.
+- [docs/cie/telemetry.md](docs/cie/telemetry.md): cumulative expert-cache and transfer counters (`GET /moe-cache` `stats`).
 - [docs/cie/context-resize.md](docs/cie/context-resize.md): resize the context capacity of a live server.
 - [docs/cie/performance-configuration.md](docs/cie/performance-configuration.md): measured runtime settings for speed on one AMD GPU (graphs off, a larger expert cache).
 

@@ -13,6 +13,8 @@
 #include "ggml-opt.h"
 
 #include <array>
+#include <mutex>
+#include <string>
 #include <map>
 #include <vector>
 
@@ -63,6 +65,12 @@ struct llama_context {
     // rebuild the MoE cache at a new size on the live context, see llama_moe_cache_resize
     int32_t moe_cache_resize(size_t size);
     const char * moe_cache_info();
+
+    // cumulative counters of the MoE cache and of the expert transfers, see llama_moe_stats and docs/cie/telemetry.md
+    // moe_stats and moe_stats_reset: between decodes, on the thread that decodes; moe_stats_info: any thread, the copy made after the last graph, as JSON valid until its next call
+    llama_moe_stats moe_stats() const;
+    void moe_stats_reset();
+    const char * moe_stats_info();
 
     // rebuild the memory module (KV cache, recurrent state, indexer cache) at a new capacity on the live context, keeping what is in it, see llama_context_resize_ctx
     int32_t memory_resize(uint32_t n_ctx_new, bool dry_run);
@@ -363,6 +371,13 @@ private:
     // what a resize keeps of the cache it releases (identities and statistics, not bytes), kept across a resize to no cache for the next one, see moe_cache_resize
     std::unique_ptr<llama_moe_cache_snapshot> moe_keep;
     bool    moe_cache_capable = false; // created with a MoE cache: the graph and scheduler settings were decided for it
+    llama_moe_stats moe_stats_base;    // the counters of the caches that a resize released
+    llama_moe_stats moe_stats_pub;     // copy of moe_stats() after the last graph, for the other threads
+    std::mutex      moe_stats_mutex;   // of moe_stats_pub
+    std::string     moe_stats_json;
+    void moe_stats_release() noexcept;
+    void moe_stats_publish() noexcept;
+
     int64_t moe_resizes = 0;           // successful run-time resizes
     int64_t moe_resize_fails = 0;
     int64_t moe_resize_last_us = 0;

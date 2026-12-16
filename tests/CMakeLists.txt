@@ -380,6 +380,10 @@ llama_build_and_test(test-moe-cache-ops.cpp LINK ggml)
 llama_build_and_test(test-moe-resize.cpp ${PROJECT_SOURCE_DIR}/src/llama-moe-resize.cpp LABEL behavior LINK ggml)
 target_include_directories(test-moe-resize PRIVATE ${PROJECT_SOURCE_DIR}/src)
 
+# the cumulative counters of the MoE expert cache and of the expert transfers (header only)
+llama_build_and_test(test-moe-stats.cpp LABEL behavior LINK ggml)
+target_include_directories(test-moe-stats PRIVATE ${PROJECT_SOURCE_DIR}/src)
+
 # the sizes and the decision of the run-time resize of the context capacity (header only)
 llama_build_and_test(test-ctx-resize.cpp LABEL behavior LINK ggml)
 target_include_directories(test-ctx-resize PRIVATE ${PROJECT_SOURCE_DIR}/src)

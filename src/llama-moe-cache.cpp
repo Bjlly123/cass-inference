@@ -71,6 +71,7 @@ struct moe_cache_lru {
     int32_t tail[n_class];
     std::vector<int8_t>  list_of; // [n_slots] class list of the slot
     int32_t n_filled = 0;         // slots that hold an expert
+    uint64_t n_evict = 0;         // cached experts replaced by a miss, for the statistics
 
     std::vector<float>   crf;      // [n_layer*n_expert]
     std::vector<int64_t> last_use; // [n_layer*n_expert] layer clock at the last use, -1 if not used
@@ -346,6 +347,7 @@ struct moe_cache_lru {
             const int32_t s = victim(il);
             if (key_of[s] >= 0) {
                 slot_map[key_layer(key_of[s])][key_expert(key_of[s])] = empty;
+                n_evict++;
             } else {
                 n_filled++;
             }
@@ -761,6 +763,7 @@ struct moe_cache_reader {
                 ggml_backend_tensor_set_async(backend, r.dst, r.src, r.offs, r.size);
                 if (pf) {
                     prof->bytes_mmap += r.size;
+                    prof->n_mmap++;
                 }
             }
             return;
@@ -775,6 +778,7 @@ struct moe_cache_reader {
                 ggml_backend_tensor_set_async(backend, r.dst, r.src, r.offs, r.size);
                 if (pf) {
                     prof->bytes_mmap += r.size;
+                    prof->n_mmap++;
                 }
                 continue;
             }
@@ -850,11 +854,15 @@ struct moe_cache_reader {
                 bytes += p.n;
                 if (pf) {
                     prof->bytes_direct += p.n;
+                    prof->n_direct++;
+                    prof->n_ssd_reads++;
+                    prof->bytes_ssd_read += p.size;
                 }
             } else {
                 ggml_backend_tensor_set_async(backend, p.dst, p.src, p.dst_offs, p.n);
                 if (pf) {
                     prof->bytes_mmap += p.n;
+                    prof->n_mmap++;
                 }
             }
         }
@@ -1102,6 +1110,7 @@ struct moe_cache_readahead {
                 ggml_backend_tensor_set_async(be, r.dst, r.src, r.offs, r.size);
                 if (prof) {
                     prof->bytes_mmap += r.size;
+                    prof->n_mmap++;
                 }
                 return true;
             }
@@ -1157,6 +1166,7 @@ struct moe_cache_readahead {
                 ggml_backend_tensor_set_async(be, r.dst, r.src, r.offs, r.size);
                 if (prof) {
                     prof->bytes_mmap += r.size;
+                    prof->n_mmap++;
                 }
                 return true;
             }
@@ -1167,6 +1177,7 @@ struct moe_cache_readahead {
         j.unfenced = true;
         if (prof) {
             prof->bytes_staged += r.size;
+            prof->n_staged++;
         }
         return true;
     }
@@ -1228,6 +1239,12 @@ struct moe_cache_readahead {
         }
         j.unfenced = false;
         if (prof) {
+            for (size_t i = 0; i < j.pieces.size() && i < j.state.size(); ++i) {
+                if (j.state[i] == 1) {
+                    prof->n_ssd_reads++;
+                    prof->bytes_ssd_read += j.pieces[i].size;
+                }
+            }
             prof->bytes_ra_planned += j.planned;
             prof->bytes_ra_used    += j.used;
             prof->n_ra_jobs++;
@@ -1445,6 +1462,8 @@ struct llama_moe_cache::impl {
             bool    host_newer = true;  // the host changed the cache since the last upload
             bool    dev_newer  = false; // the graphs since the last download may have changed the cache on the device
             int64_t counts[2]  = {};    // hits and misses of the device at the last download
+            int64_t tele_counts[2] = {}; // the same at the last time the statistics took them (a download or stats_refresh_device)
+            int32_t tele_filled = 0;     // slots that hold an expert at that time, or when the host last uploaded its state
         } dev;
     };
 
@@ -1534,8 +1553,31 @@ struct llama_moe_cache::impl {
     moe_cache_pins pins;
 
     // LLAMA_MOE_PREFILL_PROFILE: counters of the large ubatch being copied
+    // always collected, the large ubatch being copied: folded into tele.prompt after each graph (stats_end_graph)
     llama_moe_prefill_profile prof;
-    bool prof_on = false;
+    bool prof_on = false; // LLAMA_MOE_PREFILL_PROFILE: also logged
+
+    // cumulative counters, see llama_moe_stats; the decode phase takes the transfer counters of decode_prof, the reader and the slot uploads count into it
+    llama_moe_stats tele;
+    llama_moe_prefill_profile decode_prof;
+    llama_moe_prefill_profile seed_prof; // the uploads of a seed are not transfers of a prompt or of the decode: their counters go here, nobody reads them
+    struct seed_scope {
+        impl & c;
+        llama_moe_prefill_profile * old;
+        explicit seed_scope(impl & c) : c(c), old(c.reader ? c.reader->prof : nullptr) {
+            if (c.reader) {
+                c.reader->prof = &c.seed_prof;
+            }
+        }
+        ~seed_scope() {
+            if (c.reader) {
+                c.reader->prof = old;
+            }
+        }
+    };
+    llama_moe_prefill_profile * fill_prof = nullptr; // counts the uploads of upload_fills that do not go through the reader, set while the slot path runs
+    uint64_t tele_cb_hits = 0; // experts copied from the cache by the current copy callback, see stats_prompt_tensor
+    size_t   tele_fill_experts = 0, tele_fill_bytes = 0; // pf_total + pf_graph at the last reset
 
     // LLAMA_MOE_PREFILL_READAHEAD: 0 = off, 1 = read ahead the other tensors of the layer, 2 = also the first tensor of the next layer
     // after the reader: it uses the files of the reader
@@ -2196,9 +2238,53 @@ struct llama_moe_cache::impl {
             ggml_backend_tensor_set(g.dev.last_use, lru.last_use.data(), 0, ggml_nbytes(g.dev.last_use));
             ggml_backend_tensor_set(g.dev.clock,    lru.clock.data(),    0, lru.clock.size()*sizeof(int64_t));
 
+            g.dev.tele_filled = lru.n_filled; // what the host filled is not an eviction of the device
             g.dev.host_newer = false;
         }
         g.dev.dev_newer = true;
+    }
+
+    // the statistics of the lookups that the device made within the graphs since the last time: hits, misses and evictions
+    // the device reads the missing experts from host memory, and every miss fills a slot that is empty (n_filled grows) or evicts an expert
+    void tele_dev(group & g, const int64_t counts[2], int32_t n_filled, size_t expert_bytes) {
+        const int64_t n_hit  = std::max<int64_t>(0, counts[0] - g.dev.tele_counts[0]);
+        const int64_t n_miss = std::max<int64_t>(0, counts[1] - g.dev.tele_counts[1]);
+        const int64_t n_new  = std::max<int64_t>(0, (int64_t) n_filled - g.dev.tele_filled);
+        tele.decode.hits       += (uint64_t) n_hit;
+        tele.decode.misses     += (uint64_t) n_miss;
+        tele.decode.evictions  += (uint64_t) std::max<int64_t>(0, n_miss - n_new);
+        tele.decode.n_mmap     += (uint64_t) n_miss;
+        tele.decode.bytes_mmap += (uint64_t) n_miss*expert_bytes;
+        g.dev.tele_counts[0] = counts[0];
+        g.dev.tele_counts[1] = counts[1];
+        g.dev.tele_filled    = n_filled;
+    }
+
+    // the lookups within the graphs only reach the host in download(), which runs when a graph that does not look up on the device follows (or a snapshot):
+    // during a generation the statistics would stand still. This reads the counters of the device (two small reads, the device is idle: call it after the
+    // synchronization that follows a decode) and takes what is new, without changing the lookup state
+    void stats_refresh_device() {
+        for (group & g : groups) {
+            if (!g.dev.ok || !g.dev.dev_newer || g.dev.clock == nullptr) {
+                continue;
+            }
+            int64_t counts[2];
+            ggml_backend_tensor_get(g.dev.clock, counts, g.lru.clock.size()*sizeof(int64_t), sizeof(counts));
+            if (counts[0] == g.dev.tele_counts[0] && counts[1] == g.dev.tele_counts[1]) {
+                continue;
+            }
+            // n_filled follows the lists in the lru tensor, see upload()
+            int32_t n_filled = g.dev.tele_filled;
+            const size_t offs = ((size_t) 4*g.n_slots + 2*moe_cache_lru::n_class)*sizeof(int32_t);
+            if (offs + sizeof(int32_t) <= ggml_nbytes(g.dev.lru)) {
+                ggml_backend_tensor_get(g.dev.lru, &n_filled, offs, sizeof(n_filled));
+            }
+            size_t expert_bytes = 0;
+            for (const ggml_tensor * t : g.ref) {
+                expert_bytes += t->nb[2];
+            }
+            tele_dev(g, counts, n_filled, expert_bytes);
+        }
     }
 
     // copy the state of the cache of group g from the device to the host, if the device changed it
@@ -2248,6 +2334,7 @@ struct llama_moe_cache::impl {
         stats_small.hits   += counts[0] - g.dev.counts[0];
         stats_small.misses += counts[1] - g.dev.counts[1];
         stats_small.bytes  += (counts[1] - g.dev.counts[1])*expert_bytes;
+        tele_dev(g, counts, lru.n_filled, expert_bytes);
         g.dev.counts[0] = counts[0];
         g.dev.counts[1] = counts[1];
         g.dev.dev_newer = false;
@@ -2384,9 +2471,10 @@ struct llama_moe_cache::impl {
 
         stats_copy.hits  += n;
         stats_copy.bytes += ggml_nbytes(src_view);
-        if (prof_on) {
-            prof.bytes_d2d += ggml_nbytes(src_view);
-        }
+        prof.bytes_d2d += ggml_nbytes(src_view);
+        prof.n_d2d++;
+        tele_cb_hits += n;
+        tele.prompt.add_layer(b.il, n, 0);
 
         return n;
     }
@@ -2395,7 +2483,7 @@ struct llama_moe_cache::impl {
     void setup_prefill_env() {
         const char * env_prof = getenv("LLAMA_MOE_PREFILL_PROFILE");
         prof_on = env_prof != nullptr && atoi(env_prof) != 0;
-        if (reader && prof_on) {
+        if (reader) {
             reader->prof = &prof;
         }
 
@@ -2449,7 +2537,7 @@ struct llama_moe_cache::impl {
             ra.reset();
             return;
         }
-        ra->prof = prof_on ? &prof : nullptr;
+        ra->prof = &prof;
         const char * env_verify = getenv("LLAMA_MOE_PREFILL_READAHEAD_VERIFY");
         ra->verify = env_verify != nullptr && atoi(env_verify) != 0;
         reader->staged = [this](ggml_backend_t be, const moe_cache_reader::range & r) {
@@ -2968,6 +3056,10 @@ struct llama_moe_cache::impl {
                     uploads.push_back({ bank, fl[i].slot*expert_size, src, n*expert_size });
                 } else {
                     ggml_backend_tensor_set_async(backend, bank, src, fl[i].slot*expert_size, n*expert_size);
+                    if (fill_prof != nullptr) {
+                        fill_prof->bytes_mmap += n*expert_size;
+                        fill_prof->n_mmap++;
+                    }
                 }
                 bytes += n*expert_size;
                 for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
@@ -3040,6 +3132,7 @@ struct llama_moe_cache::impl {
     // everything in the file is checked before the cache is touched: the format, the identity, that each layer is a cached layer of this model and each expert
     // exists in it; the statistics are made here from the rank (see llama_moe_seed_synthesize), none are read
     bool load_seed(const uint8_t * data, size_t size, bool check, std::string & error, llama_moe_cache_seed_result * result) {
+        seed_scope seed_prof_scope(*this);
         std::vector<uint32_t> n_expert_of(layers.size(), 0); // 0 = the layer is not a cached layer
         uint32_t max_expert = 0;
         for (const group & g : groups) {
@@ -3138,6 +3231,7 @@ struct llama_moe_cache::impl {
     // the order is: prepare everything that allocates, upload, wait for the devices, commit the lookup state (no allocation); a failure after the
     // prepare waits for the devices and empties ALL groups, so the cache is either fully seeded or empty, and the caller can free it
     llama_moe_cache_seed_result seed(const llama_moe_cache_snapshot & snap, bool check) {
+        seed_scope seed_prof_scope(*this);
         llama_moe_cache_seed_result res;
         const int64_t t0 = ggml_time_us();
 
@@ -3349,6 +3443,7 @@ struct llama_moe_cache::impl {
             return (size_t) (acc >> 16);
         };
         size_t n_hit = 0;
+        const uint64_t ev0 = g.lru.n_evict;
         if (!g.lru.plan(il, ids.data(), ids.size(), n_tokens, n_used, n_zero, n_cpu, fills, cpu, n_hit)) {
             GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
         }
@@ -3364,8 +3459,29 @@ struct llama_moe_cache::impl {
             }
         }
 
-        // upload the missing experts
-        const size_t bytes = upload_fills(backend, g, l, fills);
+        // upload the missing experts: the transfers of the slot path count into decode_prof
+        size_t bytes = 0;
+        {
+            struct decode_scope {
+                impl & c;
+                explicit decode_scope(impl & c) : c(c) {
+                    if (c.reader) {
+                        c.reader->prof = &c.decode_prof;
+                    }
+                    c.fill_prof = &c.decode_prof;
+                }
+                ~decode_scope() {
+                    if (c.reader) {
+                        c.reader->prof = &c.prof;
+                    }
+                    c.fill_prof = nullptr;
+                }
+            } scope(*this);
+            bytes = upload_fills(backend, g, l, fills);
+        }
+        tele.decode.add_layer(il, n_hit, fills.size() + cpu.size());
+        tele.decode.cpu_misses += cpu.size();
+        tele.decode.evictions  += g.lru.n_evict - ev0;
 
         stats & st = ids.size() <= (size_t) 8*n_expert_used ? stats_small : stats_large;
         st.hits   += n_hit;
@@ -3377,6 +3493,42 @@ struct llama_moe_cache::impl {
         ggml_backend_tensor_set_async(backend, dst, l.slot_map->data, 0, ggml_nbytes(l.slot_map));
 
         return true;
+    }
+
+    // the experts that the tensor w needs and that were not copied from the cache since the previous call
+    void stats_prompt_tensor(const ggml_tensor * w, const std::vector<bool> & used) {
+        const uint64_t hits = tele_cb_hits;
+        tele_cb_hits = 0;
+        const auto it = bindings.find(w);
+        if (it == bindings.end()) {
+            return;
+        }
+        const uint64_t n_used = (uint64_t) std::count(used.begin(), used.end(), true);
+        tele.prompt.add_layer(it->second.il, 0, n_used > hits ? n_used - hits : 0);
+    }
+
+    void stats_end_graph() {
+        tele.prompt.add_profile(prof);
+        prof.reset();
+        tele_cb_hits = 0;
+    }
+
+    llama_moe_stats get_stats() const {
+        llama_moe_stats s = tele;
+        s.decode.add_profile(decode_prof);
+        s.prompt.fill_slots = pf_total.experts + pf_graph.experts - std::min(pf_total.experts + pf_graph.experts, tele_fill_experts);
+        s.prompt.fill_bytes = pf_total.bytes   + pf_graph.bytes   - std::min(pf_total.bytes   + pf_graph.bytes,   tele_fill_bytes);
+        s.has_cache = true;
+        return s;
+    }
+
+    void stats_reset() {
+        tele = llama_moe_stats();
+        decode_prof.reset();
+        prof.reset();
+        tele_cb_hits = 0;
+        tele_fill_experts = pf_total.experts + pf_graph.experts;
+        tele_fill_bytes   = pf_total.bytes   + pf_graph.bytes;
     }
 
     void log_stats() const {
@@ -3626,7 +3778,31 @@ void llama_moe_cache::readahead_cancel() noexcept {
 }
 
 llama_moe_prefill_profile * llama_moe_cache::prefill_profile() {
-    return pimpl->prof_on ? &pimpl->prof : nullptr;
+    return &pimpl->prof;
+}
+
+bool llama_moe_cache::prefill_profile_log() const {
+    return pimpl->prof_on;
+}
+
+void llama_moe_cache::stats_prompt_tensor(const ggml_tensor * w, const std::vector<bool> & used) {
+    pimpl->stats_prompt_tensor(w, used);
+}
+
+void llama_moe_cache::stats_end_graph() {
+    pimpl->stats_end_graph();
+}
+
+llama_moe_stats llama_moe_cache::stats() const {
+    return pimpl->get_stats();
+}
+
+void llama_moe_cache::stats_reset() {
+    pimpl->stats_reset();
+}
+
+void llama_moe_cache::stats_refresh_device() {
+    pimpl->stats_refresh_device();
 }
 
 void llama_moe_cache::readahead_begin(const ggml_tensor * w, const std::vector<bool> & used, int64_t n_tokens, ggml_backend_t backend) {

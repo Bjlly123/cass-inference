@@ -1189,6 +1189,15 @@ extern "C" {
     // The string is valid until the next call on the same context
     LLAMA_API const char * llama_moe_cache_info(struct llama_context * ctx);
 
+    // [EXPERIMENTAL] JSON with the cumulative counters of the MoE expert cache and of the expert transfers: hits, misses and evictions, uploads by source
+    // (cache, direct I/O, mapping, read-ahead), SSD reads, read-ahead bytes planned and used, waits, resizes; see docs/cie/telemetry.md
+    // The counters are always collected, a few additions per copy callback. The numbers are those after the last decode that was synchronized (llama_synchronize, or reading the logits). Any thread can call this, one caller at a time
+    // The string is valid until the next call on the same context
+    LLAMA_API const char * llama_moe_cache_stats(struct llama_context * ctx);
+
+    // [EXPERIMENTAL] sets the counters of llama_moe_cache_stats to zero. Call between decodes, like llama_moe_cache_resize
+    LLAMA_API void llama_moe_cache_stats_reset(struct llama_context * ctx);
+
     // [EXPERIMENTAL] writes the resident experts of the MoE cache, per layer best first, to a seed file (no expert bytes and no statistics, a few tens of KiB)
     // A context created with the environment variable LLAMA_MOE_CACHE_SEED_FILE set to such a file (made for the same model) fills its cache from it before the first decode
     // Call between decodes, and never at the same time as llama_moe_cache_resize or llama_decode on the same context (the caller serializes them; the server does it through its task queue)

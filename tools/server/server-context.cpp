@@ -1110,12 +1110,24 @@ public:
 
     // the state of the MoE cache for GET /moe-cache: the HTTP threads read it without posting a task, so a report does not compete with the generation
     // refreshed after the model is loaded, after every resize and when the context is destroyed; it shows the state as of then
-    // (the compute buffers can have changed since). If it cannot be built the previous snapshot stays. No other lock is taken while it is held.
+    // (the compute buffers can have changed since). If it cannot be built the previous snapshot stays. Only the short lock of the statistics of the context is taken while it is held.
     std::mutex  mutex_moe_info;
     std::string moe_info_json = "{\"loaded\":false}";
+    llama_context * ctx_stats = nullptr; // ctx_tgt as of the last refresh, under mutex_moe_info
 
     // n_ctx when the model was loaded: the default ceiling of POST /moe-cache {"n_ctx": N}, read by the HTTP threads (set once before they run)
     int32_t n_ctx_launch = 0;
+
+    // the counters of the MoE cache for GET /moe-cache, from the copy that the context makes after each graph (see llama_moe_cache_stats)
+    // ctx_stats is the context while it exists, it is cleared under the lock before the context is destroyed (see moe_info_refresh)
+    std::string moe_stats_json() {
+        try {
+            std::lock_guard<std::mutex> lock(mutex_moe_info);
+            return ctx_stats != nullptr ? std::string(llama_moe_cache_stats(ctx_stats)) : std::string();
+        } catch (...) {
+            return std::string();
+        }
+    }
 
     void moe_info_refresh() noexcept {
         try {
@@ -1124,6 +1136,7 @@ public:
                                                : std::string("{\"loaded\":false}");
             std::lock_guard<std::mutex> lock(mutex_moe_info);
             moe_info_json = std::move(s);
+            ctx_stats = ctx_tgt;
         } catch (...) {
         }
     }
@@ -1200,6 +1213,12 @@ private:
 
         ctx_dft   = nullptr;
         model_dft = nullptr;
+
+        // the HTTP threads read the counters of the context through ctx_stats: not after it is gone
+        {
+            std::lock_guard<std::mutex> lock(mutex_moe_info);
+            ctx_stats = nullptr;
+        }
 
         llama_init.reset();
 
@@ -7047,6 +7066,14 @@ void server_routes::init_routes() {
         {
             std::lock_guard<std::mutex> lock(ctx_server.mutex_moe_info);
             snapshot = ctx_server.moe_info_json;
+        }
+        // the cumulative counters of the cache and of the expert transfers, as of the end of the last graph
+        {
+            const std::string stats = ctx_server.moe_stats_json();
+            if (!stats.empty() && snapshot.size() > 1 && snapshot.back() == '}') {
+                snapshot.pop_back();
+                snapshot += ",\"stats\":" + stats + "}";
+            }
         }
         res->status = 200;
         res->data   = std::move(snapshot);

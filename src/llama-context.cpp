@@ -982,6 +982,17 @@ void llama_context::synchronize() {
 
     ggml_backend_sched_synchronize(sched.get());
 
+    // the device is idle: the counters of the MoE cache, including the lookups it made within the graphs, are published for the threads that report them
+    if (n_queued_tokens > 0) {
+        if (moe_cache) {
+            try {
+                moe_cache->stats_refresh_device();
+            } catch (...) {
+            }
+        }
+        moe_stats_publish();
+    }
+
     // FIXME: if multiple single tokens are evaluated without a synchronization,
     // the stats will be added to the prompt evaluation stats
     // this should only happen when using batch size 1 to evaluate a batch
@@ -3066,6 +3077,7 @@ int32_t llama_context::moe_cache_resize(size_t size) {
             gf_res_reserve->reset();
             gf_res_prev_active = nullptr;
             sched.reset();
+            moe_stats_release();
             moe_cache.reset();
             cparams.moe_cache_size = 0;
             sched_need_reserve = true;
@@ -3114,6 +3126,7 @@ int32_t llama_context::moe_cache_resize(size_t size) {
                 res.unusable ? "the context cannot decode until a resize succeeds" :
                 res.restored ? "the previous cache was restored" : res.installed > 0 ? "a cache is installed" : "running without a cache");
         }
+        moe_stats_publish(); // the readers see the new cache (or its absence) and the resize count without waiting for a decode
         LLAMA_LOG_INFO("%s: MoE cache resized: %.0f -> %.0f MiB (requested %.0f MiB) in %.1f ms, status %d\n", __func__,
             before/1048576.0, moe_resize_last_after/1048576.0, size/1048576.0, moe_resize_last_us/1000.0, (int) res.status);
         return res.status;
@@ -3268,6 +3281,64 @@ const char * llama_context::moe_cache_info() {
         moe_info_json = "{\"capable\":false,\"usable\":false,\"error\":\"out of memory\"}";
     }
     return moe_info_json.c_str();
+}
+
+// the cumulative counters of the MoE cache: those of the caches that a resize released, and of the current one
+llama_moe_stats llama_context::moe_stats() const {
+    llama_moe_stats s = moe_stats_base;
+    if (moe_cache) {
+        s.add(moe_cache->stats());
+        s.has_cache = true;
+    }
+    s.n_cache_resizes = (uint64_t) moe_resizes;
+    s.n_ctx_resizes   = (uint64_t) mem_resizes;
+    return s;
+}
+
+void llama_context::moe_stats_reset() {
+    moe_stats_base = llama_moe_stats();
+    if (moe_cache) {
+        moe_cache->stats_reset();
+    }
+    moe_stats_publish();
+}
+
+// a resize releases the cache: its counters are kept
+void llama_context::moe_stats_release() noexcept {
+    try {
+        if (moe_cache) {
+            // the read-ahead jobs of the last graph are released (and counted) by the next graph or by the profile log:
+            // release them now, the device is synchronized, so that a resize does not drop their counts
+            moe_cache->readahead_finish();
+            moe_cache->stats_end_graph();
+            moe_stats_base.add(moe_cache->stats());
+        }
+    } catch (...) {
+    }
+}
+
+// after each graph: a copy for the threads that report it (the HTTP threads of the server), the decoding thread owns the counters
+void llama_context::moe_stats_publish() noexcept {
+    try {
+        llama_moe_stats s = moe_stats();
+        std::lock_guard<std::mutex> lock(moe_stats_mutex);
+        moe_stats_pub = std::move(s);
+    } catch (...) {
+    }
+}
+
+const char * llama_context::moe_stats_info() {
+    try {
+        llama_moe_stats s;
+        {
+            std::lock_guard<std::mutex> lock(moe_stats_mutex);
+            s = moe_stats_pub;
+        }
+        moe_stats_json = llama_moe_stats_json(s);
+    } catch (...) {
+        moe_stats_json = "{\"error\":\"out of memory\"}";
+    }
+    return moe_stats_json.c_str();
 }
 
 //
@@ -3517,10 +3588,10 @@ ggml_status llama_context::graph_compute(
         moe_cache->begin_graph();
     }
 
-    // LLAMA_MOE_PREFILL_PROFILE: the host expert copies of a large ubatch are counted by sched_copy_experts and the MoE cache
+    // the host expert copies of a large ubatch are counted by sched_copy_experts and the MoE cache, always (see moe_stats), and logged with LLAMA_MOE_PREFILL_PROFILE
     llama_moe_prefill_profile * moe_prof = moe_cache ? moe_cache->prefill_profile() : nullptr;
     if (moe_prof) {
-        moe_prof->reset();
+        moe_cache->stats_end_graph(); // adds what is left of the previous graph (late read-ahead releases) to the totals, and resets the counters
         moe_prof->t_start_us = ggml_time_us();
     }
 
@@ -3547,7 +3618,7 @@ ggml_status llama_context::graph_compute(
 
     if (moe_prof) {
         const int64_t t_wall = ggml_time_us() - moe_prof->t_start_us;
-        if (moe_prof->n_callbacks > 0) {
+        if (moe_prof->n_callbacks > 0 && moe_cache->prefill_profile_log()) {
             moe_cache->readahead_finish();
             const double ms  = 1e-3;
             const double mib = 1.0/(1024.0*1024.0);
@@ -3563,6 +3634,7 @@ ggml_status llama_context::graph_compute(
                     moe_prof->bytes_d2d*mib, moe_prof->bytes_direct*mib, moe_prof->bytes_mmap*mib, moe_prof->bytes_staged*mib,
                     (int) moe_prof->n_ra_jobs, (int) moe_prof->n_ra_late, moe_prof->bytes_ra_planned*mib, moe_prof->bytes_ra_used*mib);
         }
+        moe_cache->stats_end_graph();
     }
 
     // stop polling while the other backends wrap up
@@ -3681,6 +3753,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
                 ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + next*expert_size, next*expert_size, (e - next)*expert_size);
                 if (prof) {
                     prof->bytes_mmap += (e - next)*expert_size;
+                    prof->n_mmap++;
                 }
             }
             e   += n;
@@ -3695,6 +3768,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
             ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, size);
             if (prof) {
                 prof->bytes_mmap += size;
+                prof->n_mmap++;
             }
         }
 
@@ -3703,6 +3777,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
 
     const int64_t t_flush = prof ? ggml_time_us() : 0;
     if (lctx->moe_cache) {
+        lctx->moe_cache->stats_prompt_tensor(src, st.used);
         lctx->moe_cache->flush_uploads(backend);
 
         // the experts of the batch are in dst, after the uploads on the stream of the device
@@ -4908,6 +4983,7 @@ int32_t llama_context::memory_resize(uint32_t n_ctx_req, bool dry_run) {
             mem_resize_last_us     = ggml_time_us() - t0;
             mem_resize_last_before = before;
             mem_resize_last_after  = bytes_of(memory);
+            moe_stats_publish();
             try {
                 LLAMA_LOG_INFO("%s: context resized: n_ctx %u -> %u (n_ctx_seq %u -> %u), memory %.2f -> %.2f MiB, %.2f MiB of state kept, %.1f ms\n", __func__,
                     n_ctx_old, cparams.n_ctx, n_ctx_seq_old, cparams.n_ctx_seq, before/1048576.0, mem_resize_last_after/1048576.0, host_bytes/1048576.0, mem_resize_last_us/1000.0);
@@ -5602,6 +5678,17 @@ int32_t llama_moe_cache_resize(llama_context * ctx, size_t size) {
 
 const char * llama_moe_cache_info(llama_context * ctx) {
     return ctx->moe_cache_info();
+}
+
+const char * llama_moe_cache_stats(llama_context * ctx) {
+    return ctx->moe_stats_info();
+}
+
+void llama_moe_cache_stats_reset(llama_context * ctx) {
+    try {
+        ctx->moe_stats_reset();
+    } catch (...) {
+    }
 }
 
 int64_t llama_moe_cache_save_seed(llama_context * ctx, const char * path) {

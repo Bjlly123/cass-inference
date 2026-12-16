@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ggml-backend.h"
+#include "llama-moe-stats.h"
 
 #include <cstdint>
 #include <map>
@@ -67,36 +68,6 @@ struct llama_moe_cache_seed_result {
     int64_t us        = 0;
 };
 
-// counters of the host-expert copies of one large ubatch, for LLAMA_MOE_PREFILL_PROFILE, see llama_moe_cache::prefill_profile
-// times in microseconds, accumulated by the copy callback and the direct I/O reader, bytes are of expert data
-struct llama_moe_prefill_profile {
-    int64_t n_callbacks = 0;  // expert tensors copied (several per layer)
-    int64_t n_layers    = 0;  // layers, counted by a change of the selected experts
-    int64_t n_tokens    = 0;  // of the ubatch
-    int64_t n_used      = 0;  // experts used, summed over the layers
-    int64_t n_total     = 0;  // experts, summed over the layers
-    int64_t t_start_us  = 0;  // of the graph compute, set by the caller
-    int64_t t_prev_us   = 0;  // end of the previous callback, 0 before the first
-    int64_t us_gap      = 0;  // between callbacks: what the GPU computes plus the scheduler waits for it
-    int64_t us_ids      = 0;  // reading the selected experts back and waiting for the device
-    int64_t us_copy     = 0;  // issuing the copies of the cached experts and queueing the uploads
-    int64_t us_flush    = 0;  // flush_uploads: reads, waits and uploads of the direct I/O reader
-    int64_t us_read_wait = 0; // of us_flush: waiting for a read of the SSD to finish
-    int64_t us_slot_wait = 0; // of us_flush: waiting for an earlier upload from a staging slot to finish
-    int64_t us_stage_wait = 0; // of us_flush: waiting for a read-ahead read to finish
-    int64_t us_ra_plan  = 0;  // planning and starting the reads of the read-ahead, and releasing its jobs
-    size_t  bytes_d2d    = 0; // copied from the cache on the device
-    size_t  bytes_direct = 0; // uploaded after a direct I/O read in the foreground
-    size_t  bytes_mmap   = 0; // uploaded from the mapping (not read through direct I/O)
-    size_t  bytes_staged = 0; // uploaded from the read-ahead staging buffer
-    size_t  bytes_ra_planned = 0; // read ahead into the staging buffer and released since the last report
-    size_t  bytes_ra_used    = 0; // of which uploaded
-    int64_t n_ra_jobs    = 0; // read-ahead jobs released
-    int64_t n_ra_late    = 0; // uploads that waited for a read-ahead read
-
-    void reset() { *this = llama_moe_prefill_profile(); }
-};
-
 // keeps recently and repeatedly used experts of host-resident MoE layers in a device buffer
 // each layer has a slot map in host memory: when the scheduler copies it to the device, the copy callback uploads the missing experts
 // for small ubatches the device does both within the graph, if it implements the ops and can read the host experts
@@ -139,9 +110,23 @@ public:
     // issue the queued uploads, so that the reads of all of them are pipelined with their uploads
     void flush_uploads(ggml_backend_t backend);
 
-    // LLAMA_MOE_PREFILL_PROFILE=1: the counters of the large ubatch being copied, nullptr if the profile is off (the default)
-    // the caller logs and resets them after the graph is issued
+    // the counters of the large ubatch being copied, always collected (a few additions per copy callback), reset by the caller before each graph
+    // LLAMA_MOE_PREFILL_PROFILE=1 (prefill_profile_log): the caller also logs them after the graph is issued; the default is not to log
     llama_moe_prefill_profile * prefill_profile();
+    bool prefill_profile_log() const;
+
+    // after the copies of each tensor of a large ubatch: counts the experts that the tensor w needs and that were not copied from the cache (misses)
+    // used = the experts the ubatch selects in this layer; the experts copied from the cache since the previous call are its hits
+    void stats_prompt_tensor(const ggml_tensor * w, const std::vector<bool> & used);
+    // after a graph is issued: adds the counters of the large ubatch to the totals
+    void stats_end_graph();
+
+    // a copy of the cumulative counters of this cache, see llama_moe_stats; the main thread, between graphs
+    llama_moe_stats stats() const;
+    void stats_reset();
+    // takes the lookups that the device made within the graphs since the last time (they reach the host only when a graph that does not look up on the device follows)
+    // reads two counters of the device: call it when the device is idle, after the synchronization that follows a decode
+    void stats_refresh_device();
 
     // LLAMA_MOE_PREFILL_READAHEAD=1 or 2 (default off): for large ubatches, read the experts of the next expert tensors from the model files into
     // pinned staging memory while the device computes the current one, so that their uploads do not wait for the SSD
