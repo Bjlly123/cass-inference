@@ -2357,6 +2357,8 @@ struct llama_moe_cache::impl {
     bool    prefill_mode   = false;
     bool    prefill_replace = false; // LLAMA_MOE_CACHE_PREFILL_FILL=2: when a layer has no empty slot left, a fill may replace SEEDED experts that nothing has used since the seed
     std::vector<int64_t> seed_clock; // [n_layer] the layer clock right after a seed file was loaded, -1 (or empty) for layers no seed file filled
+    std::vector<std::vector<uint8_t>> seed_hit; // [n_layer][n_expert] FILL=2: a large batch copied the expert from the device cache since the seed
+                                                // (those copies do not move last_use, so last_use alone would call a used seeded expert unused)
     bool    prefill_verify = false; // LLAMA_MOE_CACHE_PREFILL_FILL_VERIFY: compare the bytes of the filled slots with the host experts before the next graph
     int32_t prefill_share  = 100; // LLAMA_MOE_CACHE_PREFILL_SHARE: percent of its share of the slots (slots of the group / layers of the group) that a layer may hold after a fill
     int32_t prefill_last   = 128; // LLAMA_MOE_CACHE_PREFILL_LAST: the experts of this many tokens at the end of a batch rank first
@@ -3430,6 +3432,9 @@ struct llama_moe_cache::impl {
         }
         const group & g = groups[layers[b.il].ig];
         const int32_t * slots = g.lru.slot_map[b.il];
+        if (prefill_replace && (size_t) b.il < seed_hit.size() && (size_t) (e + n) <= seed_hit[b.il].size()) {
+            std::fill(seed_hit[b.il].begin() + e, seed_hit[b.il].begin() + e + n, (uint8_t) 1);
+        }
 
         ggml_tensor * bank = g.banks[b.ip];
         ggml_reset(ctx_views.get());
@@ -3950,7 +3955,8 @@ struct llama_moe_cache::impl {
             std::vector<std::pair<double, int32_t>> vict; // (score, expert)
             for (int32_t e = 0; e < n_expert; ++e) {
                 const int32_t key = lru.make_key(il, e);
-                if (slots[e] < g.n_slots && !wanted[e] && lru.last_use[key] < seed_clock[il]) {
+                const bool hit_since_seed = (size_t) il < seed_hit.size() && (size_t) e < seed_hit[il].size() && seed_hit[il][e];
+                if (slots[e] < g.n_slots && !wanted[e] && lru.last_use[key] < seed_clock[il] && !hit_since_seed) {
                     const int64_t age = lru.clock[il] - lru.last_use[key];
                     vict.emplace_back(std::ldexp((double) age, -lru.class_of(key)), e);
                 }
@@ -4272,9 +4278,11 @@ struct llama_moe_cache::impl {
         }
         // LLAMA_MOE_CACHE_PREFILL_FILL=2: the experts of a layer last used before this clock came from the seed file and were never used since
         seed_clock.assign(layers.size(), -1);
+        seed_hit.assign(layers.size(), {});
         for (const auto & sl : snap.layers) {
             if (sl.il >= 0 && (size_t) sl.il < layers.size() && layers[sl.il].ig >= 0) {
                 seed_clock[sl.il] = groups[layers[sl.il].ig].lru.clock[sl.il];
+                seed_hit[sl.il].assign((size_t) groups[layers[sl.il].ig].lru.n_expert, 0);
             }
         }
         return true;
