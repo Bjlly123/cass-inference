@@ -473,6 +473,53 @@ static void test_model(const std::string & dir, const cfg_t & cfg) {
         }
     }
 
+    // 9. the second review (failing first on the code of 7c99f62fe)
+    {
+        // N1: a move that fails and is rolled back replaced the layer twice: the checkpoint chunks (views of the old tensors) must be dropped,
+        // otherwise the next save copies from freed buffers
+        const llama_state_seq_flags dev = LLAMA_STATE_SEQ_FLAGS_ON_DEVICE;
+        const size_t ck_size = llama_state_seq_get_size_ext(t.get(), 0, dev);
+        std::vector<uint8_t> ck(ck_size ? ck_size : 1);
+        if (llama_state_seq_get_data_ext(t.get(), ck.data(), ck_size, 0, dev) > 0 && cfg.multi_layer) {
+            CHECK(jnum(info_of(t.get()), "checkpoints") == 1);
+            set_env("LLAMA_KV_RELOCATE_FAIL", "alloc:1");
+            const int r = llama_kv_relocate(t.get(), LLAMA_KV_TIER_HOST, nullptr, 0);
+            set_env("LLAMA_KV_RELOCATE_FAIL", nullptr);
+            CHECK(r == -1 || r == 1);
+            CHECK(jnum(info_of(t.get()), "checkpoints") == 0);   // layer 0 was replaced twice: its chunks are dropped although nothing moved
+            if (r == 1) {
+                CHECK(llama_kv_relocate(t.get(), LLAMA_KV_TIER_DEVICE, nullptr, 0) == 1);
+            }
+            run_step();   // new contents (more cells: the size of the checkpoint header grows)
+            ck.resize(std::max<size_t>(1, llama_state_seq_get_size_ext(t.get(), 0, dev)));
+            const size_t w = llama_state_seq_get_data_ext(t.get(), ck.data(), ck.size(), 0, dev);
+            CHECK(w > 0);
+            // the checkpoint taken now, loaded now, leaves the state as it is (a save from stale views would load garbage)
+            CHECK(llama_state_seq_set_data_ext(t.get(), ck.data(), w, 0, dev) > 0);
+            CHECK(state_is_ref());
+        }
+
+        // N2: after the first refusal the layers are on the device and nothing is reserved: every further decode is refused the same way (never an exception, never an incomplete scheduler)
+        {
+            CHECK(llama_kv_relocate(t.get(), LLAMA_KV_TIER_HOST, nullptr, 0) == 1);
+            set_env("LLAMA_KV_RELOCATE_FAIL", "reserve");
+            for (int k = 0; k < 3; ++k) {
+                int dr = 0;
+                bool threw = false;
+                try {
+                    decode_step(t.get(), steps[s_done], &dr);
+                } catch (...) {
+                    threw = true;
+                }
+                CHECK(!threw);
+                CHECK(dr == LLAMA_KV_TIER_REFUSED);
+                CHECK(seq_state(t.get()) == ref_state[s_done - 1]);
+            }
+            set_env("LLAMA_KV_RELOCATE_FAIL", nullptr);
+            run_step();   // the pressure is gone: the next decode reserves and runs, same logits as the reference
+        }
+    }
+
     // 6. the context resize restores first (the state is copied from the device buffers) and goes on from the same state
     // (a second pair of contexts: the one that moves, and one that does not, resized the same way)
     {

@@ -415,7 +415,17 @@ int32_t llama_memory_hybrid_idx::relocate(bool to_host, const std::vector<int32_
             if (err) {
                 *err += "; the attention cache could not be put back (" + err_back + ")";
             }
-            return -2; // `moved` still lists the attention layers that are on the host
+            // `moved` lists the attention layers that this call moved and that are still on the host: those that the rollback restored are off the list
+            if (moved) {
+                moved->clear();
+                for (const int32_t il : moved_attn) {
+                    if (std::find(moved_back.begin(), moved_back.end(), il) == moved_back.end()) {
+                        moved->push_back(il);
+                    }
+                }
+                moved->insert(moved->end(), moved_idx.begin(), moved_idx.end());
+            }
+            return -2;
         }
         if (moved) {
             moved->clear();

@@ -946,7 +946,15 @@ void llama_context::sched_leave_parent() {
 // a failed reservation stays pending: the scheduler it leaves is incomplete, the next call builds it again (sched_reserve_impl clears the flag before it allocates)
 void llama_context::sched_reserve() {
     try {
+        // test hook: the reservation fails while one is pending (LLAMA_KV_RELOCATE_FAIL=reserve), on a context that has KV tiers
+        if (sched_need_reserve && memory) {
+            const char * inj = std::getenv("LLAMA_KV_RELOCATE_FAIL");
+            if (inj != nullptr && std::strcmp(inj, "reserve") == 0 && memory->get_kv_tier_stats().supported) {
+                throw std::runtime_error("injected failure (LLAMA_KV_RELOCATE_FAIL)");
+            }
+        }
         sched_reserve_impl();
+        kv_tier_reserve_pending = false;
     } catch (...) {
         sched_need_reserve = true;
         throw;
@@ -961,11 +969,6 @@ bool llama_context::sched_reserve_checked(bool contain) {
 
     std::string why;
     try {
-        // test hook: the reservation after a demand restore fails (LLAMA_KV_RELOCATE_FAIL=reserve)
-        const char * inj = std::getenv("LLAMA_KV_RELOCATE_FAIL");
-        if (inj != nullptr && std::strcmp(inj, "reserve") == 0 && sched_need_reserve) {
-            throw std::runtime_error("injected failure (LLAMA_KV_RELOCATE_FAIL)");
-        }
         sched_reserve();
         return true;
     } catch (const std::exception & e) {
@@ -2192,6 +2195,12 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
         return -1;
     }
 
+    // KV tiers: the reservation of the compute buffers comes before anything of the context is touched (embd_seq, the counters): a refusal leaves the context as it was
+    // contained when the KV cache was just restored, and while a reservation is pending after a tier move (a refused decode leaves the layers on the device and nothing reserved)
+    if (!sched_reserve_checked(kv_restored || kv_tier_reserve_pending)) {
+        return LLAMA_KV_TIER_REFUSED;
+    }
+
     // TODO: this clear of the buffer can easily be forgotten - need something better
     // sync first so any in-flight async copies into embd_seq complete before it is freed
     if (!embd_seq.empty() || !embd_span.empty()) {
@@ -2202,10 +2211,6 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
 
     if (t_compute_start_us == 0) {
         t_compute_start_us = ggml_time_us();
-    }
-
-    if (!sched_reserve_checked(kv_restored)) {
-        return LLAMA_KV_TIER_REFUSED;
     }
 
     n_queued_tokens += n_tokens;
@@ -2542,6 +2547,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         return -1;
     }
 
+    // KV tiers: the reservation of the compute buffers comes before anything of the context is touched (embd_seq, the counters): a refusal leaves the context as it was
+    // contained when the KV cache was just restored, and while a reservation is pending after a tier move (a refused decode leaves the layers on the device and nothing reserved)
+    if (!sched_reserve_checked(kv_restored || kv_tier_reserve_pending)) {
+        return LLAMA_KV_TIER_REFUSED;
+    }
+
     // TODO: this clear of the buffer can easily be forgotten - need something better
     // sync first so any in-flight async copies into embd_seq complete before it is freed
     if (!embd_seq.empty() || !embd_span.empty()) {
@@ -2557,10 +2568,6 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     output_swaps.clear();
     embd_batch_idxs.clear();
-
-    if (!sched_reserve_checked(kv_restored)) {
-        return LLAMA_KV_TIER_REFUSED;
-    }
 
     bool did_optimize = false;
 
@@ -4660,7 +4667,13 @@ size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, siz
         io->write(&io_magic, sizeof(io_magic));
         io->write(&seq_id, sizeof(seq_id));
 
-        return state_seq_write_data(*io, seq_id, flags);
+        const size_t n_written = state_seq_write_data(*io, seq_id, flags);
+        if (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) {
+            // the chunks are stored when the writer is destroyed
+            io.reset();
+            kv_tier_publish();
+        }
+        return n_written;
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error saving state: %s\n", __func__, err.what());
         return 0;
@@ -5533,6 +5546,8 @@ const char * llama_context::memory_resize_info() {
 
 // what points into the buffers of the memory goes first: the graph results and the scheduler (its compute buffers are freed, they are reserved again by the next decode)
 void llama_context::kv_tier_release_graphs() {
+    // a reservation is pending until one succeeds (sched_reserve): decode and encode contain a failure of it, whatever call comes first
+    kv_tier_reserve_pending = true;
     for (auto & r : gf_res_prev) {
         r->reset();
     }
@@ -5553,6 +5568,8 @@ void llama_context::kv_tier_publish() noexcept {
         j += ",\"layers\":" + std::to_string(st.n_layers);
         j += ",\"layers_host\":" + std::to_string(st.n_layers_host);
         j += ",\"on_host\":" + std::string(st.n_layers_host > 0 ? "true" : "false");
+        j += ",\"checkpoints\":" + std::to_string(mem_storage.size());   // the on-device checkpoints that are kept (a relocation drops them)
+        j += ",\"reserve_pending\":" + std::string(kv_tier_reserve_pending ? "true" : "false");
         j += ",\"device_bytes\":" + std::to_string(st.device_bytes);
         j += ",\"host_bytes\":" + std::to_string(st.host_bytes);
         j += ",\"host_max_bytes\":" + std::to_string(st.host_max_bytes);
@@ -5596,6 +5613,10 @@ const char * llama_context::kv_tier_info() {
         s = "{\"enabled\":false,\"error\":\"out of memory\"}";
     }
     return s.c_str();
+}
+
+bool llama_context::kv_tier_pending() const {
+    return kv_tier_reserve_pending;
 }
 
 size_t llama_context::kv_tier_host_bytes() {
@@ -5647,23 +5668,25 @@ int32_t llama_context::kv_relocate_impl(bool to_host, const std::vector<int32_t>
             host_after   = st.host_bytes;
 
             // the layers have new tensors: what a checkpoint kept of the old ones (views of them, by buffer type) is dropped
-            if (!moved.empty()) {
+            // (a move that failed and was put back replaced the tensors twice: released, not moved, is the condition)
+            if (released || !moved.empty()) {
                 mem_storage.clear();
             }
 
             // the graphs were released: with the KV cache on the device the compute buffers are reserved again here, as the in-place growth does
             // (with layers on the host tier they are not: the next decode restores the layers first, then reserves)
-            if (released && reserve && !kv_tier_host) {
+            // also when nothing moved but a reservation is still pending from a refused decode: the restore the server asks for before it builds a batch finishes it
+            if ((released || kv_tier_reserve_pending) && reserve && !kv_tier_host) {
                 try {
                     sched_reserve();
                 } catch (const std::exception & e) {
                     kv_tier_release_graphs();
                     err += std::string(err.empty() ? "" : "; ") + "the compute buffers could not be reserved again (" + e.what() + "), the next decode reserves them";
-                    ret = ret == 1 ? -2 : ret;
+                    ret = ret == 1 ? -2 : (ret == 0 ? -1 : ret);
                 } catch (...) {
                     kv_tier_release_graphs();
                     err += std::string(err.empty() ? "" : "; ") + "the compute buffers could not be reserved again, the next decode reserves them";
-                    ret = ret == 1 ? -2 : ret;
+                    ret = ret == 1 ? -2 : (ret == 0 ? -1 : ret);
                 }
             }
         }
@@ -6362,6 +6385,10 @@ int32_t llama_kv_relocate(llama_context * ctx, enum llama_kv_tier tier, const in
 
 const char * llama_kv_tier_info(llama_context * ctx) {
     return ctx->kv_tier_info();
+}
+
+bool llama_kv_tier_reserve_pending(llama_context * ctx) {
+    return ctx->kv_tier_pending();
 }
 
 size_t llama_kv_tier_host_bytes(llama_context * ctx) {

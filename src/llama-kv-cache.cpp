@@ -1333,6 +1333,11 @@ int32_t llama_kv_cache::relocate(bool to_host, const std::vector<int32_t> & ids,
         for (const uint32_t i : todo) {
             const size_t n = layer_bytes_on(i, to_host ? buft_dst_host : tiers[i].home);
             if (n == SIZE_MAX || add > SIZE_MAX - n) {
+                if (!to_host) {
+                    // the size is only used for the log line on the way back: a failed probe must not refuse the recovery
+                    add = 0;
+                    continue;
+                }
                 if (err) {
                     *err = "the size of layer " + std::to_string(layers[i].il) + " on the target buffer type cannot be determined";
                 }

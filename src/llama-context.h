@@ -82,6 +82,7 @@ struct llama_context {
     int32_t kv_relocate(llama_kv_tier tier, const int32_t * layers, int32_t n_layers);
     const char * kv_tier_info();
     size_t kv_tier_host_bytes();
+    bool kv_tier_pending() const;
     size_t kv_tier_device_bytes();
 
     int64_t moe_cache_save_seed(const char * path);
@@ -421,6 +422,7 @@ private:
     std::string mem_info_json;
 
     // KV tiers (LLAMA_KV_HOST_MIB), see kv_relocate
+    bool        kv_tier_reserve_pending = false; // the compute buffers were released by a tier move and no reservation has succeeded since: decode and encode contain a failure of it (LLAMA_KV_TIER_REFUSED)
     bool        kv_tier_host = false;          // some layer of the memory is on the host tier: decode and encode restore it first (demand restore), a failed restore refuses them
     int64_t     kv_tier_to_host = 0;           // calls that moved layers to the host tier
     int64_t     kv_tier_to_device = 0;         // calls that moved layers back

@@ -1200,6 +1200,8 @@ extern "C" {
     LLAMA_API const char * llama_kv_tier_info(struct llama_context * ctx);
 
     // [EXPERIMENTAL] The bytes of the KV cache on each tier (0 if the memory has no tiers); the memory plan reads these
+    // true while the compute buffers released by a tier move have not been reserved again (a refused decode leaves it set): llama_kv_relocate(DEVICE) reserves them
+    LLAMA_API bool   llama_kv_tier_reserve_pending(struct llama_context * ctx);
     LLAMA_API size_t llama_kv_tier_host_bytes  (struct llama_context * ctx);
     LLAMA_API size_t llama_kv_tier_device_bytes(struct llama_context * ctx);
 
