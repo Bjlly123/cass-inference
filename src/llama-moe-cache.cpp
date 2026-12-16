@@ -4669,14 +4669,19 @@ struct llama_moe_cache::impl {
         // LLAMA_MOE_CACHE_PREFILL_FILL=2: the experts of a layer last used before this clock came from the seed file and were never used since
         // the bookkeeping is allocated only for FILL=2, and BEFORE the seed is applied: if the allocation fails the seed is not applied (nothing is half done);
         // only stores of values that already exist follow the seed
-        std::vector<int64_t> new_clock;
-        std::vector<std::vector<uint8_t>> new_hit;
+        // nothing of it is constructed without FILL=2 (an empty unique_ptr allocates nothing, also with checked iterators)
+        struct seed_book {
+            std::vector<int64_t>              clock;
+            std::vector<std::vector<uint8_t>> hit;
+        };
+        std::unique_ptr<seed_book> book;
         if (prefill_replace) {
-            new_clock.assign(layers.size(), -1);
-            new_hit.assign(layers.size(), {});
+            book = std::make_unique<seed_book>();
+            book->clock.assign(layers.size(), -1);
+            book->hit.resize(layers.size());
             for (const auto & sl : snap.layers) {
                 if (sl.il >= 0 && (size_t) sl.il < layers.size() && layers[sl.il].ig >= 0) {
-                    new_hit[sl.il].assign((size_t) groups[layers[sl.il].ig].lru.n_expert, 0);
+                    book->hit[sl.il].assign((size_t) groups[layers[sl.il].ig].lru.n_expert, 0);
                 }
             }
         }
@@ -4684,14 +4689,14 @@ struct llama_moe_cache::impl {
         if (result != nullptr) {
             *result = r;
         }
-        if (prefill_replace) {
+        if (book) {
             for (const auto & sl : snap.layers) {
                 if (sl.il >= 0 && (size_t) sl.il < layers.size() && layers[sl.il].ig >= 0) {
-                    new_clock[sl.il] = groups[layers[sl.il].ig].lru.clock[sl.il];
+                    book->clock[sl.il] = groups[layers[sl.il].ig].lru.clock[sl.il];
                 }
             }
-            seed_clock = std::move(new_clock);
-            seed_hit   = std::move(new_hit);
+            seed_clock = std::move(book->clock);
+            seed_hit   = std::move(book->hit);
         }
         return true;
     }
