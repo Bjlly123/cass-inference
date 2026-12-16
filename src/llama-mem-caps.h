@@ -28,6 +28,9 @@ struct llama_mem_caps {
     bool     async           = false;
     bool     events          = false;
     bool     buffer_from_host_ptr = false;
+    // the memory that the backend reports in use (total - free) includes host memory that the process allocated with malloc: known for no backend (the Vulkan reading is its own heap), so false:
+    // on a unified device the plan then charges the host reservations in full and takes nothing out of the reading
+    bool     host_in_reading = false;
     std::string backend;                // the name of the backend of the device ("ROCm", "CUDA", "Vulkan", ...)
 
     bool unified() const { return kind == LLAMA_MEM_KIND_UNIFIED; }

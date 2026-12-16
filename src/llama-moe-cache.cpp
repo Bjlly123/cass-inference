@@ -3221,7 +3221,9 @@ struct llama_moe_cache::impl {
             t = model.moe_host_tier;
             if (!t) {
                 // the host ceiling of the process (LLAMA_MEM_HOST_BUDGET_MIB): the tier is clamped to what the other host consumers leave, before it allocates
-                size_t grant = (size_t) llama_mem_host::grant(nullptr, bytes);
+                // reserved in the ledger of the process under its mutex before the slab is allocated (a placeholder owner, given back once the tier has registered itself or failed)
+                struct placeholder { const void * o; ~placeholder() { llama_mem_host::set(o, LLAMA_MEM_HOST_OWNER_EXPERT_TIER, 0); } } placeholder_{ this };
+                size_t grant = (size_t) llama_mem_host::reserve_upto(this, LLAMA_MEM_HOST_OWNER_EXPERT_TIER, bytes);
                 if (grant < bytes) {
                     LLAMA_LOG_WARN("%s: the host expert tier is limited to %.0f MiB (%lld MiB requested) by the host memory budget (LLAMA_MEM_HOST_BUDGET_MIB)\n", __func__, grant/1024.0/1024.0, mib);
                     if (grant/llama_moe_host_tier::page_size == 0) {
@@ -5283,10 +5285,6 @@ size_t llama_moe_cache::transit_bytes() const {
 
 size_t llama_moe_cache::host_tier_bytes() const {
     return pimpl->host_tier ? pimpl->host_tier->capacity() : 0;
-}
-
-size_t llama_moe_cache::host_tier_touched_bytes() const {
-    return pimpl->host_tier ? std::min(pimpl->host_tier->capacity(), pimpl->host_tier->pages_in_use()*llama_moe_host_tier::page_size) : 0;
 }
 
 size_t llama_moe_cache::transit_expected() const {

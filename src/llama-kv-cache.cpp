@@ -1373,20 +1373,20 @@ int32_t llama_kv_cache::relocate(bool to_host, const std::vector<int32_t> & ids,
                     in_use += n;
                 }
             }
-            // the host ceiling of the process (LLAMA_MEM_HOST_BUDGET_MIB): what the expert tier and the other caches hold counts against it
-            const uint64_t host_room = llama_mem_host::room_for(this);
-            if (in_use != SIZE_MAX && add <= SIZE_MAX - in_use && host_room != UINT64_MAX && (uint64_t) in_use + add > host_room) {
-                if (err) {
-                    *err = "the host memory budget would be exceeded (LLAMA_MEM_HOST_BUDGET_MIB): " + std::to_string(((uint64_t) in_use + add + 1048575)/1048576) + " MiB of KV cache on the host tier needed, " +
-                            std::to_string(host_room/1048576) + " MiB left for it after the other host consumers";
-                }
-                return -1;
-            }
             if (in_use == SIZE_MAX || add > SIZE_MAX - in_use || in_use + add > tier_host_max) {
                 if (err) {
                     *err = "the host tier would exceed its bound (LLAMA_KV_HOST_MIB = " + std::to_string(tier_host_max/1048576) + " MiB): " +
                             (in_use == SIZE_MAX || add > SIZE_MAX - in_use ? std::string("more than the address space") : std::to_string((in_use + add + 1048575)/1048576) + " MiB") + " needed, " +
                             std::to_string(in_use/1048576) + " MiB in use";
+                }
+                return -1;
+            }
+            // the host ceiling of the process (LLAMA_MEM_HOST_BUDGET_MIB): what the expert tier and the other caches hold counts against it; the bytes are reserved in the ledger here, under its mutex,
+            // before anything is allocated (two contexts cannot both pass the check), and the ledger is set to what the cache really holds on every exit of this call
+            if (!llama_mem_host::try_reserve(this, LLAMA_MEM_HOST_OWNER_KV, (uint64_t) in_use + add)) {
+                if (err) {
+                    *err = "the host memory budget would be exceeded (LLAMA_MEM_HOST_BUDGET_MIB): " + std::to_string(((uint64_t) in_use + add + 1048575)/1048576) + " MiB of KV cache on the host tier needed, " +
+                            std::to_string(llama_mem_host::room_for(this)/1048576) + " MiB left for it after the other host consumers";
                 }
                 return -1;
             }

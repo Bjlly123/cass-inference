@@ -168,6 +168,7 @@ struct llama_mem_plan_state {
     uint64_t kv_dft_per_token = 0;
     uint64_t compute_per_token = 0;
     uint64_t compute_slack   = 0;
+    bool     reserve_pending = false;   // the compute buffers were released by a KV relocation and no reservation has succeeded since (also with the KV back on the device): the scratch stays held until one does
     uint64_t compute_ref     = 0;   // the compute buffers when a scheduler was last seen (a context whose scheduler is gone reports 0; a cache rebuild reserves them again)
 
     uint64_t generation  = 0;   // counts the committed transactions
@@ -293,6 +294,15 @@ inline uint64_t llama_mem_plan_host_in_device_budget(const llama_mem_plan_state 
     return s.uma ? llama_mem_plan_host_total(s) : 0;
 }
 
+// a unified device whose backend does not say that its reading includes host allocations: nothing of the host reservations is taken out of the reading (they are charged in full, once, to the budget)
+inline void llama_mem_plan_host_reading_known(llama_mem_plan_state & s, bool known) {
+    if (!known) {
+        for (int i = 0; i < LLAMA_MEM_HOST_N; i++) {
+            s.host_seen[i] = 0;
+        }
+    }
+}
+
 // a consumer reports what it keeps in host memory now (the observed size, not a request)
 // seen: the part of it that the devices already report in use on a unified pool (pages that were touched); by default all of it
 inline void llama_mem_plan_host_set(llama_mem_plan_state & s, int consumer, uint64_t bytes, uint64_t seen = UINT64_MAX) {
@@ -344,18 +354,18 @@ inline uint64_t llama_mem_plan_graph_held(const llama_mem_plan_state & s) {
     return llama_mem_plan_sat_sub(s.graph_reserve, std::min(s.graph_seen, s.graph_captured));
 }
 
-// the compute buffers that the next decode needs while the KV cache is on the host tier: a relocation drops the scheduler (the compute buffers read 0), the restore reserves them again,
+// the compute buffers that the next decode needs while the KV cache is on the host tier, and after a restore until the reservation of the scheduler has succeeded: a relocation drops the scheduler (the compute buffers read 0), the restore reserves them again,
 // so the limit holds them (the restore reserve holds the KV bytes, this holds the scratch) until the KV cache is back on the device
 // the compute buffers that were last seen: a reading of the buffers now, while any KV is on the host, does not lower it (a relocation of the target alone leaves the draft's scheduler,
 // whose smaller figure would otherwise become the reference and release the reserve of the target's scratch)
 inline void llama_mem_plan_compute_seen(llama_mem_plan_state & s, uint64_t compute) {
-    if (compute > 0 && (s.kv_tgt_host + s.kv_dft_host == 0 || compute > s.compute_ref)) {
+    if (compute > 0 && ((s.kv_tgt_host + s.kv_dft_host == 0 && !s.reserve_pending) || compute > s.compute_ref)) {
         s.compute_ref = compute;
     }
 }
 
 inline uint64_t llama_mem_plan_resume_reserve(const llama_mem_plan_state & s) {
-    return s.kv_tgt_host + s.kv_dft_host > 0 ? llama_mem_plan_sat_sub(s.compute_ref, s.compute) : 0;
+    return s.kv_tgt_host + s.kv_dft_host > 0 || s.reserve_pending ? llama_mem_plan_sat_sub(s.compute_ref, s.compute) : 0;
 }
 
 // the consumers report what they keep on the host: the expert host tier (stream A, llama_moe_cache::host_tier_bytes), and the KV on the host tier with the device bytes that its restore needs (stream C)

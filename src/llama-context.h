@@ -527,9 +527,16 @@ private:
     // (a draft whose parent was freed after a resize detached it must not keep a pointer to it)
     std::vector<llama_context *> ctx_dependents;
 
-    // one per family, shared by the context and its dependents
+    // one per family, shared by the context and its dependents; only when compute buffers are shared (sched_share_enabled), otherwise there is neither a mutex nor a registry
     std::shared_ptr<std::recursive_mutex> fam_mutex;
     bool share_enabled = false;
+
+    // this context was made with a ctx_other that its graphs read (an assistant, DFlash, Eagle3): when that context is freed (a registry exists only when sharing) ctx_other is cleared and the context is refused
+    bool needs_parent = false;
+public:
+    size_t n_dependents() const { return ctx_dependents.size(); }
+private:
+    bool parent_lost() const { return needs_parent && cparams.ctx_other == nullptr; }
 
     sched_params sched_params_cur;
 

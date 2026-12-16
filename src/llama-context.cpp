@@ -257,13 +257,16 @@ llama_context::llama_context(
 
     // kept for every architecture, cparams.ctx_other only for the ones that read the parent's state
     ctx_parent = params.ctx_other;
-    fam_mutex = ctx_parent != nullptr && ctx_parent->fam_mutex ? ctx_parent->fam_mutex : std::make_shared<std::recursive_mutex>();
-    share_enabled = sched_share_enabled();
-    // from here to the end of the constructor the family is quiet: a context that is being made registers with its parent and can attach to (and grow) its compute buffers
+    // the mutex and the registry of a family exist only when compute buffers are shared (a context whose parent does not share does not either): with every option unset nothing here
+    // allocates or is written by another context
+    share_enabled = sched_share_enabled() && (ctx_parent == nullptr || ctx_parent->share_enabled);
+    // from here to the end of the constructor, unwinding included, the family is quiet: a context that is being made registers with its parent and can attach to (and grow) its compute buffers
     std::unique_lock<std::recursive_mutex> ctor_lock;
     if (share_enabled) {
+        fam_mutex = ctx_parent != nullptr ? ctx_parent->fam_mutex : std::make_shared<std::recursive_mutex>();
         ctor_lock = std::unique_lock<std::recursive_mutex>(*fam_mutex);
     }
+    try {
 
     // TODO: more generic
     if (model.arch == LLM_ARCH_GEMMA4_ASSISTANT) {
@@ -661,14 +664,48 @@ llama_context::llama_context(
         }
     }
 
-    // registered last, so that a constructor that throws leaves no dangling child in the parent
-    if (sched_child) {
-        ctx_parent->ctx_children.push_back(this);
-    }
-    if (ctx_parent != nullptr) {
-        ctx_parent->ctx_dependents.push_back(this);
+    needs_parent = cparams.ctx_other != nullptr;
+
+    // registered last, so that a constructor that throws leaves no dangling child in the parent; the capacity is made first, so that publishing cannot fail half way
+    if (share_enabled && ctx_parent != nullptr) {
+        ctx_parent->ctx_dependents.reserve(ctx_parent->ctx_dependents.size() + 1);
+        ctx_parent->ctx_children.reserve(ctx_parent->ctx_children.size() + 1);
+        bool in_children = false;
+        try {
+            if (sched_child) {
+                ctx_parent->ctx_children.push_back(this);
+                in_children = true;
+            }
+            // test hook: the registration fails between the two lists (LLAMA_TEST_FAIL_REGISTER=1); what was published is taken back
+            if (const char * inj = std::getenv("LLAMA_TEST_FAIL_REGISTER"); inj != nullptr && *inj == '1') {
+                throw std::runtime_error("injected failure (LLAMA_TEST_FAIL_REGISTER)");
+            }
+            ctx_parent->ctx_dependents.push_back(this);
+        } catch (...) {
+            if (in_children) {
+                auto & ch = ctx_parent->ctx_children;
+                ch.erase(std::remove(ch.begin(), ch.end(), this), ch.end());
+            }
+            throw;
+        }
     }
     ctor_done = true;
+    } catch (...) {
+        // the scheduler (and the graphs in it) is released here, under the family lock: its pool is shared and counted without atomics (members would be destroyed after the lock is gone)
+        if (share_enabled) {
+            for (auto & r : gf_res_prev) {
+                if (r) {
+                    r->reset();
+                }
+            }
+            if (gf_res_reserve) {
+                gf_res_reserve->reset();
+            }
+            sched.reset();
+            sched_child = false;
+        }
+        throw;
+    }
 }
 
 llama_context::~llama_context() {
@@ -686,10 +723,11 @@ llama_context::~llama_context() {
     // the dependents that are not attached (a resize detached them) forget this context too, and this context forgets its parent
     for (llama_context * d : ctx_dependents) {
         d->ctx_parent = nullptr;
+        d->cparams.ctx_other = nullptr;   // a graph that reads the state of this context is refused from now on (parent_lost)
     }
     ctx_dependents.clear();
     sched_leave_parent();
-    if (ctx_parent != nullptr) {
+    if (share_enabled && ctx_parent != nullptr) {
         auto & deps = ctx_parent->ctx_dependents;
         deps.erase(std::remove(deps.begin(), deps.end(), this), deps.end());
     }
@@ -716,6 +754,19 @@ llama_context::~llama_context() {
         }
     }
     ggml_opt_free(opt_ctx);
+
+    // the scheduler of a family that shares compute buffers goes under the family lock (its pool is counted without atomics): the graphs first, as the members would
+    if (share_enabled) {
+        for (auto & r : gf_res_prev) {
+            if (r) {
+                r->reset();
+            }
+        }
+        if (gf_res_reserve) {
+            gf_res_reserve->reset();
+        }
+        sched.reset();
+    }
 }
 
 void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint32_t n_seqs) {
@@ -1188,6 +1239,7 @@ void llama_context::sched_reserve_impl() {
 }
 
 void llama_context::synchronize() {
+    auto fam_lock = family_lock();   // a sibling can release its scheduler (a resize, its destruction) while this one waits for it
     if (!sched) {
         return;
     }
@@ -2163,6 +2215,15 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
     if (fam_lock.owns_lock()) {
         sched_sync_family();   // the work that another context of the family left in the shared buffers is done before this one writes there
     }
+    if (parent_lost()) {
+        LLAMA_LOG_ERROR("%s: the context that this one reads (ctx_other) was freed, nothing is processed\n", __func__);
+        return -1;
+    }
+    // a draft that shares the compute buffers of its target does not reserve a pool of its own while the KV cache of the target is parked on the host (the restore would need a second pool): the target is restored first
+    if (share_enabled && ctx_parent != nullptr && ctx_parent->kv_tier_host) {
+        LLAMA_LOG_ERROR("%s: refused: the KV cache of the target context is on the host tier, restore it first (a decode of the target does)\n", __func__);
+        return LLAMA_KV_TIER_REFUSED;
+    }
     if (moe_cache_unusable) {
         LLAMA_LOG_ERROR("%s: a MoE cache resize failed and the context has no scheduler, resize the cache again first\n", __func__);
         return -1;
@@ -2454,6 +2515,15 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     auto fam_lock = family_lock();   // one context of a family that shares compute buffers works at a time
     if (fam_lock.owns_lock()) {
         sched_sync_family();   // the work that another context of the family left in the shared buffers is done before this one writes there
+    }
+    if (parent_lost()) {
+        LLAMA_LOG_ERROR("%s: the context that this one reads (ctx_other) was freed, nothing is processed\n", __func__);
+        return -1;
+    }
+    // a draft that shares the compute buffers of its target does not reserve a pool of its own while the KV cache of the target is parked on the host (the restore would need a second pool): the target is restored first
+    if (share_enabled && ctx_parent != nullptr && ctx_parent->kv_tier_host) {
+        LLAMA_LOG_ERROR("%s: refused: the KV cache of the target context is on the host tier, restore it first (a decode of the target does)\n", __func__);
+        return LLAMA_KV_TIER_REFUSED;
     }
     if (moe_cache_unusable) {
         LLAMA_LOG_ERROR("%s: a MoE cache resize failed and the context has no scheduler, resize the cache again first\n", __func__);
@@ -3269,6 +3339,10 @@ void llama_context::output_reorder() {
 // no exception leaves this function: if the state after an exception is unknown the context is marked unusable
 int32_t llama_context::moe_cache_resize(size_t size) {
     auto fam_lock = family_lock();
+    if (parent_lost()) {
+        LLAMA_LOG_ERROR("%s: refused: the context that this one reads (ctx_other) was freed\n", __func__);
+        return -1;
+    }
     // the context is only marked unusable if the teardown started and the run did not complete: an exception before that leaves it untouched
     bool teardown_started = false;
     bool run_done = false;
@@ -3539,7 +3613,7 @@ const char * llama_context::moe_cache_info() {
         json += ",\"cache_mib\":" + std::to_string(cache/1048576);
         json += ",\"transit_bytes\":" + std::to_string(transit);                     // in cache_bytes: the transit buffer of the upload stream, 0 if the stream is off, failed or not allocated
         json += ",\"transit_expected_bytes\":" + std::to_string(moe_transit_expected); // what a cache that is built again has when the stream is set up, 0 if it never was
-        json += ",\"host_tier_bytes\":" + std::to_string(moe_cache ? moe_cache->host_tier_bytes() : 0) + ",\"host_tier_touched_bytes\":" + std::to_string(moe_cache ? moe_cache->host_tier_touched_bytes() : 0); // the host memory of the expert host tier (LLAMA_MOE_HOST_TIER_MIB), 0 without one: the memory plan's host domain reads it
+        json += ",\"host_tier_bytes\":" + std::to_string(moe_cache ? moe_cache->host_tier_bytes() : 0); // the host memory of the expert host tier (LLAMA_MOE_HOST_TIER_MIB), 0 without one: the memory plan's host domain reads it
         json += ",\"resizes\":" + std::to_string(moe_resizes);
         json += ",\"failed\":" + std::to_string(moe_resize_fails);
         json += ",\"last_us\":" + std::to_string(moe_resize_last_us);
@@ -5046,6 +5120,10 @@ static bool llama_ctx_resize_cells_shared(const llama_memory_i * mem, uint32_t n
 // a context whose memory is read by another context (the draft of an assistant model) cannot be seen from here: the caller must not resize the target then (the server checks llama_get_ctx_other of its draft)
 int32_t llama_context::memory_resize(uint32_t n_ctx_req, bool dry_run) {
     auto fam_lock = family_lock();
+    if (parent_lost()) {
+        LLAMA_LOG_ERROR("%s: refused: the context that this one reads (ctx_other) was freed\n", __func__);
+        return -1;
+    }
     const uint32_t n_ctx_old     = cparams.n_ctx;
     const uint32_t n_ctx_seq_old = cparams.n_ctx_seq;
 
@@ -6634,6 +6712,10 @@ uint32_t llama_get_sampled_probs_count_ith(llama_context * ctx, int32_t i) {
     ctx->synchronize();
 
     return static_cast<uint32_t>(ctx->get_sampled_probs_count(i));
+}
+
+size_t llama_context_n_dependents(const struct llama_context * ctx) {
+    return ctx->n_dependents();
 }
 
 struct ggml_cgraph * llama_graph_reserve(

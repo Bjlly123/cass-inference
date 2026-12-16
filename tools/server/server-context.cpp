@@ -3844,7 +3844,7 @@ private:
     int64_t              mem_plan_unaccounted_fixed = -1;   // LLAMA_MEM_UNACCOUNTED_MIB, -1: read from the devices
     bool                 mem_plan_unaccounted_seen = false;
     uint64_t             mem_plan_unaccounted_init = 0;
-    bool                 mem_plan_graph_release_observed = false;
+    bool                 mem_plan_host_in_reading = false;   // the caps of the backend: its reading includes host allocations
     uint64_t             mem_plan_dev_total = 0;
     uint64_t             mem_plan_dev_free  = 0;
     llama_mem_plan_state mem_plan;
@@ -4030,10 +4030,7 @@ private:
         mem_phase_backend = caps.backend;
         mem_phase_kind    = caps.unified() ? "unified" : caps.planned() ? "discrete" : "none";
         s.host_budget = (uint64_t) std::max<int64_t>(0, mem_env("LLAMA_MEM_HOST_BUDGET_MIB", 0)) * MIB;   // the library enforces it where it allocates (llama-mem-host.h)
-        {
-            const char * rel = getenv("LLAMA_MEM_GRAPH_RELEASE");
-            mem_plan_graph_release_observed = rel != nullptr && strcmp(rel, "observed") == 0;
-        }
+        mem_plan_host_in_reading = caps.host_in_reading;
         mem_plan_observe();
         if (s.cache_pref == 0) {
             s.cache_pref = s.cache_cur;
@@ -4186,12 +4183,9 @@ private:
             }
             // the consumers of host memory: the host expert tier (belongs to the model: counted once per model), the layers of the KV cache on the host tier, and the device bytes that a restore of them needs
             // (the KV bytes above are the device ones; the slope and the anchors use the whole KV, the layers on the host included)
-            uint64_t host_tier = 0, host_tier_touched = 0, kvh_t = 0, kvh_d = 0, restore = 0;
+            uint64_t host_tier = 0, kvh_t = 0, kvh_d = 0, restore = 0;
             auto tier_of = [&](llama_context * c) {
                 const json mi = json::parse_no_throw(llama_moe_cache_info(c));
-                if (mi.is_object()) {
-                    host_tier_touched += mi.value("host_tier_touched_bytes", (uint64_t) 0);
-                }
                 return mi.is_object() ? mi.value("host_tier_bytes", (uint64_t) 0) : (uint64_t) 0;
             };
             auto kv_of = [&](llama_context * c, uint64_t & host) {
@@ -4246,9 +4240,11 @@ private:
             s.cache_cur   = llama_mem_plan_cache_slots(s, cache_tot);
             s.kv_tgt_cur = kv_t;
             s.kv_dft_cur = kv_d;
-            // the whole tier counts against the budget; only the pages that were written are in what the device reports in use
-            llama_mem_plan_host_set(s, LLAMA_MEM_HOST_EXPERT_TIER, host_tier, host_tier_touched);
+            llama_mem_plan_host_tier_set(s, host_tier);
             llama_mem_plan_kv_tiers_set(s, kvh_t, kvh_d, restore);
+            // the host reservations count in full against the budget; they are taken out of the device reading only where the backend says that its reading includes them
+            llama_mem_plan_host_reading_known(s, mem_plan_host_in_reading);
+            s.reserve_pending = llama_kv_tier_reserve_pending(ctx_tgt) || (ctx_dft != nullptr && llama_kv_tier_reserve_pending(ctx_dft));
             s.ctx_cur    = n;
             s.ctx_dft_cur = n_d;
             llama_mem_plan_compute_seen(s, compute);   // not lowered while any KV is on the host: the restore reserves the whole again
@@ -4303,9 +4299,8 @@ private:
                 }
                 // observed: the untracked memory grew by this much since the plan started; the reserve for the graphs that stay on is released as they appear there
                 s.graph_seen = llama_mem_plan_sat_sub(s.unaccounted, mem_plan_unaccounted_init);
-                // the growth of the untracked memory is not proof of captured graphs (another process on the device is in it too): it releases the reserve only if the backend reports the
-                // captured graphs (no backend does yet) or the operator says that the growth is theirs (LLAMA_MEM_GRAPH_RELEASE=observed)
-                s.graph_captured = mem_plan_graph_release_observed ? s.graph_seen : 0;
+                // the growth of the untracked memory is not proof of captured graphs (another process on the device is in it too): the reserve is released only against what the backend reports
+                // as allocated for captured graphs (s.graph_captured; no backend reports it yet, so it stays 0 and the reserve is kept)
             }
             s.free_known = known && mem_plan_use_free;
             s.dev_free   = free_sum;

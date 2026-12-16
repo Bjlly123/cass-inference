@@ -2628,7 +2628,7 @@ static int test_shared_compute(const std::string & arch_filter, const size_t see
         return n;
     };
 
-    size_t n_tests = 0, n_failed = 0, n_shared = 0, n_relocated = 0;
+    size_t n_tests = 0, n_failed = 0, n_shared = 0, n_relocated = 0, n_race = 0, n_conc = 0;
     common_log_flush(common_log_main());
     LOG(template_row.c_str(), "Model arch.", "Config", "Max NMSE", "Status");
 
@@ -2670,6 +2670,40 @@ static int test_shared_compute(const std::string & arch_filter, const size_t see
             return llama_context_ptr(llama_init_from_model(model.get(), p));
         };
 
+        // with every option unset (sharing off, the default) a target has no registry of its drafts: drafts made concurrently from several threads write nothing in common
+        if (n_conc < 2) {
+            n_conc++;
+            set_env_var("LLAMA_SHARE_COMPUTE_BUFFERS", nullptr);
+            llama_context_ptr t0(make_ctx(256, nullptr));
+            if (t0) {
+                std::vector<llama_context_ptr> made(24);
+                std::vector<std::thread> th;
+                for (int k = 0; k < 4; k++) {
+                    th.emplace_back([&, k]() {
+                        for (int j = 0; j < 6; j++) {
+                            made[k*6 + j] = make_ctx(256, t0.get());
+                        }
+                    });
+                }
+                for (auto & t : th) {
+                    t.join();
+                }
+                size_t n_ok = 0;
+                for (auto & c : made) {
+                    n_ok += c != nullptr;
+                }
+                if (llama_context_n_dependents(t0.get()) != 0) {
+                    LOG("%s: with sharing off the target recorded %zu drafts\n", llama_arch_name(arch), llama_context_n_dependents(t0.get()));
+                    n_failed++;
+                }
+                // drafts first, as upstream requires with the default configuration
+                made.clear();
+                if (n_ok != 24) {
+                    LOG("%s: concurrent draft construction made %zu of 24 contexts\n", llama_arch_name(arch), n_ok);
+                    n_failed++;
+                }
+            }
+        }
         set_env_var("LLAMA_SHARE_COMPUTE_BUFFERS", "1");
         set_env_var("LLAMA_KV_HOST_MIB", "256");   // KV tiers on: the relocation of the target releases its scheduler
         ud.verbosity = LOG_LEVEL_OUTPUT;
@@ -2711,6 +2745,15 @@ static int test_shared_compute(const std::string & arch_filter, const size_t see
                 }
                 pos += n;
             };
+            // a draft whose registration with the target fails half way (between its two lists) leaves nothing behind: the target decodes and is freed as before
+            {
+                set_env_var("LLAMA_TEST_FAIL_REGISTER", "1");
+                llama_context_ptr bad(make_ctx(256, tgt.get()));
+                set_env_var("LLAMA_TEST_FAIL_REGISTER", nullptr);
+                if (bad) {
+                    fail("a draft whose registration failed was created");
+                }
+            }
             step("first", 32);
             step("second", 8);
             // sharing is on: the draft reports no compute buffer of its own (the target counts the shared ones), and the pair together is not larger than the unshared pair
@@ -2807,6 +2850,15 @@ static int test_shared_compute(const std::string & arch_filter, const size_t see
                 const int32_t rh = llama_kv_relocate(tgt.get(), LLAMA_KV_TIER_HOST, nullptr, 0);
                 if (rh == 1) {
                     n_relocated++;
+                    // the draft decodes while the KV cache of its target is parked: it does not reserve a pool of its own, the decode is refused (nothing is processed)
+                    {
+                        common_batch b1(dft.get());
+                        b1.add(tokens[0], 0, 1, true);
+                        const int rr = llama_process(dft.get(), LLAMA_PROCESS_TYPE_DECODE, b1.get());
+                        if (rr != LLAMA_KV_TIER_REFUSED) {
+                            fail("a shared draft decoded while its target was parked");
+                        }
+                    }
                     const int a3 = g_share_attached;
                     step("after the KV cache of the target was relocated", 8);   // the target restores it and reserves again, the draft attaches to the new buffers
                     if (compute_of(dft.get()) != 0) {
@@ -2849,6 +2901,25 @@ static int test_shared_compute(const std::string & arch_filter, const size_t see
                     }
                 }
                 pos += 4*n_it;
+            }
+            // a draft is freed while the target is resized from another thread: the pool is released under the family lock (a few architectures only)
+            if (shared && n_race < 3 && r1 > 0) {
+                n_race++;
+                for (int it = 0; it < 12; it++) {
+                    llama_context_ptr extra(make_ctx(256, tgt.get()));
+                    if (!extra) {
+                        fail("a second draft could not be made");
+                        break;
+                    }
+                    std::atomic<bool> go(false);
+                    std::thread th([&]() {
+                        while (!go.load()) {}
+                        llama_context_resize_ctx(tgt.get(), it % 2 == 0 ? 512 : 256);
+                    });
+                    go.store(true);
+                    extra.reset();
+                    th.join();
+                }
             }
             // the target is left resized (its draft is detached from its buffers and has not decoded since): this is the state in which it is freed next
             if (r1 > 0) {

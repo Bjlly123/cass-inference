@@ -6,6 +6,7 @@
 // a ledger of the process: nothing here allocates device memory or changes what a consumer does when no ceiling is set
 
 #include <cstdint>
+#include <algorithm>
 #include <cstdlib>
 #include <map>
 #include <mutex>
@@ -32,9 +33,11 @@ struct ledger {
     std::map<const void *, std::pair<int, uint64_t>> held;
 };
 
+// never destroyed: an owner that lives in a static of the program (a model kept by a library client) is freed after the statics of this translation unit,
+// and its destructor writes here
 inline ledger & get() {
-    static ledger l;
-    return l;
+    static ledger * l = new ledger;
+    return *l;
 }
 
 // what `owner` holds now (0 removes it)
@@ -71,10 +74,51 @@ inline uint64_t room_for(const void * owner) {
     return b > o ? b - o : 0;
 }
 
-// what `owner` is granted of a request: the request itself, or what the budget leaves (the expert tier is clamped to it before it allocates)
-inline uint64_t grant(const void * owner, uint64_t requested) {
-    const uint64_t room = room_for(owner);
-    return requested < room ? requested : room;
+// reserve `bytes` for `owner` if the budget leaves them (the check and the entry are one step under the mutex, so that two owners cannot both pass); false: nothing was changed
+inline bool try_reserve(const void * owner, int kind, uint64_t bytes) {
+    const uint64_t b = budget_bytes();
+    ledger & l = get();
+    std::lock_guard<std::mutex> lock(l.mutex);
+    if (b > 0) {
+        uint64_t o = 0;
+        for (const auto & [p, kb] : l.held) {
+            if (p != owner) {
+                o += kb.second;
+            }
+        }
+        if (o > b || bytes > b - o) {
+            return false;
+        }
+    }
+    if (bytes == 0) {
+        l.held.erase(owner);
+    } else {
+        l.held[owner] = { kind, bytes };
+    }
+    return true;
+}
+
+// reserve for `owner` what the budget leaves of a request, in one step (the expert tier is clamped to it before it allocates); returns what was reserved
+inline uint64_t reserve_upto(const void * owner, int kind, uint64_t requested) {
+    const uint64_t b = budget_bytes();
+    ledger & l = get();
+    std::lock_guard<std::mutex> lock(l.mutex);
+    uint64_t granted = requested;
+    if (b > 0) {
+        uint64_t o = 0;
+        for (const auto & [p, kb] : l.held) {
+            if (p != owner) {
+                o += kb.second;
+            }
+        }
+        granted = std::min(requested, o < b ? b - o : (uint64_t) 0);
+    }
+    if (granted == 0) {
+        l.held.erase(owner);
+    } else {
+        l.held[owner] = { kind, granted };
+    }
+    return granted;
 }
 
 } // namespace llama_mem_host

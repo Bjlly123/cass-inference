@@ -11,10 +11,12 @@
 #endif
 #include <cstdlib>
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 static int n_failed = 0;
@@ -1647,6 +1649,21 @@ int main() {
             llama_mem_plan_kv_tiers_set(w, 1024 * MIB, 64 * MIB, UINT64_MAX);
             CHECK(llama_mem_plan_limit(w) == 0);
         }
+        // the KV is back on the device but the reservation of the scheduler failed (reserve_pending, nothing on the host): the scratch stays held until one succeeds
+        {
+            auto r = host;
+            llama_mem_plan_kv_tiers_set(r, 0, 0, 0);
+            r.kv_tgt_cur = 1024 * MIB;
+            CHECK(llama_mem_plan_resume_reserve(r) == 0);
+            r.reserve_pending = true;
+            CHECK(llama_mem_plan_resume_reserve(r) == 800 * MIB);
+            CHECK(llama_mem_plan_limit(r) + 800 * MIB == llama_mem_plan_limit(dev));
+            llama_mem_plan_compute_seen(r, 200 * MIB);      // a smaller reading does not become the reference
+            CHECK(r.compute_ref == 800 * MIB);
+            r.reserve_pending = false;                      // the reservation succeeded
+            r.compute = 800 * MIB;
+            CHECK(llama_mem_plan_resume_reserve(r) == 0);
+        }
         // the KV is back on the device and the scheduler with it: nothing is reserved
         auto back = host;
         llama_mem_plan_kv_tiers_set(back, 0, 0, 0);
@@ -1664,6 +1681,16 @@ int main() {
         const uint64_t tracked_no_host = llama_mem_plan_tracked(base());
         const uint64_t dev_used = tracked_no_host + 100 * MIB + 1000 * MIB;
         CHECK(llama_mem_plan_unaccounted(dev_used, llama_mem_plan_tracked(u)) == 1000 * MIB);   // taking the whole tier out of the reading would hide 1900 MiB of it
+        // a backend that does not say that its reading includes host allocations (no backend does yet): nothing is taken out of the reading, the tier is charged in full to the budget
+        {
+            auto k = u;
+            llama_mem_plan_host_reading_known(k, false);
+            CHECK(llama_mem_plan_host_in_reading(k) == 0 && llama_mem_plan_tracked(k) == tracked_no_host);
+            CHECK(llama_mem_plan_limit(k) + 2000 * MIB == llama_mem_plan_limit(base()));
+            CHECK(llama_mem_plan_unaccounted(dev_used, llama_mem_plan_tracked(k)) == 1100 * MIB);   // the written pages stay in the untracked memory: counted twice at worst, never hidden
+            llama_mem_plan_host_reading_known(k, true);
+            CHECK(llama_mem_plan_host_in_reading(k) == 0);   // it does not bring back what was dropped: the caller reports again
+        }
         // a consumer that does not say what is written is taken as written in full (the KV copy on the host is)
         llama_mem_plan_host_set(u, LLAMA_MEM_HOST_KV, 500 * MIB);
         CHECK(llama_mem_plan_host_in_reading(u) == 600 * MIB);
@@ -1687,11 +1714,30 @@ int main() {
         CHECK(llama_mem_host::room_for(&a) == 512 * MIB);       // the tier does not count itself
         llama_mem_host::set(&b, LLAMA_MEM_HOST_OWNER_KV, 200 * MIB);
         CHECK(llama_mem_host::room_for(&a) == 312 * MIB && llama_mem_host::room_for(nullptr) == 12 * MIB);
-        // a 1 GiB tier asked for under a 512 MiB budget is granted what the budget leaves (the tier allocates that, not 1 GiB)
-        CHECK(llama_mem_host::grant(nullptr, 1024 * MIB) == 12 * MIB && llama_mem_host::grant(&b, 100 * MIB) == 100 * MIB);
+        // a 1 GiB tier asked for under a 512 MiB budget is granted what the budget leaves (the tier allocates that, not 1 GiB), and the grant is in the ledger at once
+        int c = 0, d = 0;
+        CHECK(llama_mem_host::reserve_upto(&c, LLAMA_MEM_HOST_OWNER_EXPERT_TIER, 1024 * MIB) == 12 * MIB);
+        CHECK(!llama_mem_host::try_reserve(&d, LLAMA_MEM_HOST_OWNER_KV, 1 * MIB) && llama_mem_host::total_except(&d) == 512 * MIB);   // nothing left: refused, nothing changed
+        CHECK(llama_mem_host::try_reserve(&b, LLAMA_MEM_HOST_OWNER_KV, 200 * MIB));   // its own entry is replaced, not added
+        llama_mem_host::set(&c, LLAMA_MEM_HOST_OWNER_EXPERT_TIER, 0);
         llama_mem_host::set(&b, LLAMA_MEM_HOST_OWNER_KV, 0);
         llama_mem_host::set(&a, LLAMA_MEM_HOST_OWNER_EXPERT_TIER, 0);
-        CHECK(llama_mem_host::grant(nullptr, 1024 * MIB) == 512 * MIB);
+        CHECK(llama_mem_host::reserve_upto(&c, LLAMA_MEM_HOST_OWNER_EXPERT_TIER, 1024 * MIB) == 512 * MIB);
+        llama_mem_host::set(&c, LLAMA_MEM_HOST_OWNER_EXPERT_TIER, 0);
+        // two owners that each want 384 MiB of 512 at the same time: exactly one gets it (the check and the entry are one step)
+        for (int it = 0; it < 300; it++) {
+            std::atomic<bool> go(false);
+            std::atomic<int> won(0);
+            int x = 0, y = 0;
+            std::thread tx([&]() { while (!go.load()) {} if (llama_mem_host::try_reserve(&x, LLAMA_MEM_HOST_OWNER_KV, 384 * MIB)) { won++; } });
+            std::thread ty([&]() { while (!go.load()) {} if (llama_mem_host::try_reserve(&y, LLAMA_MEM_HOST_OWNER_KV, 384 * MIB)) { won++; } });
+            go.store(true);
+            tx.join();
+            ty.join();
+            CHECK(won.load() == 1 && llama_mem_host::total_except(nullptr) == 384 * MIB);
+            llama_mem_host::set(&x, LLAMA_MEM_HOST_OWNER_KV, 0);
+            llama_mem_host::set(&y, LLAMA_MEM_HOST_OWNER_KV, 0);
+        }
         CHECK(llama_mem_host::total_except(nullptr) == 0);
         // the tier registers what it allocates and gives it back when it is freed
         {
