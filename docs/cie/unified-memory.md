@@ -38,6 +38,8 @@ It is a **planning model, not an enforcement**. The operating system and the dri
 
 The ceiling for the capacity is that of the context resize (`LLAMA_CTX_RESIZE_MAX`, default the launch `-c`), the ceiling for the cache is `--moe-cache-max-mib`: a cache size is never granted above it, whatever raised it (for example the floor). Automatic growth needs `LLAMA_CTX_AUTOGROW=1` as before; the idle path shrinks the capacity only when it is on (otherwise the capacity could not come back by itself), and gives the cache back either way. Explicit requests (`POST {"n_ctx": N}`) go through the plan with or without it.
 
+Opt-in extensions of the plan, all off unless `LLAMA_MEM_PHASE_REUSE=1` (or, for the shared compute buffers alone, `LLAMA_SHARE_COMPUTE_BUFFERS=1`) is set (without them the plan is exactly that of `v0.4.0-alpha.1`): `LLAMA_MEM_PHASE_REUSE`, `LLAMA_MEM_GRAPHS` (`auto`, `on`, `off`), `LLAMA_MEM_GRAPH_MIB`, `LLAMA_MEM_HOST_BUDGET_MIB`, and `LLAMA_SHARE_COMPUTE_BUFFERS`; the graph memory of the backend, the draft context sharing the compute buffers of its target, and the host-memory domain with unified-memory devices are described in [phase-memory.md](phase-memory.md).
+
 ## What the numbers are
 
 All sizes are device bytes summed over the devices of the process (buffer types that are not host memory). The state keeps four kinds apart:

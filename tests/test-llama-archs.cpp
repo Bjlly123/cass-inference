@@ -191,6 +191,7 @@ static void usage(char ** argv) {
     LOG("  --rpc <endpoints>        Add RPC servers (comma-separated host:port), must precede -b\n");
     LOG("  --kv-shift               Check K-shift against a decode at the shifted positions (CPU only)\n");
     LOG("  --ctx-resize             Check the run-time resize of the context capacity against a context made at the final size (CPU only)\n");
+    LOG("  --shared-compute         Check a draft context that shares the compute buffers of its target, across live resizes (CPU only)\n");
     LOG("  -h, --help               Show this help message\n\n");
     LOG("Examples:\n");
     LOG("  %s\n", argv[0]);
@@ -2576,6 +2577,210 @@ static int test_ctx_resize(const std::string & arch_filter, const size_t seed, c
     return n_failed == 0 ? 0 : 1;
 }
 
+// the compute buffers that a draft context shares with its target (LLAMA_SHARE_COMPUTE_BUFFERS=1, LLAMA_MEM_PHASE_REUSE): the draft allocates its graphs in the buffers of the target
+// a context made with ctx_other, next to its target, must decode like one that has its own buffers: before a resize of the target, after it (the scheduler of the target is replaced, the draft lets go of
+// the old buffers and attaches to the new ones), after a resize of the draft, and when the target is freed before the draft; and the plan sees one compute buffer, not two
+static int test_shared_compute(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity) {
+    struct user_data_t {
+        struct {
+            ggml_log_callback callback;
+            void * user_data;
+        } log_old;
+
+        int verbosity;
+
+        user_data_t(int verbosity) : verbosity(verbosity) {
+            llama_log_get(&log_old.callback, &log_old.user_data);
+        }
+    };
+    user_data_t ud(verbosity);
+
+    llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+        const user_data_t * ud = (const user_data_t *) user_data;
+        int verbosity = common_log_get_verbosity(level);
+        if (verbosity <= ud->verbosity) {
+            ud->log_old.callback(level, text, ud->log_old.user_data);
+        }
+    }, &ud);
+
+    const std::vector<llama_token> tokens = get_tokens(256, 128, seed);
+
+    size_t max_arch_name_length = 0;
+    for (const llm_arch & arch : llama_arch_all()) {
+        max_arch_name_length = std::max(max_arch_name_length, strlen(llama_arch_name(arch)));
+    }
+    const std::string template_row = "|%" + std::to_string(max_arch_name_length) + "s|%6s|%10s|%s\n";
+
+    const auto compute_of = [](llama_context * c) {
+        size_t n = 0;
+        for (const auto & [buft, mb] : llama_get_memory_breakdown(c)) {
+            GGML_UNUSED(buft);
+            n += mb.compute;
+        }
+        return n;
+    };
+
+    size_t n_tests = 0, n_failed = 0, n_shared = 0;
+    common_log_flush(common_log_main());
+    LOG(template_row.c_str(), "Model arch.", "Config", "Max NMSE", "Status");
+
+    for (const llm_arch & arch : llama_arch_all()) {
+        if (arch == LLM_ARCH_UNKNOWN || !arch_matches(arch_filter, arch) || !arch_supported(arch)) {
+            continue;
+        }
+        if (arch == LLM_ARCH_EAGLE3 || arch == LLM_ARCH_DFLASH || arch == LLM_ARCH_GEMMA4_ASSISTANT) {
+            continue;
+        }
+        const bool encode = arch == LLM_ARCH_T5 || arch == LLM_ARCH_COHERE_ASR_V2 || arch == LLM_ARCH_DREAM || arch == LLM_ARCH_LLADA || arch == LLM_ARCH_LLADA_MOE || arch == LLM_ARCH_RND1;
+        if (encode) {
+            continue;
+        }
+        const bool moe = moe_mandatory(arch);   // one configuration per architecture is enough here
+        gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe, 4);
+        if (arch == LLM_ARCH_BAILINGMOE3) {
+            GGML_ASSERT(gguf_remove_key(gguf_ctx.get(), "bailingmoe3.kda.safe_gate") >= 0);
+        }
+        llama_model_ptr model;
+        try {
+            model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {});
+        } catch (const std::exception & err) {
+            LOG(template_row.c_str(), llama_arch_name(arch), moe ? "MoE" : "Dense", "", "\033[1;31mERROR\033[0m (model load)");
+            n_tests++;
+            n_failed++;
+            continue;
+        }
+        const auto make_ctx = [&](uint32_t n_ctx, llama_context * other) {
+            llama_context_params p = llama_context_default_params();
+            p.n_ctx           = n_ctx;
+            p.n_threads       = 4;
+            p.n_threads_batch = 4;
+            p.n_ubatch        = 64;
+            p.n_seq_max       = 2;
+            p.kv_unified      = true;
+            p.swa_full        = true;
+            p.ctx_other       = other;
+            return llama_context_ptr(llama_init_from_model(model.get(), p));
+        };
+
+        set_env_var("LLAMA_SHARE_COMPUTE_BUFFERS", "1");
+        ud.verbosity = LOG_LEVEL_OUTPUT;
+        llama_context_ptr ref_t(make_ctx(256, nullptr));   // two contexts with buffers of their own
+        llama_context_ptr ref_d(make_ctx(256, nullptr));
+        llama_context_ptr tgt(make_ctx(256, nullptr));
+        llama_context_ptr dft(tgt ? make_ctx(256, tgt.get()) : nullptr);
+        ud.verbosity = verbosity;
+        if (!ref_t || !ref_d || !tgt || !dft || llama_get_memory(ref_t.get()) == nullptr) {
+            LOG(template_row.c_str(), llama_arch_name(arch), moe ? "MoE" : "Dense", "", "\033[1;33mSKIP\033[0m (context)");
+            set_env_var("LLAMA_SHARE_COMPUTE_BUFFERS", nullptr);
+            continue;
+        }
+
+        n_tests++;
+        std::string status = "\033[1;32mOK\033[0m";
+        double worst = 0.0;
+        bool ok = true;
+        const auto fail = [&](const std::string & what) {
+            if (ok) {
+                status = "\033[1;31mFAIL\033[0m (" + what + ")";
+            }
+            ok = false;
+        };
+        try {
+            llama_model * m = model.get();
+            // every step decodes the same tokens in the shared pair and in the unshared pair, alternating target and draft as a speculative decode does
+            llama_pos pos = 0;
+            const auto step = [&](const char * name, uint32_t n) {
+                const std::vector<float> a = decode_logits_seq(m, ref_t.get(), tokens, (uint32_t) pos, n, pos, 0);
+                const std::vector<float> b = decode_logits_seq(m, tgt.get(),   tokens, (uint32_t) pos, n, pos, 0);
+                const std::vector<float> c = decode_logits_seq(m, ref_d.get(), tokens, (uint32_t) pos, n, pos, 0);
+                const std::vector<float> d = decode_logits_seq(m, dft.get(),   tokens, (uint32_t) pos, n, pos, 0);
+                const double e = std::max(nmse(a, b), nmse(c, d));
+                worst = std::max(worst, std::isnan(e) ? 1.0 : e);
+                if (!(e <= 1e-6)) {
+                    fail(std::string(name) + " logits");
+                }
+                pos += n;
+            };
+            step("first", 32);
+            step("second", 8);
+            // sharing is on: the draft reports no compute buffer of its own (the target counts the shared ones), and the pair together is not larger than the unshared pair
+            const bool shared = compute_of(dft.get()) == 0 && compute_of(tgt.get()) > 0;
+            if (shared) {
+                n_shared++;
+                if (compute_of(tgt.get()) + compute_of(dft.get()) > compute_of(ref_t.get()) + compute_of(ref_d.get())) {
+                    fail("shared buffers larger than two");
+                }
+            }
+            // the target grows: its scheduler is replaced, the draft lets go of the old buffers
+            ud.verbosity = verbosity >= LOG_LEVEL_INFO ? verbosity : LOG_LEVEL_OUTPUT;
+            const int32_t r1 = llama_context_resize_ctx(tgt.get(), 512);
+            const int32_t r2 = llama_context_resize_ctx(ref_t.get(), 512);
+            ud.verbosity = verbosity;
+            if (r1 != r2) {
+                fail("resize of the target (status differs from the unshared one)");
+            }
+            if (r1 > 0) {
+                step("after the target grew", 16);
+                if (shared && compute_of(dft.get()) != 0) {
+                    fail("the draft did not attach to the new buffers");
+                }
+                // the draft grows too, as the server resizes both
+                ud.verbosity = verbosity >= LOG_LEVEL_INFO ? verbosity : LOG_LEVEL_OUTPUT;
+                const int32_t d1 = llama_context_resize_ctx(dft.get(), 512);
+                const int32_t d2 = llama_context_resize_ctx(ref_d.get(), 512);
+                ud.verbosity = verbosity;
+                if (d1 != d2) {
+                    fail("resize of the draft");
+                }
+                step("after the draft grew", 16);
+                // and back: a shrink replaces both schedulers again
+                const int32_t t3 = llama_context_resize_ctx(tgt.get(), 256);
+                const int32_t t4 = llama_context_resize_ctx(ref_t.get(), 256);
+                if (t3 != t4) {
+                    fail("shrink of the target");
+                }
+                step("after the target shrank", 8);
+            }
+            // the target is freed before its draft (upstream asserts that the draft goes first): the draft keeps working with a scheduler of its own
+            tgt.reset();
+            ref_t.reset();
+            {
+                const std::vector<float> c = decode_logits_seq(m, ref_d.get(), tokens, (uint32_t) pos, 8, pos, 0);
+                const std::vector<float> d = decode_logits_seq(m, dft.get(),   tokens, (uint32_t) pos, 8, pos, 0);
+                const double e = nmse(c, d);
+                worst = std::max(worst, std::isnan(e) ? 1.0 : e);
+                if (!(e <= 1e-6)) {
+                    fail("the draft after the target was freed");
+                }
+            }
+        } catch (const std::exception & err) {
+            fail(std::string("exception: ") + err.what());
+        }
+        set_env_var("LLAMA_SHARE_COMPUTE_BUFFERS", nullptr);
+        if (!ok) {
+            n_failed++;
+        }
+        char worst_str[16];
+        snprintf(worst_str, sizeof(worst_str), "%.2e", worst);
+        LOG(template_row.c_str(), llama_arch_name(arch), moe ? "MoE" : "Dense", worst_str, status.c_str());
+    }
+
+    LOG("architectures whose draft shared the compute buffers of its target: %zu of %zu\n", n_shared, n_tests);
+    if (arch_filter.empty() && n_tests > 0 && n_shared == 0) {
+        LOG("no architecture shared the compute buffers: the run proves nothing\n");
+        n_failed++;
+    }
+    if (n_tests == 0) {
+        LOG("Summary: no tests executed\n");
+    } else if (n_failed == 0) {
+        LOG("Summary: all %zu test(s) passed\n", n_tests);
+    } else {
+        LOG("Summary: %zu test(s) executed, %zu failed\n", n_tests, n_failed);
+    }
+    llama_log_set(ud.log_old.callback, ud.log_old.user_data);
+    return n_failed == 0 ? 0 : 1;
+}
+
 static bool add_rpc_devices(const std::string & endpoints) {
     ggml_backend_reg_t rpc_reg = ggml_backend_reg_by_name("RPC");
     if (rpc_reg == nullptr) {
@@ -2616,6 +2821,7 @@ int main(int argc, char ** argv) {
     const char * target_backend = nullptr;
     bool kv_shift = false;
     bool ctx_resize = false;
+    bool shared_compute = false;
 
     int verbosity = LOG_LEVEL_ERROR;
 
@@ -2695,6 +2901,8 @@ int main(int argc, char ** argv) {
             }
         } else if (strcmp(argv[i], "--kv-shift") == 0) {
             kv_shift = true;
+        } else if (strcmp(argv[i], "--shared-compute") == 0) {
+            shared_compute = true;
         } else if (strcmp(argv[i], "--ctx-resize") == 0) {
             ctx_resize = true;
         } else {
@@ -2717,6 +2925,9 @@ int main(int argc, char ** argv) {
         }
         if (kv_shift) {
             return test_kv_shift(arch_filter, seed, stdev, verbosity);
+        }
+        if (shared_compute) {
+            return test_shared_compute(arch_filter, seed, stdev, verbosity);
         }
         if (ctx_resize) {
             return test_ctx_resize(arch_filter, seed, stdev, verbosity);

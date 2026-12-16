@@ -1,0 +1,55 @@
+# Phase-dependent memory and hardware-aware planning
+
+Status: **experimental**, opt-in. Everything here lives inside the unified memory plan ([unified-memory.md](unified-memory.md)): it needs `LLAMA_MEM_BUDGET_MIB`, and with `LLAMA_MEM_PHASE_REUSE` unset (or `0`) the engine behaves exactly as in `v0.4.0-alpha.1` (the new plan fields are all zero, so every number of the plan is unchanged).
+
+## Where the device memory goes, by phase
+
+| Phase | Device memory | Kind |
+|---|---|---|
+| load | model weights, KV cache, draft (MTP) context, expert cache | permanent (the cache is expensive to rebuild: it starts empty) |
+| load / reserve | compute buffer per context (sized by the worst-case prompt graph, never shrinks) | permanent buffer, temporary use; rebuilt on every context or cache resize |
+| prefill | expert uploads into the scheduler scratch inside the compute buffer; pinned host staging (host) | temporary |
+| prefill / decode / verify | backend pool (`ggml_cuda_pool_leg` on HIP without VMM keeps freed temporaries) and captured HIP graphs, one per distinct graph shape | retained by the backend; appears after the first long prompt; about 1.9 GiB at 7000 tokens with MTP on an RX 6800 XT |
+| MTP draft | the draft context's own compute buffer (516 MiB at `-ub 512`, next to 538 MiB of the target) | permanent, idle most of the time |
+| context growth | new memory module built next to the old one | transient peak |
+| cache resize | old cache released, scheduler released, new cache, scheduler reserved again | transient, cache empty afterwards |
+
+## What this adds
+
+### 1. Graphs: held back, or turned off and given to the cache (`LLAMA_MEM_PHASE_REUSE=1`)
+
+Captured graphs keep device memory that the plan cannot see before the first long prompt. With the opt-in and a budget the plan decides, **at load, before the first graph is computed** (the switch of the backend, `GGML_CUDA_DISABLE_GRAPHS`, is read once, at the warm-up):
+
+| Device | `LLAMA_MEM_GRAPHS=auto` (default) |
+|---|---|
+| HIP on a discrete GPU (the measured case, [performance-configuration.md](performance-configuration.md)) | graphs **off** (the same kernels, `GGML_CUDA_DISABLE_GRAPHS=1` set by the server), the estimate is credited to the expert cache |
+| CUDA, or HIP on an integrated GPU (not measured) | graphs stay on, nothing is held unless `LLAMA_MEM_GRAPH_MIB` is set |
+| Vulkan, Metal, CPU | nothing to recover |
+
+`LLAMA_MEM_GRAPHS=on` keeps the graphs and the plan holds the estimate back from the limit; `off` forces them off. An operator who already set `GGML_CUDA_DISABLE_GRAPHS` is respected: the plan does not set it again, and credits nothing unless `LLAMA_MEM_GRAPH_MIB` is given (the budget was sized with the graphs off).
+
+`LLAMA_MEM_GRAPH_MIB` is the estimate (default **1900** on the measured device, 0 elsewhere). The plan keeps three numbers apart, all in `GET /moe-cache` `mem_plan.phase`:
+
+- **requested** `graph_requested_mib`: the estimate;
+- **reserved** `graph_reserved_mib` / `graph_held_mib`: what the limit holds back while the graphs are on; it is released as the untracked device memory grows (`graph_observed_mib`, measured from the start of the plan), so the memory is never counted twice;
+- **credited** `graph_credit_mib`: added to the preferred size of the expert cache (`cache_pref`, and to the ceiling if the cache was at it). At start the cache (empty) is grown to it through the normal plan transaction (`last_transaction.kind` `phase_credit`), as far as the plan says it fits, within the margin and the free memory of the device. The saving is **cache capacity**, not a counter: read it in `cache_mib` and in the device free memory.
+
+The credit is an estimate from one measurement; check `graph_observed_mib` and the device peak after your longest prompt, and set `LLAMA_MEM_GRAPH_MIB` to your own figure. Keep the margin at 512 MiB or more.
+
+### 2. Shared compute buffers of the draft context (upstream d316259b1)
+
+With `LLAMA_SHARE_COMPUTE_BUFFERS=1` (or `LLAMA_MEM_PHASE_REUSE=1` with a budget) the draft (MTP) context allocates its graphs in the compute buffers of the target: one buffer instead of two. The plan sees it as one `compute` (the child reports none). Upstream shares by default and never replaces the target's scheduler; CIE replaces it on every context or cache resize, so the port adds: before a scheduler that has children is replaced or freed, its children release their graphs and scheduler (they attach to the new scheduler at their next reserve, otherwise they would keep the old buffers alive next to the new ones); a child that cannot attach builds its own scheduler; the target can be freed before the draft; null schedulers are tolerated. Off by default.
+
+### 3. Memory domains and capabilities (for the host tier and the host-resident KV)
+
+`llama_mem_caps` (`src/llama-mem-caps.h`) is read from the device type and properties, never from a name: `GPU` is discrete memory, `IGPU` is unified memory (one pool shared by the device and the host); it also carries total and free memory, host buffer, async, events and buffer-from-host-pointer support, and the backend name.
+
+The plan has a host domain: `host_budget` (`LLAMA_MEM_HOST_BUDGET_MIB`, 0 = none) and a reservation per consumer (`LLAMA_MEM_HOST_EXPERT_TIER`, `LLAMA_MEM_HOST_KV`, `LLAMA_MEM_HOST_STAGING`) reported with `llama_mem_plan_host_set` (server: `mem_plan_set_host`), granted with `llama_mem_plan_host_request`. On a **discrete** GPU the host reservations count against the host budget only. On a **unified** device they count against the one budget together with the device bytes, once: the limit is lowered by them, and they are counted as tracked memory so that they do not reappear in the untracked device memory. `reclaimable` is a reported entry for device bytes that their owner can give back (it is never counted as free).
+
+## What is not done
+
+The upstream commit f8b2ea0be (prefill scratch used as expert cache during decode) is **not** ported: it keeps its state in the cache object and assumes the scheduler is never rebuilt, which CIE does on every live resize (stale banks would give silent wrong experts), it excludes the shared draft buffers, and it needs its own plan entry. See the worker report for the reconciliation.
+
+## Tests
+
+`test-mem-plan` (no device: decisions, UMA single budget, host grants, refusal paths unchanged, everything off equal to v0.4), `test-alloc` (ggml shared buffers), `test-llama-archs --shared-compute` (CPU, every architecture: a draft with `ctx_other` decodes like an unshared one across a resize of the target, a resize of the draft, a shrink, and the target freed first). No GPU test was run by the author.
