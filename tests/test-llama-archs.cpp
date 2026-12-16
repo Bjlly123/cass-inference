@@ -2580,6 +2580,9 @@ static int test_ctx_resize(const std::string & arch_filter, const size_t seed, c
 // the compute buffers that a draft context shares with its target (LLAMA_SHARE_COMPUTE_BUFFERS=1, LLAMA_MEM_PHASE_REUSE): the draft allocates its graphs in the buffers of the target
 // a context made with ctx_other, next to its target, must decode like one that has its own buffers: before a resize of the target, after it (the scheduler of the target is replaced, the draft lets go of
 // the old buffers and attaches to the new ones), after a resize of the draft, and when the target is freed before the draft; and the plan sees one compute buffer, not two
+// how many times a context attached to the compute buffers of its parent (the log line of sched_new)
+static int g_share_attached = 0;
+
 static int test_shared_compute(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity) {
     struct user_data_t {
         struct {
@@ -2597,6 +2600,9 @@ static int test_shared_compute(const std::string & arch_filter, const size_t see
 
     llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
         const user_data_t * ud = (const user_data_t *) user_data;
+        if (strstr(text, "sharing the compute buffers of the parent context") != nullptr) {
+            g_share_attached++;
+        }
         int verbosity = common_log_get_verbosity(level);
         if (verbosity <= ud->verbosity) {
             ud->log_old.callback(level, text, ud->log_old.user_data);
@@ -2720,26 +2726,39 @@ static int test_shared_compute(const std::string & arch_filter, const size_t see
                 fail("resize of the target (status differs from the unshared one)");
             }
             if (r1 > 0) {
+                const int a0 = g_share_attached;
                 step("after the target grew", 16);
                 if (shared && compute_of(dft.get()) != 0) {
                     fail("the draft did not attach to the new buffers");
                 }
+                // the draft let go of the old buffers and attached to the new ones: a draft that kept the old pool alive would not log an attachment
+                if (shared && g_share_attached <= a0) {
+                    fail("the draft did not attach again after the target grew");
+                }
                 // the draft grows too, as the server resizes both
                 ud.verbosity = verbosity >= LOG_LEVEL_INFO ? verbosity : LOG_LEVEL_OUTPUT;
+                const int a1 = g_share_attached;
                 const int32_t d1 = llama_context_resize_ctx(dft.get(), 512);
                 const int32_t d2 = llama_context_resize_ctx(ref_d.get(), 512);
                 ud.verbosity = verbosity;
                 if (d1 != d2) {
                     fail("resize of the draft");
                 }
+                if (shared && d1 > 0 && g_share_attached <= a1) {
+                    fail("the draft did not attach again after its own resize");
+                }
                 step("after the draft grew", 16);
                 // and back: a shrink replaces both schedulers again
+                const int a2 = g_share_attached;
                 const int32_t t3 = llama_context_resize_ctx(tgt.get(), 256);
                 const int32_t t4 = llama_context_resize_ctx(ref_t.get(), 256);
                 if (t3 != t4) {
                     fail("shrink of the target");
                 }
                 step("after the target shrank", 8);
+                if (shared && t3 > 0 && g_share_attached <= a2) {
+                    fail("the draft did not attach again after the target shrank");
+                }
             }
             // the target is freed before its draft (upstream asserts that the draft goes first): the draft keeps working with a scheduler of its own
             tgt.reset();
