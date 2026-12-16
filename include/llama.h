@@ -1196,7 +1196,7 @@ extern "C" {
     // On-device sequence checkpoints (LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) are refused while any layer is on the host tier, and a relocation drops them (their tensors are replaced)
 
     // [EXPERIMENTAL] JSON with the KV tier state: enabled, layers, layers_host, device_bytes, host_bytes (what the KV holds on each tier), host_max_bytes, counters, the last error
-    // Any thread: it is a copy made after each change; the string is valid until the next call of this function on the same context from the same thread (another context has its own)
+    // Any thread: it is a copy made after each change; the string is valid until the next call of this function on the same context from the same thread, or until the context is freed (another context has its own); copy it before freeing the context
     LLAMA_API const char * llama_kv_tier_info(struct llama_context * ctx);
 
     // [EXPERIMENTAL] True while the compute buffers released by a tier move have not been reserved again (a refused decode leaves it set): llama_kv_relocate(DEVICE) reserves them
@@ -1857,6 +1857,8 @@ extern "C" {
         enum ggml_opt_optimizer_type optimizer_type;
     };
 
+    // Refused (an error is logged, nothing is initialized) while layers of the KV cache are on the host tier or a reservation of the compute buffers is pending (KV tiers, see llama_kv_relocate):
+    // a llama_opt_epoch that follows logs an error and does nothing, it leaves the result objects as they are. There is no status API for this in this release (known limit): restore the KV cache first
     LLAMA_API void llama_opt_init(struct llama_context * lctx, struct llama_model * model, struct llama_opt_params lopt_params);
 
     LLAMA_API void llama_opt_epoch(

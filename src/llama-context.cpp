@@ -656,15 +656,24 @@ llama_context::llama_context(
 }
 
 // the copies of llama_kv_tier_info: one for each context and calling thread, they leave with their context
-static std::mutex kv_tier_info_mutex;
-static std::map<std::pair<const llama_context *, std::thread::id>, std::string> kv_tier_info_copies;
+// the registry is never destroyed (a heap object that is never deleted): a context that a static of the program owns can be freed after the statics of this translation unit
+struct kv_tier_info_registry {
+    std::mutex mutex;
+    std::map<std::pair<const llama_context *, std::thread::id>, std::string> copies;
+};
+
+static kv_tier_info_registry & kv_tier_info_reg() {
+    static kv_tier_info_registry * r = new kv_tier_info_registry;
+    return *r;
+}
 
 static void kv_tier_info_forget(const llama_context * ctx) noexcept {
     try {
-        std::lock_guard<std::mutex> lock(kv_tier_info_mutex);
-        auto it = kv_tier_info_copies.lower_bound({ ctx, std::thread::id() });
-        while (it != kv_tier_info_copies.end() && it->first.first == ctx) {
-            it = kv_tier_info_copies.erase(it);
+        auto & reg = kv_tier_info_reg();
+        std::lock_guard<std::mutex> lock(reg.mutex);
+        auto it = reg.copies.lower_bound({ ctx, std::thread::id() });
+        while (it != reg.copies.end() && it->first.first == ctx) {
+            it = reg.copies.erase(it);
         }
     } catch (...) {
     }
@@ -2086,9 +2095,9 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
         return -1;
     }
 
-    // KV tiers: the reservation of the compute buffers comes before anything of the context is touched (embd_seq, the counters): a refusal leaves the context as it was
-    // contained when the KV cache was just restored, and while a reservation is pending after a tier move (a refused decode leaves the layers on the device and nothing reserved)
-    if (!sched_reserve_checked(kv_restored || kv_tier_reserve_pending)) {
+    // KV tiers, recovery only: after the KV cache was restored, or while a reservation is pending after a tier move (a refused decode leaves the layers on the device and nothing reserved),
+    // the reservation comes first and a failure of it is a refusal before anything of the context is touched; every other call reserves where the baseline does
+    if ((kv_restored || kv_tier_reserve_pending) && !sched_reserve_checked(true)) {
         return LLAMA_KV_TIER_REFUSED;
     }
 
@@ -2103,6 +2112,8 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
     if (t_compute_start_us == 0) {
         t_compute_start_us = ggml_time_us();
     }
+
+    sched_reserve();
 
     n_queued_tokens += n_tokens;
 
@@ -2438,9 +2449,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         return -1;
     }
 
-    // KV tiers: the reservation of the compute buffers comes before anything of the context is touched (embd_seq, the counters): a refusal leaves the context as it was
-    // contained when the KV cache was just restored, and while a reservation is pending after a tier move (a refused decode leaves the layers on the device and nothing reserved)
-    if (!sched_reserve_checked(kv_restored || kv_tier_reserve_pending)) {
+    // KV tiers, recovery only: after the KV cache was restored, or while a reservation is pending after a tier move (a refused decode leaves the layers on the device and nothing reserved),
+    // the reservation comes first and a failure of it is a refusal before anything of the context is touched; every other call reserves where the baseline does
+    if ((kv_restored || kv_tier_reserve_pending) && !sched_reserve_checked(true)) {
         return LLAMA_KV_TIER_REFUSED;
     }
 
@@ -2459,6 +2470,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     output_swaps.clear();
     embd_batch_idxs.clear();
+
+    sched_reserve();
 
     bool did_optimize = false;
 
@@ -5501,8 +5514,9 @@ void llama_context::kv_tier_sync() noexcept {
 const char * llama_context::kv_tier_info() {
     // a copy for each thread and context: the HTTP threads of the server read it while the decoding thread publishes, and the string of the target stays valid while the draft is asked
     try {
-        std::lock_guard<std::mutex> lock_copies(kv_tier_info_mutex);
-        std::string & s = kv_tier_info_copies[{ this, std::this_thread::get_id() }];
+        auto & reg = kv_tier_info_reg();
+        std::lock_guard<std::mutex> lock_copies(reg.mutex);
+        std::string & s = reg.copies[{ this, std::this_thread::get_id() }];
         std::lock_guard<std::mutex> lock(kv_tier_mutex);
         s = kv_tier_pub.empty() ? std::string("{\"enabled\":false}") : kv_tier_pub;
         return s.c_str();
