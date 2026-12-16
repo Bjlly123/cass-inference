@@ -310,7 +310,7 @@ public:
         }
         int64_t v = 0;
         for (const char * c = s; *c != '\0'; ++c) {
-            if (*c < '0' || *c > '9' || v > (INT64_MAX - 9)/10) {
+            if (*c < '0' || *c > '9' || v > (INT64_MAX - (*c - '0'))/10) {
                 if (valid != nullptr) {
                     *valid = false;
                 }

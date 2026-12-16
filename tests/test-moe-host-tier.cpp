@@ -592,6 +592,12 @@ static void test_max_batch() {
     CHECK(T::parse_max_batch("12x", &valid) == 1024 && !valid);
     CHECK(T::parse_max_batch("99999999999999999999999", &valid) == 1024 && !valid);
     CHECK(T::parse_max_batch("512") == 512);
+    // the largest value is valid (the overflow check looks at the digit that is added), one more is not
+    CHECK(T::parse_max_batch("9223372036854775807", &valid) == INT64_MAX && valid);
+    CHECK(T::parse_max_batch("9223372036854775806", &valid) == INT64_MAX - 1 && valid);
+    CHECK(T::parse_max_batch("9223372036854775808", &valid) == 1024 && !valid);
+    CHECK(T::parse_max_batch("9223372036854775810", &valid) == 1024 && !valid);
+    CHECK(T::serves_batch(INT64_MAX, 1025));
 }
 
 static void test_off() {

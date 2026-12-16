@@ -573,6 +573,9 @@ struct moe_cache_reader {
 
     // the host expert tier (LLAMA_MOE_HOST_TIER_MIB), nullptr = off: the reads that finish are admitted to it, and ranges that hold a tier entry are copied from it
     llama_moe_host_tier * tier = nullptr;
+    // pieces are cut at expert boundaries so that each expert is admitted by the read that holds it; off for the ubatches that the tier does not serve (above
+    // LLAMA_MOE_HOST_TIER_MAX_BATCH): they read with the piece boundaries of a build without a tier and admit the whole experts that a completed piece holds
+    bool tier_cut = true;
     std::vector<tier_part> tier_parts; // of the pieces of the current upload
 
     // the workers read pieces[n_taken, n_ready), the calling thread uploads them in order
@@ -964,7 +967,7 @@ struct moe_cache_reader {
                 const size_t offs   = (r.src - f->addr) + done;
                 const size_t skew   = offs & (f->align - 1);
                 size_t n = std::min(r.size - done, slot_size - skew);
-                if (tier != nullptr && n < r.size - done) {
+                if (tier != nullptr && tier_cut && n < r.size - done) {
                     n = tier->cut_at_expert(r.src + done, n); // no expert is cut between two pieces: each one is admitted by the read that holds it
                 }
                 const size_t n_read = GGML_PAD(skew + n, f->align);
@@ -1081,7 +1084,8 @@ struct moe_cache_reader {
                 const size_t span = std::max(p.span, p.skew + p.n);
                 const size_t got  = std::max(p.got, span);
                 prof->bytes_ssd_returned += got;
-                prof->read_unused_readahead += span;
+                prof->read_unused_readahead += p.n;          // the payload that was read and not used
+                prof->read_padding_align += span - p.n;      // the alignment of the read
                 prof->read_retry_discarded += got - span;
             }
             if (p.buf != nullptr && state[i] == 1) {
@@ -2031,7 +2035,41 @@ struct moe_cache_readahead {
             }
         }
         if (rn == nullptr) {
-            return false;
+            // a range that spans several runs (the callback merged experts around one that the tier held, which was disabled since): bytes of it that the verification
+            // rejected come from the mapping, not from a second read; the rest is read by the caller
+            std::unique_lock<std::mutex> lock(mutex);
+            bool rejected = false;
+            for (const run & x : j.runs) {
+                const uint8_t * lo = std::max(r.src, x.src);
+                const uint8_t * hi = std::min(r.src + r.size, x.src + x.len);
+                if (lo >= hi) {
+                    continue;
+                }
+                const size_t xa  = x.skew + (size_t) (lo - x.src);
+                const size_t xp0 = x.piece0 + xa / moe_cache_reader::slot_size;
+                const size_t xp1 = x.piece0 + (xa + (size_t) (hi - lo) - 1) / moe_cache_reader::slot_size;
+                cv_done.wait(lock, [&] {
+                    for (size_t i = xp0; i <= xp1 && i < j.state.size(); ++i) {
+                        if (j.state[i] == 0) {
+                            return false;
+                        }
+                    }
+                    return true;
+                });
+                for (size_t i = xp0; i <= xp1 && i < j.state.size(); ++i) {
+                    rejected = rejected || (j.state[i] == 2 && j.pieces[i].rejected != 0);
+                }
+            }
+            if (!rejected) {
+                return false;
+            }
+            lock.unlock();
+            ggml_backend_tensor_set_async(be, r.dst, r.src, r.offs, r.size);
+            if (prof) {
+                prof->bytes_mmap += r.size;
+                prof->n_mmap++;
+            }
+            return true;
         }
         const size_t a  = rn->skew + (size_t) (r.src - rn->src);
         const size_t p0 = rn->piece0 + a / moe_cache_reader::slot_size;
@@ -2618,6 +2656,13 @@ struct llama_moe_cache::impl {
     bool tier_serves() const {
         return llama_moe_host_tier::serves_batch(tier_max_batch, tier_tokens);
     }
+    // the ubatch whose experts are copied has n tokens (0 = none): the reader cuts its pieces at expert boundaries only for a ubatch that the tier serves
+    void set_tier_tokens(int64_t n) {
+        tier_tokens = n;
+        if (reader) {
+            reader->tier_cut = tier_serves();
+        }
+    }
     std::vector<bool> ra_used; // the experts the ubatch selects in layer ra_il
 
     // a ubatch reads ahead if it has at least ra_min_tokens tokens and selects experts at least ra_min_sel times per expert of the layer
@@ -3111,11 +3156,15 @@ struct llama_moe_cache::impl {
         try {
             setup_host_tier_impl(model);
         } catch (...) {
-            LLAMA_LOG_WARN("%s: no host expert tier, its setup failed (memory)\n", __func__);
+            // nothing is published when the setup throws (see setup_host_tier_impl): the context goes on without a tier
             tier_ok.clear();
             host_tier.reset();
             if (reader) {
                 reader->tier = nullptr;
+            }
+            try {
+                LLAMA_LOG_WARN("%s: no host expert tier, its setup failed (memory)\n", __func__);
+            } catch (...) {
             }
         }
     }
@@ -3202,18 +3251,19 @@ struct llama_moe_cache::impl {
                     LLAMA_LOG_WARN("%s: a region of experts of %s overlaps another, it does not use the host tier\n", __func__, w->name);
                 }
             }
+            // everything that can fail (the regions, the messages: a log allocates) is done before the tier is published; what follows cannot throw
+            LLAMA_LOG_INFO("%s: host expert tier: %.0f MiB of host memory (%zu pages of %zu KiB), %s, for %zu expert tensors (%.2f GiB of experts read with direct I/O)%s\n", __func__,
+                t->capacity()/1024.0/1024.0, t->capacity()/llama_moe_host_tier::page_size, llama_moe_host_tier::page_size/1024, t->evicting ? "LRU" : "fill (no eviction)", n_tensors,
+                tier_experts_bytes/1024.0/1024.0/1024.0, t->verify ? ", verify" : "");
+            if (tier_max_batch > 0) {
+                LLAMA_LOG_INFO("%s: the host tier serves ubatches of up to %lld tokens, larger ones read as without it (LLAMA_MOE_HOST_TIER_MAX_BATCH)\n", __func__, (long long) tier_max_batch);
+            }
             if (created) {
-                model.moe_host_tier = t; // published only when the setup has succeeded
+                model.moe_host_tier = t; // published last: a shared_ptr assignment does not throw
             }
         }
         host_tier = t;
         reader->tier = t.get();
-        LLAMA_LOG_INFO("%s: host expert tier: %.0f MiB of host memory (%zu pages of %zu KiB), %s, for %zu expert tensors (%.2f GiB of experts read with direct I/O)%s\n", __func__,
-            t->capacity()/1024.0/1024.0, t->capacity()/llama_moe_host_tier::page_size, llama_moe_host_tier::page_size/1024, t->evicting ? "LRU" : "fill (no eviction)", n_tensors,
-            tier_experts_bytes/1024.0/1024.0/1024.0, t->verify ? ", verify" : "");
-        if (tier_max_batch > 0) {
-            LLAMA_LOG_INFO("%s: the host tier serves ubatches of up to %lld tokens, larger ones read as without it (LLAMA_MOE_HOST_TIER_MAX_BATCH)\n", __func__, (long long) tier_max_batch);
-        }
     }
 
     // the entry that the copy of expert e of w takes from the tier, pinned for one range (the reader releases it), or none
@@ -3843,7 +3893,7 @@ struct llama_moe_cache::impl {
 
     // at the end of a graph: reads that nobody started are dropped whatever the profile setting, the others finish and are released by the next ubatch
     void ra_cancel() {
-        tier_tokens = 0;
+        set_tier_tokens(0);
         if (ra) {
             ra->cancel_queued();
         }
@@ -3902,7 +3952,7 @@ struct llama_moe_cache::impl {
     }
 
     void ra_begin(const ggml_tensor * w, const std::vector<bool> & used, int64_t n_tokens) {
-        tier_tokens = n_tokens;
+        set_tier_tokens(n_tokens);
         ra_cur = -1;
         if (!ra) {
             return;
@@ -4785,7 +4835,7 @@ struct llama_moe_cache::impl {
         const int32_t n_used = l.n_used;
         GGML_ASSERT(n_used > 0 && ggml_nelements(sel) % n_used == 0);
         const int64_t n_tokens = ggml_nelements(sel)/n_used;
-        tier_tokens = n_tokens;
+        set_tier_tokens(n_tokens);
 
         ids.resize(ggml_nelements(sel));
         ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));
