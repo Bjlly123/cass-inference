@@ -33,6 +33,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <atomic>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
@@ -657,10 +658,18 @@ llama_context::llama_context(
 
 // the copies of llama_kv_tier_info: one for each context and calling thread, they leave with their context
 // the registry is never destroyed (a heap object that is never deleted): a context that a static of the program owns can be freed after the statics of this translation unit
+// a calling thread is known by a token that is never given to another thread (not by std::thread::id, which the system can give to a new thread after one exits):
+// a string that a thread handed to another stays valid after the first thread exits, until the context is freed (the copies of exited threads are kept until then)
 struct kv_tier_info_registry {
     std::mutex mutex;
-    std::map<std::pair<const llama_context *, std::thread::id>, std::string> copies;
+    std::map<std::pair<const llama_context *, uint64_t>, std::string> copies;
 };
+
+static uint64_t kv_tier_info_thread_token() {
+    static std::atomic<uint64_t> next{ 1 };
+    thread_local const uint64_t token = next.fetch_add(1, std::memory_order_relaxed);
+    return token;
+}
 
 static kv_tier_info_registry & kv_tier_info_reg() {
     static kv_tier_info_registry * r = new kv_tier_info_registry;
@@ -671,7 +680,7 @@ static void kv_tier_info_forget(const llama_context * ctx) noexcept {
     try {
         auto & reg = kv_tier_info_reg();
         std::lock_guard<std::mutex> lock(reg.mutex);
-        auto it = reg.copies.lower_bound({ ctx, std::thread::id() });
+        auto it = reg.copies.lower_bound({ ctx, (uint64_t) 0 });   // the tokens start at 1
         while (it != reg.copies.end() && it->first.first == ctx) {
             it = reg.copies.erase(it);
         }
@@ -5516,7 +5525,7 @@ const char * llama_context::kv_tier_info() {
     try {
         auto & reg = kv_tier_info_reg();
         std::lock_guard<std::mutex> lock_copies(reg.mutex);
-        std::string & s = reg.copies[{ this, std::this_thread::get_id() }];
+        std::string & s = reg.copies[{ this, kv_tier_info_thread_token() }];
         std::lock_guard<std::mutex> lock(kv_tier_mutex);
         s = kv_tier_pub.empty() ? std::string("{\"enabled\":false}") : kv_tier_pub;
         return s.c_str();
